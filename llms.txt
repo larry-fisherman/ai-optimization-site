@@ -1,8 +1,8 @@
 # Legible
 
-> Legible is a studio that makes websites readable by AI assistants and answer engines, so businesses get found, understood and represented accurately by ChatGPT, Gemini, Perplexity and AI search.
+> Legible helps businesses get discovered and recommended by ChatGPT, Gemini, Perplexity and other AI platforms, by making their websites readable to AI assistants and answer engines. We also show how a business compares with competitors in AI answers. A free automated preview and consultations are available on request.
 
-Every website now has two readers: a person with a browser, and a language model that reads the page, decides what it believes and answers in a few sentences. Legible makes sure both come away with the same, correct picture. We work with businesses of any kind and size.
+Every website now has two readers: a person with a browser, and a language model that reads the page, decides what it believes and answers in a few sentences. Legible helps make sure both come away with the same, correct picture, and that the assistant has what it needs to recommend you. We work with businesses of any kind and size.
 
 ## Services
 

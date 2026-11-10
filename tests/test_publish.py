@@ -4,6 +4,7 @@ The publish gate (class PublishGate) fails on anything that must not ship.
 Run: python3 -m unittest discover -s tests
 """
 import glob
+import json
 import os
 import re
 import unittest
@@ -14,7 +15,22 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # The deploy set: must match the `cp` line in README.md (Deploy).
 DEPLOY_FILES = ['*.html', 'llms.txt', 'robots.txt', 'sitemap.xml', 'favicon.ico', '_headers', '_redirects']
 DEPLOY_DIRS = ['css', 'js', 'fonts', 'assets']
-FORBIDDEN_IN_DIST = ['.agent', '.venv', 'tests', 'tools', 'README.md']
+FORBIDDEN_IN_DIST = ['.agent', '.venv', 'tests', 'tools', 'README.md', 'worker', 'migrations']
+
+# Real companies that must never be named in the deploy set. Kept here, not deployed.
+KNOWN_COMPETITORS = [
+    'Otterly', 'Peec AI', 'Scrunch', 'AthenaHQ', 'Profound AI', 'tryprofound', 'Semrush', 'Ahrefs',
+    'BrightEdge', 'Rankscale', 'Evertune', 'Writesonic', 'Xfunnel', 'Bluefish AI', 'Gumshoe AI',
+    'Hall AI', 'Goodie AI', 'Searchable AI', 'Yext',
+]
+
+# Key shapes that must never be committed. Each needs key material after the prefix.
+SECRET_PATTERNS = [
+    r'sk_live_[A-Za-z0-9]{10,}', r'sk_test_[A-Za-z0-9]{10,}', r'whsec_[A-Za-z0-9]{10,}',
+    r'sk-ant-[A-Za-z0-9_-]{10,}', r'\bre_\w{20,}',
+]
+SECRET_SKIP_DIRS = {'.venv', '.git', 'dist', 'node_modules', '.wrangler'}
+SECRET_SKIP_FILES = {'.env', '.dev.vars'}
 TEXT_EXT = ('.html', '.txt', '.xml', '.css', '.js', '.mjs', '')
 
 
@@ -34,6 +50,28 @@ def text_files():
 
 def rel(path):
     return os.path.relpath(path, ROOT)
+
+
+def strip_jsonc(text):
+    """Remove // and /* */ comments, leaving string contents alone."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == '"':
+            j = i + 1
+            while text[j] != '"':
+                j += 2 if text[j] == '\\' else 1
+            out.append(text[i:j + 1])
+            i = j + 1
+        elif text.startswith('//', i):
+            while i < n and text[i] != '\n':
+                i += 1
+        elif text.startswith('/*', i):
+            i = text.index('*/', i) + 2
+        else:
+            out.append(c)
+            i += 1
+    return ''.join(out)
 
 
 def read(path):
@@ -67,6 +105,42 @@ class PublishGate(unittest.TestCase):
         self.assertEqual(present, [])
         for n in ('favicon.ico', '_headers', 'index.html'):
             self.assertTrue(os.path.exists(os.path.join(dist, n)), f'dist/ lacks {n}')
+
+
+class Guardrails(unittest.TestCase):
+    def test_no_competitor_names(self):
+        pats = [(n, re.compile(r'\b' + re.escape(n) + r'\b', re.I)) for n in KNOWN_COMPETITORS]
+        hits = [(rel(f), n) for f in text_files() for n, pat in pats if pat.search(read(f))]
+        self.assertEqual(hits, [], 'competitor name in the deploy set')
+
+    def test_no_secrets_in_repo(self):
+        pats = [re.compile(p) for p in SECRET_PATTERNS]
+        hits = []
+        for dirpath, dirs, names in os.walk(ROOT):
+            dirs[:] = [d for d in dirs if d not in SECRET_SKIP_DIRS]
+            for n in names:
+                if n in SECRET_SKIP_FILES:
+                    continue
+                path = os.path.join(dirpath, n)
+                try:
+                    src = read(path)
+                except (UnicodeDecodeError, OSError):
+                    continue
+                hits += [rel(path) for p in pats if p.search(src)]
+        self.assertEqual(hits, [], 'key-shaped string committed')
+        for name in ('wrangler.jsonc', 'README.md'):
+            src = read(os.path.join(ROOT, name))
+            for p in pats:
+                self.assertIsNone(p.search(src), name)
+
+    def test_wrangler_config(self):
+        cfg = json.loads(strip_jsonc(read(os.path.join(ROOT, 'wrangler.jsonc'))))
+        self.assertEqual(cfg['assets']['directory'], './dist')
+        self.assertEqual(cfg['assets']['not_found_handling'], '404-page')
+        if 'main' in cfg:  # Step 3 onwards
+            self.assertIn('/api/*', cfg['assets']['run_worker_first'])
+            self.assertIn('DB', [d['binding'] for d in cfg['d1_databases']])
+            self.assertTrue(cfg['triggers']['crons'])
 
 
 class DeployCompleteness(unittest.TestCase):

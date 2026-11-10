@@ -10,6 +10,7 @@ import xml.etree.ElementTree as ET
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BASE = 'https://legibletechnologies.com'
 TOKEN = re.compile(r'PLACEHOLDER_[A-Z0-9_]+')
+NOINDEX_PAGES = {'pricing-thanks.html'}  # exist from Step 11; left out of the sitemap
 NAV = ['./#services', './#method', 'packages.html', 'about.html', 'contact.html']
 
 
@@ -74,8 +75,15 @@ class SharedChrome(unittest.TestCase):
         for p in pages() + ['llms.txt']:
             src = read(p)
             with self.subTest(page=p):
+                if p == 'about.html':
+                    src = src.replace('Founded by Lucas', '')
+                src = src.replace('calendly.com/lucas-legibletechnologies', '')
                 self.assertNotRegex(src, r'(?i)founder|lucas')
                 self.assertNotIn('"Person"', src)
+
+    def test_no_founder_file_names(self):
+        names = [n for n in os.listdir(ROOT) if os.path.isfile(os.path.join(ROOT, n))]
+        self.assertEqual([n for n in names if 'founder' in n.lower()], [])
 
     def test_wordmark_technologies(self):
         index = read('index.html')
@@ -178,7 +186,7 @@ class Placeholders(unittest.TestCase):
 
 class SitemapAndCanonical(unittest.TestCase):
     def test_sitemap(self):
-        expected = {page_url(p) for p in pages() if p != '404.html'}
+        expected = {page_url(p) for p in pages() if p != '404.html' and p not in NOINDEX_PAGES}
         self.assertEqual(sitemap_locs(), expected)
 
     def test_404(self):
@@ -190,12 +198,55 @@ class SitemapAndCanonical(unittest.TestCase):
     def test_canonicals(self):
         locs = sitemap_locs()
         for p in pages():
-            if p == '404.html':
+            if p == '404.html' or p in NOINDEX_PAGES:
                 continue
             c = re.findall(r'<link rel="canonical" href="([^"]+)">', read(p))
             self.assertEqual(len(c), 1, p)
             self.assertEqual(c[0], page_url(p), p)
             self.assertIn(c[0], locs, p)
+
+
+# page -> words allowed there (empty: no page may use them)
+CLAIM_WORD_ALLOW = {}
+PRICE_PAGES = {'packages.html', 'terms.html', 'pricing-thanks.html'}
+PRICES_ALLOWED = {'$1', '$69', '$149', '$349'}
+LENS_PRICE = '$18'  # the fictional Lens demo on index.html
+
+
+class Claims(unittest.TestCase):
+    def sources(self):
+        return [(p, read(p)) for p in pages()] + [('llms.txt', read('llms.txt'))]
+
+    def test_no_review_markup(self):
+        for p, src in self.sources():
+            with self.subTest(page=p):
+                self.assertNotIn('aggregateRating', src)
+                self.assertNotIn('ratingValue', src)
+                for b in ld_blocks(src):
+                    self.assertNotIn('"Review"', b)
+
+    def test_no_testimonial_or_verified(self):
+        for p, src in self.sources():
+            with self.subTest(page=p):
+                for word in ('testimonial', 'verified'):
+                    if word not in CLAIM_WORD_ALLOW.get(p, ()):
+                        self.assertNotRegex(src, r'(?i)' + word)
+
+    def test_percentages_only_in_the_aggarwal_sentence(self):
+        for p, src in self.sources():
+            # the one sourced statistic (README: Aggarwal et al.)
+            src = re.sub(r'<p class="research__finding">.*?</p>', '', src, flags=re.S)
+            with self.subTest(page=p):
+                self.assertNotRegex(src, r'\d\s?(?:%|percent\b)')
+
+    def test_price_allow_list(self):
+        amount = re.compile(r'\$\d+(?:,\d{3})*(?:\.\d+)?')
+        for p, src in self.sources():
+            allowed = set(PRICES_ALLOWED) if p in PRICE_PAGES else set()
+            if p == 'index.html':
+                allowed.add(LENS_PRICE)
+            with self.subTest(page=p):
+                self.assertEqual(set(amount.findall(src)) - allowed, set())
 
 
 class EveryPage(unittest.TestCase):

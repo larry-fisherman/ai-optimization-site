@@ -4,3 +4,5 @@ dist/
 .agent/
 __pycache__/
 *.pyc
+.env
+.dev.vars

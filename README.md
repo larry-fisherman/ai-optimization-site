@@ -2,7 +2,7 @@
 
 A small multi-page marketing site for **Legible**, a studio that gets businesses found, understood and cited by AI assistants and answer engines. The concept is "Two Readers": every website now has a human reader and a machine reader. An interactive demo ("the Lens"), in the home page's "two readers" section below the hero, shows the same mock webpage as a person sees it and as an AI system parses it.
 
-It has a home page, a packages page (with the FAQ), an about page, a contact page (the form), five service pages, a privacy notice and a 404 page, all in one dark theme. Plain static HTML, CSS and vanilla ES modules. There's still no build step and no dependencies. There is one optional third-party script (Plausible), loaded only when configured; the contact form posts to the configured endpoint.
+It has a home page, a packages page (with the FAQ), an about page, a contact page (the form), five service pages, a privacy notice and a 404 page, all in one dark theme. Plain static HTML, CSS and vanilla ES modules. The site has no build step, and the Worker (`worker/`) has no npm dependencies. There is one optional third-party script (Plausible), loaded only when configured; the contact form posts to the configured endpoint.
 
 Run the site checks (stdlib only) after any edit:
 
@@ -40,12 +40,31 @@ That makes a clean `dist/` folder (ignored by git); it includes `favicon.ico` an
 
 Most hosts gzip/brotli text files and cache static assets by default. Lighthouse scores better with compression than with plain `python3 -m http.server`, which does neither (see Audit below).
 
+### Worker and staging
+
+`wrangler.jsonc` serves `./dist` as static assets and runs `worker/index.js` for `/api/*` only (`assets.run_worker_first`). The top level is production (`ai-optimization-site`, D1 `legible-prod`); `env.staging` is `ai-optimization-site-staging` with D1 `legible-staging`. Wrangler environments do not inherit assets, bindings, triggers or vars, so staging repeats them. Both bind the database as `DB` and run a daily cron that deletes audit rows older than 12 months. Build `dist/` first (the line above). Secret names are listed in `.dev.vars.example`; real values never enter the repo.
+
+```sh
+npx wrangler dev                                          # local, uses .dev.vars
+node --test 'worker/test/*.test.mjs'                   # Worker unit tests (Node 22+ treats a bare directory as a module path)
+npx wrangler deploy --dry-run                             # validate production config
+npx wrangler deploy --dry-run --env staging               # validate staging config
+npx wrangler deploy --env staging                         # deploy staging (a separate workers.dev URL)
+npx wrangler secret put <NAME> --env staging              # staging secret
+npx wrangler d1 migrations apply DB --env staging --remote
+npx wrangler deploy                                       # production
+npx wrangler secret put <NAME>                            # production secret
+npx wrangler d1 migrations apply DB --remote              # production schema
+```
+
+Preview vs production: staging is the preview. Try every change there (including the console CSP check) before a production deploy. Use Stripe test keys, Turnstile test keys and a throwaway email only in staging; production gets live values only when the owner says go live. Apply a migration to staging before production.
+
 ## Configuration
 
 - **Site base URL:** every absolute URL uses `https://legibletechnologies.com` (canonicals, Open Graph, JSON-LD, sitemap, robots, llms.txt). If the domain ever changes, find them with `grep -rn 'https://legibletechnologies.com' *.html sitemap.xml robots.txt llms.txt` and replace them all at once, for example `sed -i '' 's#https://legibletechnologies.com#https://new-domain#g' *.html sitemap.xml robots.txt llms.txt` (macOS; drop the `''` on GNU sed), and update `BASE` in `tests/test_site.py`. Then run the tests: the JSON-LD mirror and canonicals must still match. Cloudflare Pages may redirect `/contact.html` to `/contact`; check on a preview deploy, and if it does, switch the canonical, `og:url`, JSON-LD, sitemap and `llms.txt` URLs to the extensionless form (and update `test_canonicals` and `test_sitemap`).
 - **Form endpoint:** the `action` attribute of `.contact-form` in `contact.html` (the only place) is the Formspree endpoint `https://formspree.io/f/mqpegpzr`; notifications reach the owner through Formspree and the public contact is `contact@legibletechnologies.com`. `js/contact.js` posts with `fetch` and counts a submission as sent only when the response is OK and its JSON has no `errors` entry (Formspree answers JSON when asked for it); anything else shows the error message with the email link. It adds `https://` to the website field when the scheme is missing, and the message is limited to 2000 characters. The `_gotcha` field is Formspree's honeypot: a post that fills it is dropped. The form posts cross-origin without cookies or credentials, so there is no CSRF exposure to defend. Without JS the browser posts straight to Formspree's own page. The CSP in `_headers` allows `https://formspree.io` for `connect-src` and `form-action`. The provider is named in `privacy.html`; change both if the provider changes.
 - **Analytics (off):** `PLAUSIBLE_DOMAIN` in `js/config.js` is empty, so no script loads and no request is made; `plausible.io` is not in the CSP and the privacy notice says no analytics are used. The code stays in place. **Enabling analytics later:** (1) set `PLAUSIBLE_DOMAIN` in `js/config.js` (and `PLAUSIBLE_SRC` if you self-host or proxy the script; use the plain `script.js`, since variants such as `script.outbound-links.js` or `script.tagged-events.js` add their own click handling and would double-count the events `analytics.js` already sends); (2) add `https://plausible.io` to `script-src` and `connect-src` in `_headers`; (3) rewrite the Analytics section of `privacy.html` and the "no analytics" line in `index.html` (and `llms.txt` if it says so); (4) sanitise the 404 event first: `js/analytics.js` sends `location.pathname` as the `404` event's `path`, so send a fixed value or a truncated path without the query before turning it on. The publish gate fails if `plausible.io` appears in `_headers`, so update `tests/test_publish.py` in the same change.
-- **Security headers:** `_headers` (Cloudflare Pages format, in the deploy root) sets a strict CSP (`default-src 'self'`, no inline script or style, `connect-src`/`form-action` limited to this origin and Formspree, `frame-ancestors 'none'`), `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy` and `Strict-Transport-Security`. The `js` class bootstrap lives in `js/boot.js` for that reason, and the Lens meter's width is set through CSSOM by `js/lens.js`. After editing it, load every page on a preview and check the console for violations.
+- **Security headers:** `_headers` (Cloudflare Pages format, in the deploy root) sets a strict CSP (`default-src 'self'`, no inline script or style, `connect-src`/`form-action` limited to this origin and Formspree, `script-src` and `frame-src` also allowing Cloudflare Turnstile (`https://challenges.cloudflare.com`), `frame-ancestors 'none'`), `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy` and `Strict-Transport-Security`. The `js` class bootstrap lives in `js/boot.js` for that reason, and the Lens meter's width is set through CSSOM by `js/lens.js`. After editing it, load every page on a preview and check the console for violations.
 - **Analytics events** (create them as goals in the Plausible dashboard): `CTA Click` (every link with `data-track="CTA Click"`: the header's Get started, the hero, package and Get in touch links; props `label`, `page`), `Email Fallback Click` (the email link under the form; props `label`, `page`), `Contact Form Submit` (successful submit only), `Contact Form Error` and `404` (fired on `404.html`, props `path`). The Lens, copy buttons, menu and FAQ toggles are not tracked. For a tracked link that leaves the page (every CTA now leads to another page), `analytics.js` waits for Plausible's `callback`, or 300 ms at most, before navigating, so the event isn't lost. Clicks with a modifier key or a middle click open the link as usual and may go uncounted.
 
 ## Structure
@@ -58,6 +77,9 @@ Most hosts gzip/brotli text files and cache static assets by default. Lighthouse
 | `contact.html` | The contact form (Formspree), its privacy line and email fallback, with `ContactPage` and `BreadcrumbList` JSON-LD |
 | `ai-visibility-audit.html`, `machine-readable-foundations.html`, `answer-ready-content.html`, `brand-signal-monitoring.html`, `internal-ai-readiness.html` | One page per service, with `WebPage`, `BreadcrumbList` and `Service` JSON-LD |
 | `privacy.html` | Privacy notice (US scaffold, not legal advice; have it reviewed) |
+| `worker/index.js`, `worker/test/` | The `/api/*` Worker (router, JSON helpers, Origin check, scheduled cleanup) and its `node:test` tests; not deployed as an asset |
+| `migrations/0001_init.sql` | D1 schema (`audit_requests`, `rate_limits`, `stripe_events`, `subscriptions`); not deployed as an asset |
+| `.dev.vars.example` | Secret variable names only |
 | `404.html` | Not-found page, `noindex`, root-absolute paths, not in the sitemap |
 | `css/tokens.css` | Palette (the only place brand colours are defined: Midnight, Blue, Mist, Charcoal), the derived page surface `--night`, the accessible blue tints, the dark semantic tokens (`--bg`, `--fg`, `--fg-soft`, `--line`, `--grid-line`…), contrast table, `@font-face`, type scale, radii, spacing, motion tokens |
 | `css/main.css` | Reset, grid lines, bloom, buttons, nav, section primitives (`.section`, `.statement`, `.split`, `.numbered`, `.cols`), home sections, inner-page template (packages, FAQ, about, contact, service, privacy, 404), footer, reveals, print |

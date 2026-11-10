@@ -135,12 +135,44 @@ class Guardrails(unittest.TestCase):
 
     def test_wrangler_config(self):
         cfg = json.loads(strip_jsonc(read(os.path.join(ROOT, 'wrangler.jsonc'))))
+        self.assertEqual(cfg['main'], 'worker/index.js')
+        self.assertTrue(os.path.exists(os.path.join(ROOT, cfg['main'])))
+        self.check_worker_env(cfg, 'ai-optimization-site', 'legible-prod')
+        staging = cfg['env']['staging']
+        self.check_worker_env(staging, 'ai-optimization-site-staging', 'legible-staging')
+        self.assertEqual(cfg['vars']['ENVIRONMENT'], 'production')
+        self.assertEqual(staging['vars']['ENVIRONMENT'], 'staging')
+        self.assertNotEqual(cfg['name'], staging['name'])
+        prod_db, stage_db = cfg['d1_databases'][0], staging['d1_databases'][0]
+        self.assertNotEqual(prod_db['database_id'], stage_db['database_id'])
+        self.assertNotEqual(prod_db['database_name'], stage_db['database_name'])
+
+    def check_worker_env(self, cfg, name, db_name):
+        self.assertEqual(cfg['name'], name)
         self.assertEqual(cfg['assets']['directory'], './dist')
         self.assertEqual(cfg['assets']['not_found_handling'], '404-page')
-        if 'main' in cfg:  # Step 3 onwards
-            self.assertIn('/api/*', cfg['assets']['run_worker_first'])
-            self.assertIn('DB', [d['binding'] for d in cfg['d1_databases']])
-            self.assertTrue(cfg['triggers']['crons'])
+        self.assertIn('/api/*', cfg['assets']['run_worker_first'])
+        self.assertEqual([d['binding'] for d in cfg['d1_databases']], ['DB'])
+        db = cfg['d1_databases'][0]
+        self.assertEqual(db['database_name'], db_name)
+        self.assertEqual(db['migrations_dir'], 'migrations')
+        self.assertTrue(re.fullmatch(r'[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}', db['database_id']))
+        self.assertTrue(cfg['triggers']['crons'])
+
+    def test_csp_expectations(self):
+        line = next(l for l in read(os.path.join(ROOT, '_headers')).splitlines() if 'Content-Security-Policy:' in l)
+        csp = {}
+        for part in line.split('Content-Security-Policy:', 1)[1].split(';'):
+            tokens = part.split()
+            if tokens:
+                csp[tokens[0]] = tokens[1:]
+        self.assertEqual(csp['script-src'], ["'self'", 'https://challenges.cloudflare.com'])
+        self.assertEqual(csp['frame-src'], ['https://challenges.cloudflare.com'])
+        self.assertEqual(csp['connect-src'], ["'self'", 'https://formspree.io'])
+        self.assertEqual(csp['form-action'], ["'self'", 'https://formspree.io'])
+        self.assertEqual(csp['frame-ancestors'], ["'none'"])
+        self.assertNotIn('unsafe-inline', line)
+        self.assertNotIn('unsafe-eval', line)
 
 
 class DeployCompleteness(unittest.TestCase):

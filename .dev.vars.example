@@ -1,0 +1,7 @@
+# Names only. Copy to .dev.vars (gitignored) and fill in values locally.
+STRIPE_SECRET_KEY=
+STRIPE_WEBHOOK_SECRET=
+ANTHROPIC_API_KEY=
+RESEND_API_KEY=
+OWNER_NOTIFY_EMAIL=
+TURNSTILE_SECRET=

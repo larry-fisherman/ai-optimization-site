@@ -195,6 +195,8 @@ class DeployCompleteness(unittest.TestCase):
                 target = os.path.abspath(target)
                 if os.path.isdir(target):
                     target = os.path.join(target, 'index.html')
+                elif not os.path.splitext(target)[1]:
+                    target += '.html'  # extensionless public URL (/packages) -> packages.html on disk
                 if target not in shipped:
                     bad.append((rel(page), ref))
         self.assertEqual(bad, [], 'references that resolve outside the deploy set')

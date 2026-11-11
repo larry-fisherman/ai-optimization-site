@@ -31,18 +31,18 @@ Every website now has two readers: a person with a browser, and a language model
 
 ## Pages
 
-- [Packages and FAQ](https://legibletechnologies.com/packages.html)
-- [About](https://legibletechnologies.com/about.html)
-- [Contact](https://legibletechnologies.com/contact.html)
-- [AI Visibility Audit](https://legibletechnologies.com/ai-visibility-audit.html)
-- [Machine-Readable Foundations](https://legibletechnologies.com/machine-readable-foundations.html)
-- [Answer-Ready Content](https://legibletechnologies.com/answer-ready-content.html)
-- [Brand Signal Monitoring](https://legibletechnologies.com/brand-signal-monitoring.html)
-- [Internal AI Readiness](https://legibletechnologies.com/internal-ai-readiness.html)
-- [Privacy notice](https://legibletechnologies.com/privacy.html)
+- [Packages and FAQ](https://legibletechnologies.com/packages)
+- [About](https://legibletechnologies.com/about)
+- [Contact](https://legibletechnologies.com/contact)
+- [AI Visibility Audit](https://legibletechnologies.com/ai-visibility-audit)
+- [Machine-Readable Foundations](https://legibletechnologies.com/machine-readable-foundations)
+- [Answer-Ready Content](https://legibletechnologies.com/answer-ready-content)
+- [Brand Signal Monitoring](https://legibletechnologies.com/brand-signal-monitoring)
+- [Internal AI Readiness](https://legibletechnologies.com/internal-ai-readiness)
+- [Privacy notice](https://legibletechnologies.com/privacy)
 
 ## Contact
 
-- Contact form: https://legibletechnologies.com/contact.html
+- Contact form: https://legibletechnologies.com/contact
 - Email: contact@legibletechnologies.com
 - Website: https://legibletechnologies.com/

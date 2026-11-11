@@ -1,8 +1,8 @@
 // Current-page link, mobile menu disclosure + proof copy buttons. Smooth scrolling is CSS.
 export function initNav() {
   const nav = document.querySelector('.site-nav');
-  // mark the link to the current page (/ ≡ /index.html; hash-only links are sections, not pages)
-  const path = p => p.replace(/\/index\.html$/, '/');
+  // mark the link to the current page (/ ≡ /index.html; /x ≡ /x.html; hash-only links are sections, not pages)
+  const path = p => p.replace(/\/index\.html$/, '/').replace(/\.html$/, '').replace(/(.)\/$/, '$1');
   for (const a of nav.querySelectorAll('.site-nav__list a')) {
     const u = new URL(a.getAttribute('href'), location.href);
     if (!u.hash && path(u.pathname) === path(location.pathname)) a.setAttribute('aria-current', 'page');

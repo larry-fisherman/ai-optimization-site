@@ -11,7 +11,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BASE = 'https://legibletechnologies.com'
 TOKEN = re.compile(r'PLACEHOLDER_[A-Z0-9_]+')
 NOINDEX_PAGES = {'pricing-thanks.html'}  # exist from Step 11; left out of the sitemap
-NAV = ['./#services', './#method', 'packages.html', 'about.html', 'contact.html']
+NAV = ['./#services', './#method', '/packages', '/about', '/contact']
 
 
 def read(rel):
@@ -30,9 +30,10 @@ def block(src, name):
 
 def normalise_404(b):
     # 404.html is served at any depth, so its links are root-absolute.
-    # Documented normalisation: href="/#x" -> href="./#x", href="/file" -> href="file".
+    # Documented normalisation: href="/#x" -> href="./#x", href="/file.ext" -> href="file.ext".
+    # Extensionless page links (/packages) are root-absolute on every page and stay as they are.
     b = b.replace('href="/#', 'href="./#')
-    return re.sub(r'href="/(?=[^/])', 'href="', b)
+    return re.sub(r'href="/(?=[^"/#?]*\.[A-Za-z0-9]+["#?])', 'href="', b)
 
 
 def ld_blocks(src):
@@ -46,7 +47,8 @@ def sitemap_locs():
 
 
 def page_url(name):
-    return BASE + '/' if name == 'index.html' else BASE + '/' + name
+    # the extensionless URL is canonical: Cloudflare 307-redirects /x.html to /x
+    return BASE + '/' if name == 'index.html' else BASE + '/' + name[:-len('.html')]
 
 
 class SharedChrome(unittest.TestCase):
@@ -153,7 +155,7 @@ class JsonLd(unittest.TestCase):
         on_index = {n['@id']: n for n in graph if n['@type'] == 'Service'}
         self.assertEqual(len(on_index), 5)
         for sid, node in on_index.items():
-            page = node['url'][len(BASE) + 1:]
+            page = node['url'][len(BASE) + 1:] + '.html'
             with self.subTest(page=page):
                 sub = json.loads(ld_blocks(read(page))[0])['@graph']
                 svc = [n for n in sub if n['@type'] == 'Service']
@@ -193,6 +195,7 @@ class SitemapAndCanonical(unittest.TestCase):
         src = read('404.html')
         self.assertIn('noindex', src)
         self.assertNotIn(BASE + '/404.html', sitemap_locs())
+        self.assertNotIn(BASE + '/404', sitemap_locs())
         self.assertNotIn('rel="canonical"', src)
 
     def test_canonicals(self):
@@ -288,7 +291,9 @@ def page_links(p):
         elif path in ('./', '/'):
             target = 'index.html'
         else:
-            target = path[2:] if path.startswith('./') else path
+            target = path[2:] if path.startswith('./') else path.lstrip('/')
+            if not os.path.splitext(target)[1]:
+                target += '.html'  # extensionless public URL -> file on disk
         out.append((href, target, frag))
     return out
 
@@ -311,6 +316,17 @@ class Links(unittest.TestCase):
                     continue
                 with self.subTest(page=p, href=href):
                     self.assertIn(frag, ids(target), f'{p}: {href} -> no id="{frag}" in {target}')
+
+    def test_no_html_extension_in_page_links(self):
+        for p in pages():
+            for href, _, _ in page_links(p):
+                with self.subTest(page=p, href=href):
+                    self.assertNotRegex(href.split('#')[0].split('?')[0], r'\.html$')
+
+    def test_no_html_extension_in_public_urls(self):
+        for f in pages() + ['sitemap.xml', 'llms.txt', 'robots.txt']:
+            with self.subTest(file=f):
+                self.assertNotRegex(read(f), re.escape(BASE) + r'/[^\s"<>#]*\.html')
 
     def test_no_retired_anchors(self):
         for p in pages():

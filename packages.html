@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Packages — Legible</title>
-  <meta name="description" content="Three ways to start with Legible: a free AI snapshot, an AI visibility audit or a monitoring retainer.">
+  <title>Pricing — Legible</title>
+  <meta name="description" content="Legible pricing: Starter, Growth, Pro and Enterprise plans, with prompts checked daily, AI engines, brands, included services and add-ons. Prices per month, excl. VAT.">
   <link rel="canonical" href="https://legibletechnologies.com/packages">
   <meta name="theme-color" content="#071A2E">
   <link rel="icon" href="favicon.ico" sizes="32x32">
@@ -13,15 +13,15 @@
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Legible">
   <meta property="og:url" content="https://legibletechnologies.com/packages">
-  <meta property="og:title" content="Packages — Legible">
-  <meta property="og:description" content="Three ways to start with Legible: a free AI snapshot, an AI visibility audit or a monitoring retainer.">
+  <meta property="og:title" content="Pricing — Legible">
+  <meta property="og:description" content="Legible pricing: Starter, Growth, Pro and Enterprise plans, with prompts checked daily, AI engines, brands, included services and add-ons. Prices per month, excl. VAT.">
   <meta property="og:image" content="https://legibletechnologies.com/assets/og-image.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="Legible. Your website has a new reader. Make sure it understands you.">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Packages — Legible">
-  <meta name="twitter:description" content="Three ways to start with Legible: a free AI snapshot, an AI visibility audit or a monitoring retainer.">
+  <meta name="twitter:title" content="Pricing — Legible">
+  <meta name="twitter:description" content="Legible pricing: Starter, Growth, Pro and Enterprise plans, with prompts checked daily, AI engines, brands, included services and add-ons. Prices per month, excl. VAT.">
   <meta name="twitter:image" content="https://legibletechnologies.com/assets/og-image.png">
   <!-- Sets the `js` class before first paint; see js/boot.js. -->
   <script src="js/boot.js"></script>
@@ -53,7 +53,7 @@
       "@type": "WebPage",
       "@id": "https://legibletechnologies.com/packages#webpage",
       "url": "https://legibletechnologies.com/packages",
-      "name": "Packages — Legible",
+      "name": "Pricing — Legible",
       "isPartOf": {
         "@id": "https://legibletechnologies.com/#website"
       },
@@ -73,10 +73,79 @@
         {
           "@type": "ListItem",
           "position": 2,
-          "name": "Packages",
+          "name": "Pricing",
           "item": "https://legibletechnologies.com/packages"
         }
       ]
+    },
+    {
+      "@type": "Offer",
+      "@id": "https://legibletechnologies.com/packages#offer-starter",
+      "name": "Starter",
+      "description": "50 prompts checked daily across 3 AI engines for 1 brand. Billed monthly, excluding tax.",
+      "url": "https://legibletechnologies.com/packages#starter",
+      "price": "69",
+      "priceCurrency": "USD",
+      "priceSpecification": {
+        "@type": "UnitPriceSpecification",
+        "price": "69",
+        "priceCurrency": "USD",
+        "valueAddedTaxIncluded": false,
+        "referenceQuantity": {
+          "@type": "QuantitativeValue",
+          "value": 1,
+          "unitCode": "MON"
+        }
+      },
+      "seller": {
+        "@id": "https://legibletechnologies.com/#org"
+      }
+    },
+    {
+      "@type": "Offer",
+      "@id": "https://legibletechnologies.com/packages#offer-growth",
+      "name": "Growth",
+      "description": "125 prompts checked daily across 4 AI engines for 3 brands. Billed monthly, excluding tax.",
+      "url": "https://legibletechnologies.com/packages#growth",
+      "price": "149",
+      "priceCurrency": "USD",
+      "priceSpecification": {
+        "@type": "UnitPriceSpecification",
+        "price": "149",
+        "priceCurrency": "USD",
+        "valueAddedTaxIncluded": false,
+        "referenceQuantity": {
+          "@type": "QuantitativeValue",
+          "value": 1,
+          "unitCode": "MON"
+        }
+      },
+      "seller": {
+        "@id": "https://legibletechnologies.com/#org"
+      }
+    },
+    {
+      "@type": "Offer",
+      "@id": "https://legibletechnologies.com/packages#offer-pro",
+      "name": "Pro",
+      "description": "300 prompts checked daily across 4 AI engines for 10 brands. Billed monthly, excluding tax.",
+      "url": "https://legibletechnologies.com/packages#pro",
+      "price": "349",
+      "priceCurrency": "USD",
+      "priceSpecification": {
+        "@type": "UnitPriceSpecification",
+        "price": "349",
+        "priceCurrency": "USD",
+        "valueAddedTaxIncluded": false,
+        "referenceQuantity": {
+          "@type": "QuantitativeValue",
+          "value": 1,
+          "unitCode": "MON"
+        }
+      },
+      "seller": {
+        "@id": "https://legibletechnologies.com/#org"
+      }
     }
   ]
 }
@@ -108,7 +177,7 @@
       "name": "How long until we see results?",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "The snapshot is delivered within a week. How soon assistants reflect changes to your site varies, and we can’t promise a timeline."
+        "text": "How soon assistants reflect changes to your site varies, and we can’t promise a timeline."
       }
     },
     {
@@ -117,6 +186,14 @@
       "acceptedAnswer": {
         "@type": "Answer",
         "text": "No. We work with the site you have, and rebuild key pages rather than the whole site."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "How do cancellation and refunds work?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Plans are monthly and renew until you cancel. You can cancel at any time in the Stripe customer portal (Manage or cancel your subscription), and your plan stays active until the end of the month you have paid for. Refunds are prorated by usage: the refund reflects how much of that month’s service was used. To ask for one, email contact@legibletechnologies.com. We issue refunds by hand, so allow some time for them to arrive. The full wording is on the terms and refunds page."
       }
     }
   ]
@@ -148,54 +225,106 @@
   <main id="main" class="page" tabindex="-1">
     <section class="page-hero has-bloom" aria-labelledby="page-title">
       <div class="wrap page-hero__inner">
-        <h1 class="page-hero__title" id="page-title">Three ways <em>to start.</em></h1>
+        <h1 class="page-hero__title" id="page-title">Pricing</h1>
+        <p class="lede page-hero__lede">Four plans, from one brand to many. Prices are per month, excl. VAT, and every paid plan starts with a $1 first month.</p>
       </div>
     </section>
-    <section class="section packages">
+    <section class="section pricing" aria-label="Plans">
       <div class="wrap">
-                <ol class="packages__list">
-          <li class="package" data-reveal>
-            <h2 class="package__title">Free AI snapshot</h2>
-            <p class="package__scope">The short first-look version of the audit: headline findings and a few priority fixes, delivered within a week. It shows how ChatGPT, Gemini and Perplexity currently describe your business and where they get it wrong. This is separate from the free automated preview on the <a href="/ai-visibility-audit#preview">AI Visibility Audit page</a>, which is not a measurement.</p>
-            <dl class="package__terms">
-              <div><dt>Price</dt><dd>Free</dd></div>
-              <div><dt>Timeline</dt><dd>Within a week</dd></div>
+        <ol class="tiers">
+          <li class="tier" id="starter" data-reveal>
+            <h2 class="tier__name">Starter</h2>
+            <p class="tier__tagline">For one brand that wants to see how AI assistants describe it, every day.</p>
+            <p class="tier__price"><span class="tier__amount">$69</span> <span class="tier__unit">per month, excl. VAT</span></p>
+            <dl class="usage">
+              <div class="usage__row"><dt>Prompts checked daily</dt><dd><span class="usage__value">50</span><span class="usage__steps" aria-hidden="true"><span class="is-on"></span><span class="is-on"></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span></span></dd></div>
+              <div class="usage__row"><dt>AI engines</dt><dd><span class="usage__value">3</span><span class="usage__steps" aria-hidden="true"><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span></span></span></dd></div>
+              <div class="usage__row"><dt>Brands</dt><dd><span class="usage__value">1</span><span class="usage__steps" aria-hidden="true"><span class="is-on"></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span></span></dd></div>
             </dl>
-            <a class="button" href="/contact" data-track="CTA Click" data-track-label="Package: Free AI snapshot">Ask for a snapshot</a>
-          </li>
-          <li class="package" data-reveal>
-            <h2 class="package__title">AI visibility audit</h2>
-            <p class="package__scope">The full review. How you show up across ChatGPT, Gemini, Perplexity and AI search today, and who gets cited instead of you. It covers:</p>
-            <ul class="package__list">
-              <li>How ChatGPT, Gemini and Perplexity currently describe the business, and where they get it wrong.</li>
-              <li>A review of how readable the site is to machines: structured data (JSON-LD), semantic structure, crawl access and <code>llms.txt</code>.</li>
-              <li>A comparison against named competitors, showing who gets cited and why.</li>
-              <li>Prioritised recommendations for the site, ranked by expected effort and likely effect.</li>
-              <li>Help implementing the changes: on top of reviewing how you are seen today, Legible works with your team and engineers to put the recommended changes into your site, so it is easier for AI assistants to read and describe.</li>
-              <li>A plain-language written summary.</li>
+            <h3 class="tier__h3">Included</h3>
+            <ul class="checklist tier__list">
+              <li>A recurring <a href="/ai-visibility-audit">AI Visibility Audit</a></li>
+              <li>A monthly summary</li>
             </ul>
-            <dl class="package__terms">
-              <div><dt>Price</dt><dd>Pricing varies with scope and complexity; contact us for a quote</dd></div>
-              <div><dt>Timeline</dt><dd>Scoped with your quote</dd></div>
-            </dl>
-            <a class="button" href="/contact" data-track="CTA Click" data-track-label="Package: AI visibility audit">Book an audit</a>
+            <a class="button button--pill tier__cta" href="/contact" data-tier="starter" data-track="CTA Click" data-track-label="Pricing: Starter">Start for $1</a>
+            <p class="tier__note">Your first month costs $1 plus applicable tax. After that, Starter renews at $69 a month plus applicable tax until you cancel. Cancel any time in the Stripe customer portal. See <a href="/terms">terms and refunds</a>.</p>
           </li>
-          <li class="package" data-reveal>
-            <h2 class="package__title">Monitoring retainer</h2>
-            <p class="package__scope">Tracking how AI describes you over time, and fixing the source when the description drifts.</p>
-            <ul class="package__list">
-              <li>Re-checks of how the assistants describe you, using the same questions each time, so changes are visible.</li>
-              <li>Ongoing recommendations for your site as your business and the assistants change.</li>
-              <li>Working with your team and engineers to implement updates when something needs to change, including when an assistant changes how it answers.</li>
-            </ul>
-            <dl class="package__terms">
-              <div><dt>Price</dt><dd>Pricing varies with scope and complexity; contact us for a quote</dd></div>
-              <div><dt>Term</dt><dd>Scoped with your quote</dd></div>
+          <li class="tier tier--featured" id="growth" data-reveal>
+            <h2 class="tier__name">Growth</h2>
+            <p class="tier__badge">Popular</p>
+            <p class="tier__tagline">For businesses ready to make their site easier for machines to read.</p>
+            <p class="tier__price"><span class="tier__amount">$149</span> <span class="tier__unit">per month, excl. VAT</span></p>
+            <dl class="usage">
+              <div class="usage__row"><dt>Prompts checked daily</dt><dd><span class="usage__value">125</span><span class="usage__steps" aria-hidden="true"><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span></span></dd></div>
+              <div class="usage__row"><dt>AI engines</dt><dd><span class="usage__value">4</span><span class="usage__steps" aria-hidden="true"><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span></span></dd></div>
+              <div class="usage__row"><dt>Brands</dt><dd><span class="usage__value">3</span><span class="usage__steps" aria-hidden="true"><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span></span></dd></div>
             </dl>
-            <a class="button" href="/contact" data-track="CTA Click" data-track-label="Package: Monitoring retainer">Ask about monitoring</a>
+            <h3 class="tier__h3">Included</h3>
+            <ul class="checklist tier__list">
+              <li>Everything in Starter</li>
+              <li><a href="/machine-readable-foundations">Machine-Readable Foundations</a></li>
+              <li><a href="/brand-signal-monitoring">Brand Signal Monitoring</a></li>
+            </ul>
+            <a class="button button--pill tier__cta" href="/contact" data-tier="growth" data-track="CTA Click" data-track-label="Pricing: Growth">Start for $1</a>
+            <p class="tier__note">Your first month costs $1 plus applicable tax. After that, Growth renews at $149 a month plus applicable tax until you cancel. Cancel any time in the Stripe customer portal. See <a href="/terms">terms and refunds</a>.</p>
+          </li>
+          <li class="tier" id="pro" data-reveal>
+            <h2 class="tier__name">Pro</h2>
+            <p class="tier__tagline">For teams that want key pages rebuilt into clear, citable answers.</p>
+            <p class="tier__price"><span class="tier__amount">$349</span> <span class="tier__unit">per month, excl. VAT</span></p>
+            <dl class="usage">
+              <div class="usage__row"><dt>Prompts checked daily</dt><dd><span class="usage__value">300</span><span class="usage__steps" aria-hidden="true"><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span></span></dd></div>
+              <div class="usage__row"><dt>AI engines</dt><dd><span class="usage__value">4</span><span class="usage__steps" aria-hidden="true"><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span></span></dd></div>
+              <div class="usage__row"><dt>Brands</dt><dd><span class="usage__value">10</span><span class="usage__steps" aria-hidden="true"><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span></span></dd></div>
+            </dl>
+            <h3 class="tier__h3">Included</h3>
+            <ul class="checklist tier__list">
+              <li>Everything in Growth</li>
+              <li><a href="/answer-ready-content">Answer-Ready Content</a></li>
+            </ul>
+            <a class="button button--pill tier__cta" href="/contact" data-tier="pro" data-track="CTA Click" data-track-label="Pricing: Pro">Start for $1</a>
+            <p class="tier__note">Your first month costs $1 plus applicable tax. After that, Pro renews at $349 a month plus applicable tax until you cancel. Cancel any time in the Stripe customer portal. See <a href="/terms">terms and refunds</a>.</p>
+          </li>
+          <li class="tier" id="enterprise" data-reveal>
+            <h2 class="tier__name">Enterprise</h2>
+            <p class="tier__tagline">For larger organisations with many brands, sites or teams.</p>
+            <p class="tier__price"><span class="tier__amount">Custom</span> <span class="tier__unit">priced with you</span></p>
+            <dl class="usage">
+              <div class="usage__row"><dt>Prompts checked daily</dt><dd><span class="usage__value">Custom</span><span class="usage__steps usage__steps--open" aria-hidden="true"><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span></span></dd></div>
+              <div class="usage__row"><dt>AI engines</dt><dd><span class="usage__value">All</span><span class="usage__steps usage__steps--open" aria-hidden="true"><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span></span></dd></div>
+              <div class="usage__row"><dt>Brands</dt><dd><span class="usage__value">Unlimited</span><span class="usage__steps usage__steps--open" aria-hidden="true"><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span><span class="is-on"></span></span></dd></div>
+            </dl>
+            <h3 class="tier__h3">Included</h3>
+            <ul class="checklist tier__list">
+              <li>Everything in Pro</li>
+              <li><a href="/internal-ai-readiness">Internal AI Readiness</a></li>
+              <li>Dedicated support</li>
+            </ul>
+            <a class="button button--pill tier__cta" href="https://calendly.com/lucas-legibletechnologies" rel="noopener" data-track="CTA Click" data-track-label="Pricing: Enterprise talk to sales">Talk to sales</a>
+            <p class="tier__note">Enterprise terms, limits and price are agreed with you before you start.</p>
           </li>
         </ol>
+        <p class="pricing__status" role="status" aria-live="polite" data-checkout-status></p>
+        <p class="pricing__fallback">Checkout needs JavaScript. Without it, the Start buttons take you to the <a href="/contact">contact page</a> and we set up your plan with you.</p>
+        <p class="pricing__aside">Looking for the free automated preview? It is a one-off email generated by one AI assistant, on the <a href="/ai-visibility-audit#preview">AI Visibility Audit page</a>. It is separate from these plans and is not the Starter audit.</p>
         <p class="disclaimer">None of this is a guarantee of citation or ranking. We can’t guarantee results. We optimise your site to improve its effectiveness with AI.</p>
+      </div>
+    </section>
+
+    <section class="section addons" id="add-ons" aria-labelledby="addons-title">
+      <div class="wrap split">
+        <h2 class="section__title" id="addons-title" data-reveal>Add-<em>ons.</em></h2>
+        <div class="split__side" data-reveal>
+          <p class="lede">Extras for any plan, priced with you.</p>
+          <dl class="addons__list">
+            <div><dt>Extra brands</dt><dd>Track more brands than your plan includes.</dd><dd class="addons__price">Contact us</dd></div>
+            <div><dt>Extra pages of Answer-Ready Content</dt><dd>More of your pages restructured into clear, citable answers.</dd><dd class="addons__price">Contact us</dd></div>
+            <div><dt>One-time schema and llms.txt implementation</dt><dd>We add structured data and an llms.txt file to your site once, with your team.</dd><dd class="addons__price">Contact us</dd></div>
+            <div><dt>Team workshops</dt><dd>Internal AI Readiness sessions to help your team adopt AI tools well.</dd><dd class="addons__price">Contact us</dd></div>
+            <div><dt>White-label reports for agencies</dt><dd>Reports under your agency’s brand, for your clients.</dd><dd class="addons__price">Contact us</dd></div>
+          </dl>
+          <a class="button" href="/contact" data-track="CTA Click" data-track-label="Pricing: Add-ons">Ask about add-ons</a>
+        </div>
       </div>
     </section>
 
@@ -214,11 +343,15 @@
           </details>
           <details class="faq__item">
             <summary>How long until we see results?</summary>
-            <p>The snapshot is delivered within a week. How soon assistants reflect changes to your site varies, and we can’t promise a timeline.</p>
+            <p>How soon assistants reflect changes to your site varies, and we can’t promise a timeline.</p>
           </details>
           <details class="faq__item">
             <summary>Do I need a new website?</summary>
             <p>No. We work with the site you have, and rebuild key pages rather than the whole site.</p>
+          </details>
+          <details class="faq__item">
+            <summary>How do cancellation and refunds work?</summary>
+            <p>Plans are monthly and renew until you cancel. You can cancel at any time in the Stripe customer portal (<a href="https://billing.stripe.com/p/login/8x2aEW9sYaf0cYd6Q3gQE00" rel="noopener">Manage or cancel your subscription</a>), and your plan stays active until the end of the month you have paid for. Refunds are prorated by usage: the refund reflects how much of that month’s service was used. To ask for one, email contact@legibletechnologies.com. We issue refunds by hand, so allow some time for them to arrive. The full wording is on the <a href="/terms">terms and refunds</a> page.</p>
           </details>
         </div>
       </div>

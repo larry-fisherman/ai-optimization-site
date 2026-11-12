@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="560" height="160" viewBox="0 0 560 160">
+  <!-- Wordmark for light backgrounds (Stripe invoices, receipts, documents): the L mark with its
+       gradient plus "Legible" in Geist 500 Midnight #0A2540. Proportions follow og-image.svg.
+       logo-wordmark.png is rendered from this file at 2x with a transparent background; see README. -->
+  <defs>
+    <style>
+      @font-face { font-family: "Geist"; font-weight: 100 900; src: url("../fonts/Geist-Variable.woff2") format("woff2"); }
+      .sans { font-family: "Geist", system-ui, sans-serif; }
+    </style>
+    <linearGradient id="mark" x1="0" y1="0" x2="0" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#60A5FA"/>
+      <stop offset=".55" stop-color="#3B82F6"/>
+      <stop offset="1" stop-color="#2563EB"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(16 16)" fill="url(#mark)">
+    <path d="M0 31C0 25.6 2.4 21.6 7 18.6L32.6 1.5C35 -.1 38 1.2 38 4.2V112C38 120.8 30.8 128 22 128H9C4 128 0 124 0 119Z"/>
+    <path d="M39.6 128C36.5 128 34.6 124.9 36.2 122.3L52.8 94C54.2 91.5 55.8 90 58.7 90H108.6C111.1 90 112.5 92.7 111.1 94.7L93.4 124.6C92 127 90.6 128 87.6 128Z"/>
+  </g>
+  <text id="word" x="163" y="128" class="sans" font-size="112" font-weight="500" letter-spacing="-2.4" fill="#0A2540">Legible</text>
+</svg>

@@ -12,11 +12,17 @@ Every website now has two readers: a person with a browser, and a language model
 - Brand Signal Monitoring: tracking how AI describes a business over time, and fixing drift at the source.
 - Internal AI Readiness: helping teams adopt AI tools well (optional add-on).
 
-## Packages
+## Pricing
 
-- Free AI snapshot: a first look at how ChatGPT, Gemini and Perplexity describe a business today. Price: free. Timeline: within a week. This is separate from the free automated preview on the AI Visibility Audit page (https://legibletechnologies.com/ai-visibility-audit), which is generated automatically from a homepage, is not a measurement and is not the full audit.
-- AI visibility audit: how a business shows up across AI assistants today, and who gets cited instead. Legible also works with the business's team and engineers to implement the recommended changes to improve AI visibility. Pricing varies with scope and complexity; contact us for a quote. Timeline: scoped with your quote.
-- Monitoring retainer: tracking how AI describes a business over time, and fixing drift at the source. Includes ongoing recommendations and re-checks as assistants change, and working with the business's team and engineers to implement updates. Pricing varies with scope and complexity; contact us for a quote. Term: scoped with your quote.
+Four monthly plans; prices, billed per month excluding VAT, are on the pricing page (https://legibletechnologies.com/packages). Paid plans renew monthly until cancelled; customers cancel in the Stripe customer portal, and refunds are prorated by usage and issued by hand on request (terms: https://legibletechnologies.com/terms).
+
+- Starter: 50 prompts checked daily, 3 AI engines, 1 brand. Includes a recurring AI Visibility Audit and a monthly summary.
+- Growth: 125 prompts checked daily, 4 AI engines, 3 brands. Everything in Starter, plus Machine-Readable Foundations and Brand Signal Monitoring.
+- Pro: 300 prompts checked daily, 4 AI engines, 10 brands. Everything in Growth, plus Answer-Ready Content.
+- Enterprise: custom prompts, all AI engines, unlimited brands. Everything in Pro, plus Internal AI Readiness and dedicated support. Priced and agreed with each client.
+- Add-ons (priced on request): extra brands, extra pages of Answer-Ready Content, one-time schema and llms.txt implementation, team workshops, white-label reports for agencies.
+
+The free automated preview on the AI Visibility Audit page (https://legibletechnologies.com/ai-visibility-audit) is separate from these plans: it is generated automatically by one AI assistant, is not a measurement and is not the Starter audit.
 
 ## Method
 
@@ -31,7 +37,7 @@ Every website now has two readers: a person with a browser, and a language model
 
 ## Pages
 
-- [Packages and FAQ](https://legibletechnologies.com/packages)
+- [Pricing and FAQ](https://legibletechnologies.com/packages)
 - [About](https://legibletechnologies.com/about)
 - [Contact](https://legibletechnologies.com/contact)
 - [AI Visibility Audit](https://legibletechnologies.com/ai-visibility-audit)
@@ -40,6 +46,7 @@ Every website now has two readers: a person with a browser, and a language model
 - [Brand Signal Monitoring](https://legibletechnologies.com/brand-signal-monitoring)
 - [Internal AI Readiness](https://legibletechnologies.com/internal-ai-readiness)
 - [Privacy notice](https://legibletechnologies.com/privacy)
+- [Terms and refunds](https://legibletechnologies.com/terms)
 
 ## Contact
 

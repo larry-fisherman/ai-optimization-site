@@ -133,6 +133,16 @@ class Guardrails(unittest.TestCase):
             for p in pats:
                 self.assertIsNone(p.search(src), name)
 
+    def test_checkout_js_has_no_stripe_ids_or_keys(self):
+        src = read(os.path.join(ROOT, 'js', 'checkout.js'))
+        self.assertIsNone(re.search(r'\b(?:price|prod|coupon|cs|pk|sk|rk|whsec)_[A-Za-z0-9]', src))
+        self.assertIn("fetch('/api/checkout'", src)
+
+    def test_no_stripe_keys_in_deploy_set(self):
+        pat = re.compile(r'\b(?:pk|sk|rk)_(?:live|test)_[A-Za-z0-9]+')
+        hits = [rel(f) for f in text_files() if pat.search(read(f))]
+        self.assertEqual(hits, [], 'Stripe key-shaped value in the deploy set')
+
     def test_wrangler_config(self):
         cfg = json.loads(strip_jsonc(read(os.path.join(ROOT, 'wrangler.jsonc'))))
         self.assertEqual(cfg['main'], 'worker/index.js')

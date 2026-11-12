@@ -153,7 +153,7 @@ class JsonLd(unittest.TestCase):
         src = read('packages.html')
         docs = [json.loads(b) for b in ld_blocks(src)]
         faq = next(d for d in docs if d.get('@type') == 'FAQPage')
-        self.assertEqual(len(faq['mainEntity']), 4)
+        self.assertEqual(len(faq['mainEntity']), 5)
         section = re.search(r'<section[^>]*id="faq".*?</section>', src, re.S).group(0)
         visible = [html.unescape(s) for s in re.findall(r'<summary>(.*?)</summary>', section, re.S)]
         self.assertEqual(len(visible), len(faq['mainEntity']))
@@ -269,6 +269,22 @@ class Claims(unittest.TestCase):
                 allowed.add(LENS_PRICE)
             with self.subTest(page=p):
                 self.assertEqual(set(amount.findall(src)) - allowed, set())
+
+
+class Terms(unittest.TestCase):
+    def test_terms_page(self):
+        self.assertTrue(os.path.isfile(os.path.join(ROOT, 'terms.html')))
+        self.assertIn(BASE + '/terms', sitemap_locs())
+        src = read('terms.html')
+        self.assertIn('cancel at any time in the Stripe customer portal', src)
+        self.assertIn('Manage or cancel your subscription', src)
+        self.assertIn('prorated by usage', src)
+        self.assertIn('not legal advice', src.lower())
+
+    def test_linked_from_pricing_and_privacy(self):
+        for p in ('packages.html', 'privacy.html'):
+            with self.subTest(page=p):
+                self.assertIn('href="/terms"', read(p))
 
 
 class EveryPage(unittest.TestCase):

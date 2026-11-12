@@ -1,6 +1,7 @@
 // Legible Worker: serves /api/* only. The site itself is static (see wrangler.jsonc).
 import { jsonResponse } from './lib/http.js';
 import { handleAudit } from './lib/audit.js';
+import { handleCheckout, handleStripeWebhook } from './lib/checkout.js';
 
 export { jsonResponse };
 
@@ -16,6 +17,9 @@ export function originAllowed(request) {
 // Routes are filled in by later steps. Each entry: path -> { methods, handler, skipOrigin }.
 export const routes = {
   '/api/audit': { methods: ['POST'], handler: (request, env, ctx) => handleAudit(request, env, ctx) },
+  '/api/checkout': { methods: ['POST'], handler: (request, env, ctx) => handleCheckout(request, env, ctx) },
+  // Authenticated by the Stripe-Signature header, not by Origin.
+  '/api/stripe-webhook': { methods: ['POST'], skipOrigin: true, handler: (request, env, ctx) => handleStripeWebhook(request, env, ctx) },
 };
 
 export async function handleRequest(request, env, ctx) {

@@ -129,17 +129,45 @@
         <p class="lede page-hero__lede">How you show up across ChatGPT, Gemini, Perplexity and AI search today, and who gets cited instead of you.</p>
       </div>
     </section>
+    <section class="section audit-preview" aria-labelledby="preview-title">
+      <div class="wrap">
+        <div class="page__body">
+          <h2 class="page__h2" id="preview-title">Free automated preview</h2>
+          <p>Enter your email and your website. We ask Claude, an AI assistant, what it knows about your business and who it recommends in your category, then email you the answers. It is an automated preview, not a measurement and not the full audit described below. Claude answers from its training knowledge without live web search, other assistants may answer differently, the answers can be incomplete or wrong, and nothing here promises results.</p>
+          <div class="audit-form">
+            <form class="audit-form__live" id="preview" method="post">
+              <div class="audit-form__field">
+                <label for="af-website">Your website (for example, yourcompany.com)</label>
+                <input id="af-website" name="website" type="text" inputmode="url" autocomplete="url" required maxlength="300">
+              </div>
+              <div class="audit-form__field">
+                <label for="af-email">Your email (required)</label>
+                <input id="af-email" name="email" type="email" autocomplete="email" required maxlength="254">
+              </div>
+              <div class="cf-turnstile" data-sitekey="0x4AAAAAAF8HABnpek6Z3rcS" data-theme="dark"></div>
+              <div class="audit-form__actions">
+                <button class="button button--pill" type="submit">Send my preview</button>
+                <p class="audit-form__status" role="status" aria-live="polite" data-form-status></p>
+              </div>
+              <p class="audit-form__meta">Each email address can request two previews. We store your email, website and the preview for 12 months. Your business name, category and website address are sent to Anthropic, which generates the answers. See the <a href="/privacy">privacy notice</a>.</p>
+            </form>
+            <p class="audit-form__fallback">Prefer to ask us directly? <a href="/contact?topic=audit">Use the contact page</a>.</p>
+          </div>
+          <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
+        </div>
+      </div>
+    </section>
     <section class="section">
       <div class="wrap">
         <div class="page__body">
-          <h2 class="page__h2">What it involves</h2>
+          <h2 class="page__h2">What the full audit involves</h2>
           <ul class="checklist">
             <li>We ask the assistants your customers use about you.</li>
             <li>We map exactly what they say and who they cite instead.</li>
             <li>We look across ChatGPT, Gemini, Perplexity and AI search.</li>
           </ul>
           <h2 class="page__h2">Where it fits</h2>
-          <p>This is the Read step of our method. See the <a href="/packages">packages</a> and ask which one fits your site.</p>
+          <p>This is the Read step of our method. The free preview above is a quick automated look at what one AI assistant says; the audit is the full review. See the <a href="/packages">packages</a> and ask which one fits your site.</p>
           <div class="page__actions">
             <a class="button" href="/contact" data-track="CTA Click">Get in touch</a>
             <a class="link-arrow" href="./#services">All services <span aria-hidden="true">↑</span></a>

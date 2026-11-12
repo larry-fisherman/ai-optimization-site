@@ -19,7 +19,13 @@
 		"crons": ["0 3 * * *"]
 	},
 	"vars": {
-		"ENVIRONMENT": "production"
+		"ENVIRONMENT": "production",
+		"ANTHROPIC_MODEL": "claude-sonnet-5-5",
+		"ANTHROPIC_EXTRACT_MODEL": "claude-sonnet-5-5",
+		"EMAIL_FROM": "Legible <lucas@legibletechnologies.com>",
+		"DAILY_AUDIT_CAP": "50",
+		"PER_EMAIL_LIMIT": "2",
+		"PER_IP_LIMIT": "5"
 	},
 	// Wrangler environments do not inherit assets, bindings, triggers or vars,
 	// so the staging block repeats them with its own Worker name and database.
@@ -44,7 +50,13 @@
 				"crons": ["0 3 * * *"]
 			},
 			"vars": {
-				"ENVIRONMENT": "staging"
+				"ENVIRONMENT": "staging",
+				"ANTHROPIC_MODEL": "claude-sonnet-5-5",
+				"ANTHROPIC_EXTRACT_MODEL": "claude-sonnet-5-5",
+				"EMAIL_FROM": "Legible <lucas@legibletechnologies.com>",
+				"DAILY_AUDIT_CAP": "50",
+				"PER_EMAIL_LIMIT": "2",
+				"PER_IP_LIMIT": "5"
 			}
 		}
 	}

@@ -1,18 +1,10 @@
 // Legible Worker: serves /api/* only. The site itself is static (see wrangler.jsonc).
+import { jsonResponse } from './lib/http.js';
+import { handleAudit } from './lib/audit.js';
 
-const SECURITY_HEADERS = {
-  'Cache-Control': 'no-store',
-  'X-Content-Type-Options': 'nosniff',
-};
+export { jsonResponse };
 
 const RETENTION_MS = 365 * 24 * 60 * 60 * 1000;
-
-export function jsonResponse(body, status = 200, extra = {}) {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'Content-Type': 'application/json; charset=utf-8', ...SECURITY_HEADERS, ...extra },
-  });
-}
 
 // POST endpoints must carry an Origin equal to this site's origin.
 export function originAllowed(request) {
@@ -22,7 +14,9 @@ export function originAllowed(request) {
 }
 
 // Routes are filled in by later steps. Each entry: path -> { methods, handler, skipOrigin }.
-export const routes = {};
+export const routes = {
+  '/api/audit': { methods: ['POST'], handler: (request, env, ctx) => handleAudit(request, env, ctx) },
+};
 
 export async function handleRequest(request, env, ctx) {
   const url = new URL(request.url);

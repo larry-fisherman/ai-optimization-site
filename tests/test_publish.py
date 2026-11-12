@@ -159,6 +159,29 @@ class Guardrails(unittest.TestCase):
         self.assertTrue(re.fullmatch(r'[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}', db['database_id']))
         self.assertTrue(cfg['triggers']['crons'])
 
+    def test_worker_disclaimer_and_no_competitors(self):
+        files = [os.path.join(d, n) for d, _, names in os.walk(os.path.join(ROOT, 'worker')) for n in names if n.endswith(('.js', '.mjs'))]
+        src = {f: read(f) for f in files}
+        report = next(v for f, v in src.items() if f.endswith('report.js'))
+        self.assertIn('This is an automated preview, not a measurement.', report)
+        self.assertIn('one AI assistant', report)
+        self.assertIn('without live web search', report)
+        for f, text in src.items():
+            if f.endswith('.test.mjs'):
+                continue  # tests may mention names only to assert on them; none do today
+            for name in KNOWN_COMPETITORS:
+                self.assertIsNone(re.search(r'\b' + re.escape(name) + r'\b', text, re.I), f'{name} in {f}')
+
+    def test_wrangler_audit_vars(self):
+        cfg = json.loads(strip_jsonc(read(os.path.join(ROOT, 'wrangler.jsonc'))))
+        for env_cfg in (cfg, cfg['env']['staging']):
+            v = env_cfg['vars']
+            self.assertEqual(v['ANTHROPIC_MODEL'], 'claude-sonnet-5-5')
+            self.assertIn('@', v['EMAIL_FROM'])
+            for k in ('DAILY_AUDIT_CAP', 'PER_EMAIL_LIMIT', 'PER_IP_LIMIT'):
+                self.assertTrue(str(v[k]).isdigit(), k)
+            self.assertNotIn('TURNSTILE_SECRET', v)
+
     def test_csp_expectations(self):
         line = next(l for l in read(os.path.join(ROOT, '_headers')).splitlines() if 'Content-Security-Policy:' in l)
         csp = {}

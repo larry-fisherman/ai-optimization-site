@@ -11,6 +11,12 @@ export function initContact() {
   const fallback = document.querySelector('.contact-form__fallback a');
   const action = form.getAttribute('action') || '';
 
+  // /contact?topic=audit (the audit page's no-JS fallback) starts the message for the visitor.
+  const topic = new URLSearchParams(location.search).get('topic');
+  if (topic === 'audit' && form.elements.message && !form.elements.message.value) {
+    form.elements.message.value = 'I’d like an AI visibility preview for my website.';
+  }
+
   const say = (text, withEmail) => {
     status.textContent = text;
     if (withEmail && fallback) {

@@ -1,7 +1,10 @@
 # Names only. Copy to .dev.vars (gitignored) and fill in values locally.
-STRIPE_SECRET_KEY=
-STRIPE_WEBHOOK_SECRET=
+# Secrets (set per environment with: wrangler secret put <NAME> [--env staging])
 ANTHROPIC_API_KEY=
 RESEND_API_KEY=
-OWNER_NOTIFY_EMAIL=
 TURNSTILE_SECRET=
+OWNER_NOTIFY_EMAIL=
+STRIPE_SECRET_KEY=
+STRIPE_WEBHOOK_SECRET=
+# Non-secret vars live in wrangler.jsonc (ENVIRONMENT, ANTHROPIC_MODEL, ANTHROPIC_EXTRACT_MODEL, EMAIL_FROM,
+# DAILY_AUDIT_CAP, PER_EMAIL_LIMIT, PER_IP_LIMIT). Override them here for local runs if needed.

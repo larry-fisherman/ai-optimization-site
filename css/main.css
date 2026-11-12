@@ -875,6 +875,27 @@ main:focus-visible, .lens:focus-visible { outline-offset: 6px; }
 .contact-form__notice { color: var(--fg); padding-bottom: var(--space-m); border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
 .contact-form__fallback { margin-top: var(--space-l); color: var(--fg-soft); overflow-wrap: anywhere; }
 :is(.contact-form__notice, .contact-form__status, .contact-form__fallback) a { color: var(--fg); text-underline-offset: .2em; overflow-wrap: anywhere; }
+/* Audit preview form (ai-visibility-audit.html). Same look as the contact form; its own classes. */
+.audit-form__live { display: grid; gap: var(--space-m); margin-top: var(--space-l); }
+.audit-form__field { display: grid; gap: .5rem; }
+.audit-form label { font-size: var(--fs-small); color: var(--fg); }
+.audit-form input {
+  width: 100%; min-height: 3rem; padding: .7rem .9rem; color: var(--fg); font: inherit;
+  background: var(--night); border: 1px solid var(--field-line); border-radius: 10px;
+}
+.audit-form input:hover { border-color: rgba(229, 231, 235, .7); }
+.audit-form input:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-color: var(--focus); }
+.audit-form__actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-s) var(--space-l); }
+.audit-form__actions .button { cursor: pointer; }
+.audit-form__status { color: var(--accent-text); }
+.audit-form__status:empty { display: none; }
+.audit-form__meta, .audit-form__fallback { color: var(--fg-soft); font-size: var(--fs-small); }
+.audit-form :is(.audit-form__status, .audit-form__meta, .audit-form__fallback) a { color: var(--fg); text-underline-offset: .2em; }
+.audit-form__fallback { display: none; margin-top: var(--space-m); }
+/* no JS, or audit.js failed (.is-off): hide the form, show the contact link */
+html:not(.js) .audit-form__live, .audit-form.is-off .audit-form__live { display: none; }
+html:not(.js) .audit-form__fallback, .audit-form.is-off .audit-form__fallback { display: block; }
+.audit-preview { padding-block-end: 0; }
 .contact__meta { margin-top: var(--space-2xs); color: var(--fg-soft); font-size: var(--fs-small); overflow-wrap: anywhere; }
 
 /* ==========================================================================

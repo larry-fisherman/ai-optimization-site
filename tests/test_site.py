@@ -98,6 +98,25 @@ class SharedChrome(unittest.TestCase):
         self.assertIn('data-year', block(read('index.html'), 'footer'))
 
 
+class Booking(unittest.TestCase):
+    URL = 'https://calendly.com/lucas-legibletechnologies'
+
+    def test_only_one_calendly_url_and_it_is_https(self):
+        found = set()
+        for p, src in [(p, read(p)) for p in pages()] + [('llms.txt', read('llms.txt'))]:
+            found |= set(re.findall(r'(?i)(?:https?:)?(?://)?calendly\.com[^\s"\'<>)]*', src))
+        self.assertEqual(found, {self.URL})
+
+    def test_booking_link_on_key_pages(self):
+        for p in ('index.html', 'contact.html', 'packages.html'):
+            with self.subTest(page=p):
+                self.assertRegex(read(p), r'<a class="button button--pill" href="%s" rel="noopener" data-track="CTA Click"' % re.escape(self.URL))
+
+    def test_founded_by_line_only_on_about(self):
+        for p in pages():
+            self.assertEqual('Founded by Lucas' in read(p), p == 'about.html', p)
+
+
 class NoMailtoButtonsNoBadge(unittest.TestCase):
     def test_no_mailto_buttons(self):
         for p in pages():

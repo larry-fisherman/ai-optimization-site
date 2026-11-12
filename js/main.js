@@ -4,6 +4,7 @@ import { initReveal, revealAll } from './reveal.js';
 import { initNav } from './nav.js';
 import { initYear } from './year.js';
 import { initContact } from './contact.js';
+import { initAudit } from './audit.js';
 import { initHeroMedia } from './hero-media.js';
 
 const html = document.documentElement;
@@ -19,5 +20,6 @@ run(() => initReveal(mq), revealAll);
 run(initNav, () => html.classList.add('nav-off'));
 run(initYear, () => {});
 run(initContact, () => {});
+run(initAudit, () => document.querySelector('.audit-form')?.classList.add('is-off'));
 // Analytics is loaded on its own: if it is blocked or missing, nothing else is affected.
 run(() => { import('./analytics.js').then(m => m.initAnalytics()).catch(console.error); }, () => {});

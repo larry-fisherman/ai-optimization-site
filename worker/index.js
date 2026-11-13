@@ -21,6 +21,8 @@ export const routes = {
   // Authenticated by the Stripe-Signature header, not by Origin.
   '/api/stripe-webhook': { methods: ['POST'], skipOrigin: true, handler: (request, env, ctx) => handleStripeWebhook(request, env, ctx) },
 };
+// The endpoints registered in the Stripe dashboard use this spelling.
+routes['/api/stripe/webhook'] = routes['/api/stripe-webhook'];
 
 export async function handleRequest(request, env, ctx) {
   const url = new URL(request.url);

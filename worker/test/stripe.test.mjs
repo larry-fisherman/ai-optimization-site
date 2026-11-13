@@ -186,6 +186,8 @@ test('webhook: 503 without secret, 400 on bad signature, processed once, replay 
   // Through the router: no Origin needed (signature-authenticated); a bad signature never reaches D1 or the network.
   const viaRouter = await worker.fetch(new Request(ORIGIN + '/api/stripe-webhook', { method: 'POST', headers: { 'Stripe-Signature': 't=1,v1=' + '0'.repeat(64) }, body: payload }), env, ctx());
   assert.equal(viaRouter.status, 400);
+  const viaAlias = await worker.fetch(new Request(ORIGIN + '/api/stripe/webhook', { method: 'POST', headers: { 'Stripe-Signature': 't=1,v1=' + '0'.repeat(64) }, body: payload }), env, ctx());
+  assert.equal(viaAlias.status, 400);
   assert.equal((await hook(await signed(payload, 'whsec_other'))).status, 400);
   assert.equal(db.state.events.size, 0);
   const ok = await hook(await signed(payload));

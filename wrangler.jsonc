@@ -67,13 +67,13 @@
 				"DAILY_AUDIT_CAP": "50",
 				"PER_EMAIL_LIMIT": "2",
 				"PER_IP_LIMIT": "5",
-				// Stripe TEST mode IDs from tools/stripe-setup.mjs (empty until it runs).
-				"STRIPE_PRICE_STARTER": "",
-				"STRIPE_PRICE_GROWTH": "",
-				"STRIPE_PRICE_PRO": "",
-				"STRIPE_COUPON_STARTER": "",
-				"STRIPE_COUPON_GROWTH": "",
-				"STRIPE_COUPON_PRO": "",
+				// Stripe TEST mode IDs from tools/stripe-setup.mjs.
+				"STRIPE_PRICE_STARTER": "price_1Uans2Ces4mcSZ9DBILSdzby",
+				"STRIPE_PRICE_GROWTH": "price_1Uans3Ces4mcSZ9DG4dny2JH",
+				"STRIPE_PRICE_PRO": "price_1Uans5Ces4mcSZ9D1iDyoq09",
+				"STRIPE_COUPON_STARTER": "legible_starter_first_month",
+				"STRIPE_COUPON_GROWTH": "legible_growth_first_month",
+				"STRIPE_COUPON_PRO": "legible_pro_first_month",
 				// Test-mode customer portal login link (the static pages carry the live one).
 				"STRIPE_PORTAL_URL": "https://billing.stripe.com/p/login/test_8x2fZg4528jzbNi8stabK00"
 			}

@@ -287,6 +287,143 @@ class Terms(unittest.TestCase):
                 self.assertIn('href="/terms"', read(p))
 
 
+INDUSTRIES = ['saas', 'ecommerce', 'professional-services', 'retail', 'hospitality', 'travel', 'finance', 'insurance']
+
+
+class Industries(unittest.TestCase):
+    def test_page_set(self):
+        found = sorted(p for p in pages() if p.startswith('industry-'))
+        self.assertEqual(found, sorted('industry-%s.html' % s for s in INDUSTRIES))
+
+    def test_hub_and_home_list_in_market_fit_order(self):
+        want = ['/industry-%s' % s for s in INDUSTRIES]
+        hub = read('industries.html')
+        self.assertEqual([h for h in re.findall(r'href="(/industry-[^"]+)"', hub)], want)
+        home = re.search(r'<section[^>]*id="industries".*?</section>', read('index.html'), re.S).group(0)
+        self.assertEqual(re.findall(r'href="(/industry-[^"]+)"', home), want)
+        self.assertIn('href="/industries"', home)
+
+    def test_industry_pages(self):
+        for s in INDUSTRIES:
+            p = 'industry-%s.html' % s
+            src = read(p)
+            with self.subTest(page=p):
+                self.assertIn('href="/industries"', src)
+                self.assertRegex(src, r'<h1[^>]*>AI visibility for [^<]+</h1>')
+                graph = json.loads(ld_blocks(src)[0])['@graph']
+                types = [n['@type'] for n in graph]
+                self.assertIn('WebPage', types)
+                crumbs = next(n for n in graph if n['@type'] == 'BreadcrumbList')['itemListElement']
+                self.assertEqual([c['item'] for c in crumbs], [BASE + '/', BASE + '/industries', page_url(p)])
+                # example questions are labelled as examples
+                self.assertIn('Example questions customers ask assistants', src)
+                self.assertIn('Illustrative examples written by Legible', src)
+                # CTAs: the free preview, the booking link, pricing
+                self.assertIn('href="/ai-visibility-audit#preview"', src)
+                self.assertRegex(src, r'<a class="button button--pill" href="%s" rel="noopener" data-track="CTA Click"' % re.escape(Booking.URL))
+                self.assertIn('href="/packages"', src)
+                # no digits in the visible copy: no numbers or statistics unless sourced
+                main = re.search(r'<main.*?</main>', src, re.S).group(0)
+                self.assertNotRegex(re.sub(r'<[^>]+>', '', main), r'\d')
+
+    def test_regulated_industries_keep_compliance_with_client(self):
+        for s in ('finance', 'insurance'):
+            src = read('industry-%s.html' % s)
+            with self.subTest(page=s):
+                self.assertIn('general information', src)
+                self.assertIn('that review stays with you', src)
+
+
+PAGE_TYPES = ('WebPage', 'AboutPage', 'ContactPage')
+# Decorative images: alt="" on purpose, inside an aria-hidden container. Every other <img> needs real alt text.
+DECORATIVE_IMAGES = {('index.html', 'hero__poster')}
+
+
+def sitemap_lastmods():
+    tree = ET.parse(os.path.join(ROOT, 'sitemap.xml'))
+    ns = {'s': 'http://www.sitemaps.org/schemas/sitemap/0.9'}
+    return {u.find('s:loc', ns).text.strip(): u.find('s:lastmod', ns).text.strip()
+            for u in tree.getroot().findall('s:url', ns)}
+
+
+def indexable_pages():
+    return [p for p in pages() if p != '404.html' and p not in NOINDEX_PAGES]
+
+
+def page_graph(p):
+    out = []
+    for b in ld_blocks(read(p)):
+        d = json.loads(b)
+        out += d.get('@graph', [d])
+    return out
+
+
+class Seo(unittest.TestCase):
+    def test_unique_titles_and_descriptions(self):
+        for tag in (r'<title>([^<]+)</title>', r'<meta name="description" content="([^"]+)">'):
+            seen = {}
+            for p in pages():
+                v = re.search(tag, read(p)).group(1)
+                with self.subTest(page=p, tag=tag):
+                    self.assertNotIn(v, seen, f'{p} repeats {seen.get(v)}')
+                seen[v] = p
+
+    def test_every_sitemap_entry_has_lastmod(self):
+        mods = sitemap_lastmods()
+        self.assertEqual(set(mods), sitemap_locs())
+        for loc, mod in mods.items():
+            self.assertRegex(mod, r'^\d{4}-\d{2}-\d{2}$', loc)
+
+    def test_webpage_and_breadcrumbs(self):
+        for p in indexable_pages():
+            graph = page_graph(p)
+            with self.subTest(page=p):
+                nodes = [n for n in graph if n.get('@type') in PAGE_TYPES and n.get('url') == page_url(p)]
+                self.assertEqual(len(nodes), 1)
+                if p != 'index.html':
+                    crumbs = next(n for n in graph if n.get('@type') == 'BreadcrumbList')['itemListElement']
+                    self.assertEqual(crumbs[0]['item'], BASE + '/')
+                    self.assertEqual(crumbs[-1]['item'], page_url(p))
+
+    def test_date_modified_matches_sitemap_lastmod(self):
+        mods = sitemap_lastmods()
+        for p in indexable_pages():
+            node = next(n for n in page_graph(p) if n.get('@type') in PAGE_TYPES and n.get('url') == page_url(p))
+            with self.subTest(page=p):
+                self.assertEqual(node.get('dateModified'), mods[page_url(p)])
+
+    def test_images_have_size_and_alt(self):
+        for p in pages():
+            for img in re.findall(r'<img\b[^>]*>', read(p)):
+                with self.subTest(page=p, img=img[:60]):
+                    self.assertRegex(img, r'\swidth="\d+"')
+                    self.assertRegex(img, r'\sheight="\d+"')
+                    alt = re.search(r'\salt="([^"]*)"', img)
+                    self.assertIsNotNone(alt, 'missing alt')
+                    cls = re.search(r'\sclass="([^"]*)"', img)
+                    if (p, cls.group(1) if cls else '') in DECORATIVE_IMAGES:
+                        self.assertEqual(alt.group(1), '')
+                        continue
+                    text = alt.group(1).strip()
+                    self.assertGreaterEqual(len(text.split()), 2, 'alt text should describe the image')
+                    self.assertNotRegex(text, r'(?i)\.(png|jpe?g|webp|svg|gif)\b|^(image|photo|picture|img)\b')
+
+    def test_decorative_images_are_hidden(self):
+        src = read('index.html')
+        media = re.search(r'<div class="hero__media" aria-hidden="true">.*?</div>', src, re.S).group(0)
+        self.assertIn('class="hero__poster"', media)
+
+    def test_robots(self):
+        src = read('robots.txt')
+        groups = [g for g in src.split('\n\n') if 'User-agent:' in g]
+        self.assertTrue(groups)
+        for g in groups:
+            with self.subTest(group=g.splitlines()[-1]):
+                for path in ('/api/', '/pricing-thanks', '/pricing-thanks.html'):
+                    self.assertIn('Disallow: %s\n' % path, g + '\n')
+        self.assertIn('Sitemap: %s/sitemap.xml' % BASE, src)
+
+
 class EveryPage(unittest.TestCase):
     def test_basics(self):
         for p in pages():

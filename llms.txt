@@ -24,6 +24,10 @@ Four monthly plans; prices, billed per month excluding VAT, are on the pricing p
 
 The free automated preview on the AI Visibility Audit page (https://legibletechnologies.com/ai-visibility-audit) is separate from these plans: it is generated automatically by one AI assistant, is not a measurement and is not the Starter audit.
 
+## Industries
+
+Legible works with businesses of any kind. Industry pages (https://legibletechnologies.com/industries) describe what AI assistants need from a site in each industry, with example questions labelled as illustrations: SaaS, e-commerce, professional services, retail, hospitality, travel, finance and insurance. Finance and insurance content is general; compliance review stays with the client.
+
 ## Method
 
 1. Read: ask the assistants customers use, and map what they say and who they cite.
@@ -45,6 +49,15 @@ The free automated preview on the AI Visibility Audit page (https://legibletechn
 - [Answer-Ready Content](https://legibletechnologies.com/answer-ready-content)
 - [Brand Signal Monitoring](https://legibletechnologies.com/brand-signal-monitoring)
 - [Internal AI Readiness](https://legibletechnologies.com/internal-ai-readiness)
+- [Industries](https://legibletechnologies.com/industries)
+- [AI visibility for SaaS](https://legibletechnologies.com/industry-saas)
+- [AI visibility for e-commerce](https://legibletechnologies.com/industry-ecommerce)
+- [AI visibility for professional services](https://legibletechnologies.com/industry-professional-services)
+- [AI visibility for retail](https://legibletechnologies.com/industry-retail)
+- [AI visibility for hospitality](https://legibletechnologies.com/industry-hospitality)
+- [AI visibility for travel](https://legibletechnologies.com/industry-travel)
+- [AI visibility for finance](https://legibletechnologies.com/industry-finance)
+- [AI visibility for insurance](https://legibletechnologies.com/industry-insurance)
 - [Privacy notice](https://legibletechnologies.com/privacy)
 - [Terms and refunds](https://legibletechnologies.com/terms)
 

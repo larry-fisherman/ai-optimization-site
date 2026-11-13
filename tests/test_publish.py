@@ -12,8 +12,11 @@ from urllib.parse import unquote, urlsplit
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
+# IndexNow key (public by design: it is served as /<key>.txt so search engines can confirm pings). README: SEO.
+INDEXNOW_KEY = '817594d3f525ba5b38edd6d05682195f'
+
 # The deploy set: must match the `cp` line in README.md (Deploy).
-DEPLOY_FILES = ['*.html', 'llms.txt', 'robots.txt', 'sitemap.xml', 'favicon.ico', '_headers', '_redirects']
+DEPLOY_FILES = ['*.html', 'llms.txt', 'robots.txt', 'sitemap.xml', 'favicon.ico', '_headers', '_redirects', INDEXNOW_KEY + '.txt']
 DEPLOY_DIRS = ['css', 'js', 'fonts', 'assets']
 FORBIDDEN_IN_DIST = ['.agent', '.venv', 'tests', 'tools', 'README.md', 'worker', 'migrations']
 
@@ -208,6 +211,20 @@ class Guardrails(unittest.TestCase):
         self.assertNotIn('unsafe-eval', line)
 
 
+class IndexNow(unittest.TestCase):
+    def test_key_file(self):
+        self.assertRegex(INDEXNOW_KEY, r'^[0-9a-f]{32}$')
+        path = os.path.join(ROOT, INDEXNOW_KEY + '.txt')
+        self.assertEqual(read(path), INDEXNOW_KEY)
+        self.assertIn(path, deploy_files())
+        # exactly one key file at the root, and it is the one the README documents
+        keys = [n for n in os.listdir(ROOT) if re.fullmatch(r'[0-9a-f]{32}\.txt', n)]
+        self.assertEqual(keys, [INDEXNOW_KEY + '.txt'])
+        readme = read(os.path.join(ROOT, 'README.md'))
+        self.assertIn('https://api.indexnow.org/indexnow', readme)
+        self.assertIn(INDEXNOW_KEY, readme)
+
+
 class DeployCompleteness(unittest.TestCase):
     def test_local_references_resolve_in_deploy_set(self):
         shipped = {os.path.abspath(f) for f in deploy_files()}
@@ -236,7 +253,8 @@ class DeployCompleteness(unittest.TestCase):
 
     def test_readme_cp_line_covers_deploy_set(self):
         line = next(l for l in read(os.path.join(ROOT, 'README.md')).splitlines() if l.startswith('mkdir -p dist'))
-        for name in ('*.html', 'llms.txt', 'robots.txt', 'sitemap.xml', 'favicon.ico', '_headers', 'css', 'js', 'fonts', 'assets'):
+        for name in ('*.html', 'llms.txt', 'robots.txt', 'sitemap.xml', 'favicon.ico', '_headers', 'css', 'js', 'fonts', 'assets',
+                     INDEXNOW_KEY + '.txt'):
             self.assertIn(name, line)
         for name in ('tests', 'tools', '.agent', '.venv', 'README.md'):
             self.assertNotIn(name, line)

@@ -2,15 +2,16 @@
 
 A small multi-page marketing site for **Legible**, a studio that gets businesses found, understood and cited by AI assistants and answer engines. The concept is "Two Readers": every website now has a human reader and a machine reader. An interactive demo ("the Lens"), in the home page's "two readers" section below the hero, shows the same mock webpage as a person sees it and as an AI system parses it.
 
-It has a home page, a pricing page (`packages.html`, URL `/packages`, with the FAQ), an about page, a contact page (the form), five service pages, an industries hub with eight industry pages, a terms page, a privacy notice and a 404 page, all in one dark theme. Plain static HTML, CSS and vanilla ES modules. The site has no build step, and the Worker (`worker/`) has no npm dependencies. There is one optional third-party script (Plausible), loaded only when configured; the contact form posts to the configured endpoint.
+It has a home page, a pricing page (`packages.html`, URL `/packages`, with the FAQ), an about page, a contact page (the form), five service pages, an industries hub with eight industry pages, a resources hub, a blog with two posts, a sample report (fictional data), a methodology page, a research page, a results page (pilot results publishing soon), a guide to choosing an AI visibility tool, an agencies page, a terms page, a privacy notice, a noindex Checkout thanks page and a 404 page, all in one dark theme. Plain static HTML, CSS and vanilla ES modules. The site has no build step, and the Worker (`worker/`) has no npm dependencies. There is one optional third-party script (Plausible), loaded only when configured; the contact form posts to the configured endpoint.
 
 Run the site checks (stdlib only) after any edit:
 
 ```sh
 python3 -m unittest discover -s tests
+node --test 'worker/test/*.test.mjs'   # the Worker's unit tests (Node 22+)
 ```
 
-The agent gate (`.agent/gate.log`) finds no test command for this repo and logs the test stage as skipped, so run the command above by hand.
+The agent gate (`.agent/gate.log`) finds no test command for this repo and logs the test stage as skipped, so run both commands above by hand.
 
 ## Preview locally
 
@@ -29,7 +30,9 @@ Nothing needs building, but don't publish the whole folder. A static host serves
 mkdir -p dist && cp -R *.html llms.txt robots.txt sitemap.xml favicon.ico _headers 817594d3f525ba5b38edd6d05682195f.txt css js fonts assets dist/
 ```
 
-That makes a clean `dist/` folder (ignored by git); it includes `favicon.ico`, `_headers` (the security headers, see below) and `817594d3f525ba5b38edd6d05682195f.txt` (the IndexNow key, see SEO). If you add a `_redirects` file, add it to the line too. `tests/` and `tools/` stay out of it. If you have removed files from the site since the last copy, delete `dist/` first. Deploy that folder:
+That makes a clean `dist/` folder (ignored by git); it includes `favicon.ico`, `_headers` (the security headers, see below) and `817594d3f525ba5b38edd6d05682195f.txt` (the IndexNow key, see SEO). If you add a `_redirects` file, add it to the line too. `tests/`, `tools/`, `worker/`, `migrations/` and `.dev.vars*` stay out of it (`test_dist_is_clean` checks a built `dist/`). If you have removed files from the site since the last copy, delete `dist/` first.
+
+Production runs on **Cloudflare Workers** (`wrangler.jsonc`, see Worker and staging below): the Worker serves `dist/` as static assets and handles `/api/*` (the free preview and Stripe Checkout). The other hosts below can serve the static pages only; on them the preview form and the Start buttons fall back to the contact page. Deploy that folder:
 
 - **Netlify:** drag `dist/` into the dashboard (Sites → Deploy manually). With a connected repo, set the build command to the line above and the publish directory to `dist`.
 - **Vercel:** `vercel deploy dist` (framework preset "Other", no build command). With a connected repo, set the build command to the line above and the output directory to `dist`.
@@ -42,7 +45,14 @@ Most hosts gzip/brotli text files and cache static assets by default. Lighthouse
 
 ### Worker and staging
 
-`wrangler.jsonc` serves `./dist` as static assets and runs `worker/index.js` for `/api/*` only (`assets.run_worker_first`). The top level is production (`ai-optimization-site`, D1 `legible-prod`); `env.staging` is `ai-optimization-site-staging` with D1 `legible-staging`. Wrangler environments do not inherit assets, bindings, triggers or vars, so staging repeats them. Both bind the database as `DB` and run a daily cron that deletes audit rows older than 12 months. Build `dist/` first (the line above). Secret names are listed in `.dev.vars.example`; real values never enter the repo.
+`wrangler.jsonc` serves `./dist` as static assets and runs `worker/index.js` for `/api/*` only (`assets.run_worker_first`; without it the `404-page` handling would answer `/api/*` with the 404 page). The top level is production (`ai-optimization-site`, D1 `legible-prod`); `env.staging` is `ai-optimization-site-staging` with D1 `legible-staging`. Wrangler environments do not inherit assets, bindings, triggers or vars, so staging repeats them. Both bind the database as `DB` and run a daily cron (`0 3 * * *`) that deletes audit rows older than 12 months and prunes old rate-limit rows. Build `dist/` first (the line above).
+
+- **Routes:** `POST /api/audit` (free preview), `POST /api/checkout` (Stripe Checkout), `POST /api/stripe-webhook`, also routed as `POST /api/stripe/webhook` (the path registered in the Stripe dashboard for both environments). Any other `/api/*` path answers JSON 404. Every POST except the webhook must come from the site's own `Origin`.
+- **D1 migrations** (`migrations/`, applied in order, staging first): `0001_init.sql` (tables `audit_requests`, `rate_limits`, `stripe_events`, `subscriptions`) and `0002_audit_findings.sql` (adds the nullable `findings` column to `audit_requests`). Apply a migration before deploying code that needs it.
+- **Secrets** (per environment, `npx wrangler secret put <NAME> [--env staging]`; names only in `.dev.vars.example`, real values never enter the repo): `ANTHROPIC_API_KEY`, `RESEND_API_KEY`, `TURNSTILE_SECRET`, `OWNER_NOTIFY_EMAIL`, `STRIPE_SECRET_KEY` (staging: test key; production: live key at go-live), `STRIPE_WEBHOOK_SECRET` (the signing secret of that environment's webhook endpoint). Non-secret settings are `vars` in `wrangler.jsonc` (see Configuration).
+- **Staging vs production:** staging is the preview, on its own workers.dev URL with its own database, Stripe test keys and test-mode IDs, Turnstile test keys if wanted, and a throwaway inbox. Try every change there (including the console CSP check) before a production deploy. Production gets live values only when the owner says go live (see Go-live checklist).
+- **Cloudflare Access on staging:** if the staging host is protected by Cloudflare Access, Stripe cannot log in, so its webhook calls are blocked before they reach the Worker. Add an Access policy with the action **Bypass** for the path `/api/stripe/webhook` (and `/api/stripe-webhook` if that is the registered URL) on the staging hostname. The Worker still authenticates those calls by their `Stripe-Signature`.
+- **Workers Builds (Git-connected deploys):** set the build command to the `cp` line above and the deploy command to `npx wrangler deploy` (add `--env staging` for a staging build).
 
 ```sh
 npx wrangler dev                                          # local, uses .dev.vars
@@ -57,7 +67,20 @@ npx wrangler secret put <NAME>                            # production secret
 npx wrangler d1 migrations apply DB --remote              # production schema
 ```
 
-Preview vs production: staging is the preview. Try every change there (including the console CSP check) before a production deploy. Use Stripe test keys, Turnstile test keys and a throwaway email only in staging; production gets live values only when the owner says go live. Apply a migration to staging before production.
+## Go-live checklist
+
+Separate from the code: do these in order when the owner says go live. Until then production keeps empty Stripe IDs and `/api/checkout` answers 503.
+
+Before step 1, in the dashboards: Stripe Tax set up in **live** mode (origin address, registrations, default product tax code); the live customer portal enabled (cancel at period end, payment method update, invoice history); the sending domain of `EMAIL_FROM` verified in Resend (SPF/DKIM); the Turnstile widget allows the production hostname; a **live** webhook endpoint `https://legibletechnologies.com/api/stripe/webhook` with the events `checkout.session.completed`, `customer.subscription.updated`, `customer.subscription.deleted` and `invoice.payment_failed` (its signing secret is needed in step 1).
+
+1. Production secrets, each with `npx wrangler secret put <NAME>` (no `--env`): `ANTHROPIC_API_KEY`, `RESEND_API_KEY`, `TURNSTILE_SECRET`, `OWNER_NOTIFY_EMAIL`, `STRIPE_SECRET_KEY` (the **live** key), `STRIPE_WEBHOOK_SECRET` (the **live** endpoint's signing secret).
+2. With the live key in your shell (`STRIPE_SECRET_KEY`), run `node tools/stripe-setup.mjs --live` and paste the printed `STRIPE_PRICE_*` and `STRIPE_COUPON_*` IDs into the top-level (production) `vars` in `wrangler.jsonc`.
+3. `npx wrangler d1 migrations apply DB --remote` (applies `0001` and `0002` to `legible-prod` if not yet applied).
+4. Workers Builds for production: build command = the `cp` line in Deploy, deploy command = `npx wrangler deploy`.
+5. Merge `growth-build` into `main` (this triggers the production build).
+6. Smoke tests on `https://legibletechnologies.com`: home and a few inner pages load with no console CSP violations; `/api/nope` answers JSON 404; one free preview request end to end (email arrives with the disclaimer, owner notification arrives, the D1 row is `sent`); one Checkout per paid tier reaches Stripe showing $1 plus tax today and the renewal price (cancel or refund the live test purchase by hand); the live webhook shows successful deliveries in the Stripe dashboard; the footer's "Manage subscription" link opens the portal.
+7. IndexNow ping (see SEO).
+8. Resubmit `https://legibletechnologies.com/sitemap.xml` in Google Search Console and Bing Webmaster Tools.
 
 ## SEO
 
@@ -96,7 +119,7 @@ Preview vs production: staging is the preview. Try every change there (including
   - Products, Prices and coupons: `STRIPE_SECRET_KEY=<test key> node tools/stripe-setup.mjs` creates (or reuses) the products `legible_starter`/`legible_growth`/`legible_pro`, monthly USD Prices with `tax_behavior=exclusive` ($69, $149, $349; lookup keys `legible_<tier>_monthly`) and coupons `legible_<tier>_first_month` (`amount_off` = price minus $1, `duration=once`, limited to that product), and prints only the `vars` lines to paste into the staging block. It refuses a key that is not `sk_test_`/`rk_test_` unless `--live` is passed (and then requires a live key). It never prints the key.
   - Owner setup, in order (staging first): (1) set `STRIPE_SECRET_KEY` in your shell to the test key and run `node tools/stripe-setup.mjs`; paste the printed IDs into `env.staging.vars`; (2) Stripe dashboard, test mode: Stripe Tax (origin address, registrations, default product tax code) so `automatic_tax` can calculate; (3) customer portal (test mode): allow cancel (at end of billing period, to match the terms page), payment method update and invoice history (done for the live link; the test link is set); (4) `npx wrangler secret put STRIPE_SECRET_KEY --env staging` (test key); (5) deploy staging, then add a webhook endpoint `https://<staging host>/api/stripe-webhook` in test mode with the events `checkout.session.completed`, `customer.subscription.updated`, `customer.subscription.deleted`, `invoice.payment_failed`, and `npx wrangler secret put STRIPE_WEBHOOK_SECRET --env staging` with its signing secret; (6) optional: terms URL in Settings → Public details, then `STRIPE_TOS_CONSENT` = `"true"`; (7) Customer emails: turn on receipts if wanted. Production repeats this with live values only when the owner says go live.
   - Local: `npx wrangler dev` with the test key in `.dev.vars`, and `stripe listen --forward-to localhost:8787/api/stripe-webhook` (its printed signing secret goes in `.dev.vars` as `STRIPE_WEBHOOK_SECRET`).
-- **Booking:** the only Calendly URL is `https://calendly.com/lucas-legibletechnologies`, an outbound link (`rel="noopener"`, `data-track="CTA Click"`) on the home hero, contact, packages (also the Enterprise "Talk to sales" button), `industries.html` and every industry page (and the Worker's limit message and preview email). A test requires that exact URL to be the only one on the site. Embedding the widget later would need `frame-src` and `script-src` additions in `_headers` and a privacy rewrite.
+- **Booking:** the only Calendly URL is `https://calendly.com/lucas-legibletechnologies`, an outbound link (`rel="noopener"`, `data-track="CTA Click"`) on the home hero, contact, packages (also the Enterprise "Talk to sales" button), `industries.html` and every industry page, `resources.html`, `sample-report.html`, `methodology.html`, `results.html`, `choosing-an-ai-visibility-tool.html` and `agencies.html` (and in `privacy.html`, the Worker's limit message and the preview email). A test requires that exact URL to be the only one on the site. Embedding the widget later would need `frame-src` and `script-src` additions in `_headers` and a privacy rewrite.
 - **Security headers:** `_headers` (Cloudflare Pages format, in the deploy root) sets a strict CSP (`default-src 'self'`, no inline script or style, `connect-src`/`form-action` limited to this origin and Formspree, `script-src` and `frame-src` also allowing Cloudflare Turnstile (`https://challenges.cloudflare.com`), `frame-ancestors 'none'`), `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy` and `Strict-Transport-Security`. The `js` class bootstrap lives in `js/boot.js` for that reason, and the Lens meter's width is set through CSSOM by `js/lens.js`. After editing it, load every page on a preview and check the console for violations.
 - **Analytics events** (create them as goals in the Plausible dashboard): `CTA Click` (every link with `data-track="CTA Click"`: the header's Get started, the hero, package and Get in touch links; props `label`, `page`), `Email Fallback Click` (the email link under the form; props `label`, `page`), `Contact Form Submit` (successful submit only), `Contact Form Error`, `Audit Preview Submit` and `Audit Preview Error` (the preview form), `Checkout Start` and `Checkout Error` (the pricing page's Start buttons; prop `label` = tier), and `404` (fired on `404.html`, props `path`). The Lens, copy buttons, menu and FAQ toggles are not tracked. For a tracked link that leaves the page (every CTA now leads to another page), `analytics.js` waits for Plausible's `callback`, or 300 ms at most, before navigating, so the event isn't lost. Clicks with a modifier key or a middle click open the link as usual and may go uncounted.
 
@@ -114,11 +137,19 @@ Preview vs production: staging is the preview. Try every change there (including
 | `privacy.html` | Privacy notice (US scaffold, not legal advice; have it reviewed) |
 | `terms.html` | Terms and refunds (draft for owner approval, not legal advice; have it reviewed): monthly renewal, $1 first month then the tier price plus tax, cancelling in the Stripe customer portal, refunds prorated by usage and issued by hand, the disclaimer, Enterprise agreed separately; `WebPage` and `BreadcrumbList` JSON-LD. Linked from the pricing page (tier notes and FAQ), `privacy.html`, the Checkout custom text and the shared footer |
 | `worker/index.js`, `worker/lib/`, `worker/test/` | The `/api/*` Worker: router, Origin check, scheduled cleanup, and `POST /api/audit` (`lib/audit.js` flow, `validate.js`, `disposable.js`, `turnstile.js`, `limits.js`, `fetchpage.js`, `anthropic.js` with the system prompt, `resend.js`, `report.js` email template), `POST /api/checkout` and `POST /api/stripe-webhook` (`lib/checkout.js`, with `lib/stripe.js`: tier allow-list, coupon math, Checkout parameters, form encoding, signature check). Plain ES modules, no dependencies; `node:test` tests with fake D1 and fake `fetch`; not deployed as an asset |
-| `migrations/0001_init.sql` | D1 schema (`audit_requests`, `rate_limits`, `stripe_events`, `subscriptions`); not deployed as an asset |
+| `migrations/0001_init.sql`, `migrations/0002_audit_findings.sql` | D1 schema (`audit_requests`, `rate_limits`, `stripe_events`, `subscriptions`) and the `findings` column; applied with `wrangler d1 migrations apply`; not deployed as an asset |
 | `.dev.vars.example` | Secret variable names only |
+| `resources.html` | Resources hub (`/resources`, linked from the shared footer): lists only finished items (the two blog posts, the comparison guide, the sample report, the methodology, the terms), then links to research, the blog and the agencies page; `WebPage` and `BreadcrumbList` JSON-LD |
+| `blog.html`, `blog-what-is-generative-engine-optimization.html`, `blog-how-ai-assistants-decide-which-businesses-to-mention.html` | Blog index and two explanatory posts written from general knowledge, with no statistics except the Aggarwal et al. finding (in its `research__finding` paragraph); each post has `WebPage`, `BlogPosting` (`author` = the Organization, `datePublished`/`dateModified`, matching the visible `<time>`) and `BreadcrumbList` (Home › Blog › post) JSON-LD; no newsletter form. The `Blog` test checks every `blog-*.html` |
+| `sample-report.html` | Sample report, every mock block labelled "Illustrative example, fictional data" (tested): a fictional business (Sample Ledger Co., `sampleledger.example`, in "Anytown") and obviously invented other names (Example Books & Tax, Fictional Accounting Group, Demo Street Bookkeepers). Part one mirrors the preview email in `worker/lib/report.js` section by section; part two shows what the paid plans add (assistants shown as Assistant A, B, C). No figures |
+| `methodology.html` | How the free automated preview works (the homepage fetch, the profile call, the two questions asked without the homepage and without live web search, the text checks in `worker/lib/findings.js`, the homepage note), its limits, and what the paid plans add. Keep it in step with `worker/lib/anthropic.js`, `findings.js` and `report.js` |
+| `research.html` | The Aggarwal et al. reference (the one sourced statistic) and an empty state for Legible's own research |
+| `results.html` | "Pilot results publishing soon": the pilot programme (limited scope, discounted, in exchange for feedback and permission to publish; terms "ask us"), how results will be reported, the Aggarwal reference. No client quotes, logos or figures; see Case-study template |
+| `choosing-an-ai-visibility-tool.html` | A neutral comparison guide: kinds of offering under aliases ("Platform A: a typical tracking-only tool", "Platform B", "Service C"), a criteria table, where Legible fits. No vendor names (the competitor-name test) and no claims about any vendor |
+| `agencies.html` | For agencies: referral and resale (terms agreed per agency), the white-label reports add-on available on request, CTAs to the Calendly link and `/contact?topic=agency` |
 | `404.html` | Not-found page, `noindex`, root-absolute paths, not in the sitemap |
 | `css/tokens.css` | Palette (the only place brand colours are defined: Midnight, Blue, Mist, Charcoal), the derived page surface `--night`, the accessible blue tints, the dark semantic tokens (`--bg`, `--fg`, `--fg-soft`, `--line`, `--grid-line`…), contrast table, `@font-face`, type scale, radii, spacing, motion tokens |
-| `css/main.css` | Reset, grid lines, bloom, buttons, nav, section primitives (`.section`, `.statement`, `.split`, `.numbered`, `.cols`), home sections, inner-page template (packages, FAQ, about, contact, service, privacy, 404), footer, reveals, print |
+| `css/main.css` | Reset, grid lines, bloom, buttons, nav, section primitives (`.section`, `.statement`, `.split`, `.numbered`, `.cols`), home sections, inner-page template (packages, FAQ, about, contact, service, privacy, 404), the sample report mock (`.report`), data tables (`.data-table` in a focusable `.table-scroll` region), blog post dates (`.post__meta`), footer, reveals, print |
 | `css/hero.css` | The Lens (in the home page's two-readers section): controls, stage, mock page, machine-layer annotations, lens ring, scan band, split, answer card |
 | `js/main.js` | Entry module: starts each module in isolation, with a no-JS fallback if one fails |
 | `js/lens.js` | Pointer lens, scan band, touch drag, Human/Machine view, Pause, business switcher, answer card; the mock page and the answer card reserve the tallest business's height, so switching never moves the page |
@@ -129,7 +160,7 @@ Preview vs production: staging is the preview. Try every change there (including
 | `js/boot.js` | Sets the `js` class before first paint (classic script in every `<head>`, so the CSP needs no inline script) |
 | `js/config.js` | `PLAUSIBLE_DOMAIN` (empty: analytics off), `PLAUSIBLE_SRC` |
 | `js/analytics.js` | Plausible loader (only when configured; inert while the domain is empty), `data-track` click events, `track()` |
-| `js/contact.js` | Contact form: fetch submit, success only on an OK response without `errors`, status messages, mailto fallback; `?topic=audit` pre-fills the message |
+| `js/contact.js` | Contact form: fetch submit, success only on an OK response without `errors`, status messages, mailto fallback; `?topic=audit` and `?topic=agency` pre-fill the message |
 | `js/checkout.js` | Pricing page: the `data-tier` Start links post `{tier}` to `/api/checkout` and go to the returned Stripe Checkout URL; errors show in `[data-checkout-status]` with a contact link; no JS leaves them as links to `/contact`. Never holds a price ID or key (tested) |
 | `pricing-thanks.html` | Checkout success page: `noindex`, no canonical, not in the sitemap (`NOINDEX_PAGES`), no personal or order data; links to the portal and the terms |
 | `js/audit.js` | Free preview form on the audit page: posts JSON to `/api/audit` with the Turnstile token; "check your inbox", limit (with Calendly link) and error messages; no JS or a failure shows a link to `/contact?topic=audit` instead |
@@ -141,7 +172,8 @@ Preview vs production: staging is the preview. Try every change there (including
 | `assets/hero/` | The hero's stock ocean footage, `ocean-540.mp4` (SD) and `ocean-720.mp4` (HD), its posters `ocean-poster-960.webp` / `ocean-poster-1280.webp` (frame 0 of the HD rendition), and `ocean-band-960.webp` / `ocean-band-1920.webp`, a Midnight-tinted strip of the clip's first frame behind the site header and the inner-page heroes; see Third-party media |
 | `llms.txt`, `robots.txt`, `sitemap.xml` | The machine-facing files (`robots.txt` disallows `/api/` and the thanks page; every sitemap entry has `<lastmod>`) |
 | `817594d3f525ba5b38edd6d05682195f.txt` | The IndexNow key file (contains only the key; deployed; see SEO) |
-| `tests/test_site.py` | Site checks (shared chrome, JSON-LD, FAQ and Service sync, placeholders, sitemap, canonicals, link and anchor integrity, the form's single home, the Lens's position, no marquee and `#shift` right after the hero, the hero video markup, wiring, CSS states, asset budgets and credits, the answer card's shared cell and reserved heights); not deployed |
+| `tests/test_publish.py` | Publish gate and deploy-set checks (no `PLACEHOLDER_` or `example.com`, competitor names, key-shaped secrets, `wrangler.jsonc` for both environments, CSP expectations, IndexNow key, the `cp` line); not deployed |
+| `tests/test_site.py` | Site checks (shared chrome, JSON-LD, FAQ and Service sync, placeholders, sitemap, canonicals, link and anchor integrity, the form's single home, the Lens's position, no marquee and `#shift` right after the hero, the hero video markup, wiring, CSS states, asset budgets and credits, the answer card's shared cell and reserved heights, claims and prices, booking link, terms, industries, SEO, sample-report label, blog posts); not deployed |
 | `tools/browser/` | Browser checks (Node + puppeteer-core + Chrome; see Browser checks); not deployed |
 | `tools/stripe-setup.mjs` | Creates or reuses the Stripe Products, tax-exclusive monthly Prices and first-month coupons; prints only IDs; test keys only unless `--live` (see Stripe Checkout); not deployed |
 | `tools/gzserve.py`, `tools/lighthouse.sh`, `tools/lighthouse_summary.py` | A gzip + cache-header static server and a Lighthouse runner with medians (see Audit); not deployed |
@@ -158,8 +190,10 @@ Preview vs production: staging is the preview. Try every change there (including
 
 ### Keeping things in sync
 
-- **Shared header and footer:** the footer links are the contact email, Industries (`/industries`), FAQ, Privacy, Terms and refunds (`/terms`), Manage subscription (the live Stripe customer portal login), `/llms.txt` and Back to top. Each page has `<!-- BEGIN shared:header -->…<!-- END shared:header -->` and the same for the footer. They are copied verbatim, byte for byte, from `index.html` into every page. `404.html` is the one exception: the same blocks with root-absolute links (`./#services` → `/#services`, page links are already root-absolute extensionless (`/packages`, `/packages#faq`) in every page, and `llms.txt` → `/llms.txt`). Edit `index.html`, then copy the blocks to the other pages. The nav marks the current page itself: `js/nav.js` sets `aria-current="page"` on the link whose page matches the URL (section links such as `./#services` are never marked), so the blocks stay identical.
-- **`dateModified` and `<lastmod>`:** keep each page's JSON-LD `dateModified` equal to its sitemap `<lastmod>` (see SEO).
+- **Shared header and footer:** the footer links are the contact email, Industries (`/industries`), Resources (`/resources`), FAQ, Privacy, Terms and refunds (`/terms`), Manage subscription (the live Stripe customer portal login), `/llms.txt` and Back to top. Each page has `<!-- BEGIN shared:header -->…<!-- END shared:header -->` and the same for the footer. They are copied verbatim, byte for byte, from `index.html` into every page. `404.html` is the one exception: the same blocks with root-absolute links (`./#services` → `/#services`, page links are already root-absolute extensionless (`/packages`, `/packages#faq`) in every page, and `llms.txt` → `/llms.txt`). Edit `index.html`, then copy the blocks to the other pages. The nav marks the current page itself: `js/nav.js` sets `aria-current="page"` on the link whose page matches the URL (section links such as `./#services` are never marked), so the blocks stay identical.
+- **`dateModified` and `<lastmod>`:** keep each page's JSON-LD `dateModified` equal to its sitemap `<lastmod>` (see SEO). On a blog post, also update the `BlogPosting` `dateModified`.
+- **New pages:** add each to `sitemap.xml`, the Pages list in `llms.txt`, and, if it is a finished resource, `resources.html` (and a new post to `blog.html`).
+- **Preview wording:** `methodology.html` and part one of `sample-report.html` describe the preview; change them with `worker/lib/anthropic.js`, `findings.js` and `report.js`.
 - **JSON-LD mirror:** the JSON-LD shown in the home page's Proof section ("View the JSON-LD") is a copy of the main `@graph` `<script type="application/ld+json">` in `index.html`'s `<head>`. If you edit one, update the other (HTML-escape `&`, `<`, `>` in the `<pre>`). `llms.txt` is no longer shown on the page, so it can change on its own.
 - **FAQ:** on `packages.html`, each visible answer in the FAQ section must equal the `text` of its question in the `FAQPage` JSON-LD in that page's `<head>`.
 - **Services:** the `Service` nodes in the `index.html` JSON-LD and on each service page share the same `@id`, name, `serviceType` and description. Change both.
@@ -178,7 +212,7 @@ node tools/browser/lens-stability.mjs   # Lens card + frame heights, .shift__clo
 node tools/browser/hero-media.mjs       # hero video: renditions, Pause/Play states, gating, failure, print, overlap
 node tools/browser/hero-contrast.mjs    # hero text contrast over every 0.25 s of both renditions (add --target 5 to tighten)
 node tools/browser/contact-layout.mjs   # contact two-column layout, stacking, tab order, submit message
-node tools/browser/band-contrast.mjs    # header + page-hero text, hover backings and focus rings over the ocean band, all 11 pages
+node tools/browser/band-contrast.mjs    # header + page-hero text, hover backings and focus rings over the ocean band, every root page
 node tools/browser/axe.mjs              # axe-core on home (motion, reduced motion, no JS) and contact
 ```
 
@@ -237,8 +271,24 @@ Not tokens, listed here with the reason:
 | Service pages' "Where it fits" | the five service pages: four name their method step (Internal AI Readiness has none), and each names the plans that include it (Audit: every plan; Foundations and Monitoring: Growth up; Answer-Ready Content: Pro up; Internal AI Readiness: Enterprise, workshops as an add-on) | confirm the method-step wording |
 | Hero footage | `assets/hero/`: a free stock clip (see Third-party media), not a commissioned asset | Pexels 6981292, "A Drone Footage of Ocean Waves"; replace if desired |
 | Fictional demo businesses | `js/demo-data.js` and the first business hard-coded in `index.html`: deliberate demo content, not a stand-in for real data | Hollis & Pine, Northgate Family Dental, Ledgerline on `.example` domains |
+| Sample report | `sample-report.html`: fictional business, answers, other names and findings, labelled "Illustrative example, fictional data" | Sample Ledger Co. (`sampleledger.example`); draft wording for owner approval |
+| Methodology, research, results | `methodology.html` (confirm the description of the preview and the paid-plan paragraph, which describes daily tracking as active (owner decision; the tracking engine is the next build)), `research.html`, `results.html` (pilot terms are "ask us" until the owner sets them) | draft wording for owner approval |
+| Blog, resources, comparison guide, agencies | the two `blog-*.html` posts, `blog.html`, `resources.html`, `choosing-an-ai-visibility-tool.html`, `agencies.html` (referral and resale terms "agreed with each agency"; white-label reports "on request") | draft wording for owner approval |
 
-There are no `TODO:` markers. The only statistic on the site is the research finding in the Proof section: Aggarwal et al., “GEO: Generative Engine Optimization,” KDD 2024 (<https://arxiv.org/abs/2311.09735>), worded as supplied. Legible's own pilot results are not published yet ("Pilot results publishing soon").
+There are no `TODO:` markers. The only statistic on the site is the research finding in the Proof section: Aggarwal et al., “GEO: Generative Engine Optimization,” KDD 2024 (<https://arxiv.org/abs/2311.09735>), worded as supplied. It also appears, worded identically, on `research.html` and in the GEO blog post. Legible's own pilot results are not published yet (`results.html`: "Pilot results publishing soon").
+
+### Case-study template (not deployed)
+
+`results.html` shows "Pilot results publishing soon" until a client result is ready. Before a result goes on that page (or anywhere on the site), fill in every line below and keep the filled copy with the client's consent record, outside the repo:
+
+- **Client and consent:** client name (or "anonymised" if they ask), who gave written consent, the date, and what they agreed may be published (name, logo, quote, figures).
+- **Dates:** when the work started, when the baseline was recorded and when each result was recorded.
+- **Metric definition:** what was counted, in plain words (for example, which prompts, which assistants, what counts as "named" or "cited").
+- **Data source:** where the numbers come from (Legible's own checks, the client's analytics, a named third-party tool) and how to reproduce them.
+- **Result:** the baseline and the later value, including results that did not move.
+- **Caveats:** anything else that changed in the same period.
+
+A published result also needs the `Claims` test updated on purpose (it fails on percentages, ratings, review markup and the words it bans), so no figure reaches the site by accident.
 
 ## Audit (2026-10-14: home and contact, with the ocean header band, the 1280/960 posters and the "Technologies" wordmark; 2026-11-12: home and the SaaS industry page)
 

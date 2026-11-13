@@ -1,4 +1,4 @@
-// Worst-case contrast over the ocean band (site header on all 11 pages, inner-page heroes on 10).
+// Worst-case contrast over the ocean band (site header on every root page, inner-page heroes on all but home).
 // For each page at 375, 768 and 1440 (and 960, where the header's "Technologies" first shows):
 //  - text: screenshot with all text made transparent (backgrounds stay), take the brightest pixel
 //    under each text box and composite the
@@ -11,9 +11,15 @@
 //  controls use their straight middle, 2px inside the border.
 // Reduced motion is on, so nothing animates under the screenshot. Usage: node band-contrast.mjs
 import { launch, page, sleep, check, done } from './_lib.mjs';
-const PAGES = ['index.html', '404.html', 'about.html', 'ai-visibility-audit.html', 'answer-ready-content.html',
-  'brand-signal-monitoring.html', 'contact.html', 'internal-ai-readiness.html', 'machine-readable-foundations.html',
-  'packages.html', 'privacy.html'];
+const PAGES = ['index.html', '404.html', 'about.html', 'agencies.html', 'ai-visibility-audit.html',
+  'answer-ready-content.html', 'blog-how-ai-assistants-decide-which-businesses-to-mention.html',
+  'blog-what-is-generative-engine-optimization.html', 'blog.html', 'brand-signal-monitoring.html',
+  'choosing-an-ai-visibility-tool.html', 'contact.html', 'industries.html', 'industry-ecommerce.html',
+  'industry-finance.html', 'industry-hospitality.html', 'industry-insurance.html',
+  'industry-professional-services.html', 'industry-retail.html', 'industry-saas.html', 'industry-travel.html',
+  'internal-ai-readiness.html', 'machine-readable-foundations.html', 'methodology.html', 'packages.html',
+  'pricing-thanks.html', 'privacy.html', 'research.html', 'resources.html', 'results.html', 'sample-report.html',
+  'terms.html'];
 const HEADER = ['.site-header .wordmark__text', '.site-header .wordmark__sub', '.site-nav__list a', '.site-header__cta', '.site-nav__toggle'];
 const HERO = ['.page-hero__title', '.page-hero__title em', '.page-hero__lede'];
 const PILL = /cta|toggle/;

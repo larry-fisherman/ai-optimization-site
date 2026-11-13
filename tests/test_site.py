@@ -628,6 +628,34 @@ class LensAnswerCard(unittest.TestCase):
                 self.assertIn("'%s'" % var, js)
 
 
+class SampleReport(unittest.TestCase):
+    def test_illustrative_label(self):
+        src = read('sample-report.html')
+        main = re.search(r'<main.*?</main>', src, re.S).group(0)
+        # every mock report block carries the label; the business lives on a .example domain
+        reports = re.findall(r'<article class="report".*?</article>', main, re.S)
+        self.assertTrue(reports)
+        for r in reports:
+            self.assertIn('Illustrative example, fictional data', r)
+        self.assertIn('sampleledger.example', main)
+
+
+class Blog(unittest.TestCase):
+    def test_posts(self):
+        posts = [p for p in pages() if p.startswith('blog-')]
+        self.assertTrue(posts)
+        index = read('blog.html')
+        for p in posts:
+            src = read(p)
+            with self.subTest(page=p):
+                post = next(n for n in page_graph(p) if n.get('@type') == 'BlogPosting')
+                self.assertRegex(post.get('datePublished', ''), r'^\d{4}-\d{2}-\d{2}$')
+                self.assertEqual(post['author']['@type'], 'Organization')
+                self.assertEqual(len(re.findall(r'<h1[\s>]', src)), 1)
+                self.assertIn('<time datetime="%s">' % post['datePublished'], src)
+                self.assertIn('href="/%s"' % p[:-len('.html')], index)
+
+
 class Research(unittest.TestCase):
     def test_research_block(self):
         src = read('index.html')

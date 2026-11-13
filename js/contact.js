@@ -11,10 +11,15 @@ export function initContact() {
   const fallback = document.querySelector('.contact-form__fallback a');
   const action = form.getAttribute('action') || '';
 
-  // /contact?topic=audit (the audit page's no-JS fallback) starts the message for the visitor.
+  // /contact?topic=audit (the audit page's no-JS fallback) and ?topic=agency (the agencies page)
+  // start the message for the visitor.
+  const PREFILL = {
+    audit: 'I’d like an AI visibility preview for my website.',
+    agency: 'I’m with an agency and I’d like to talk about referring or reselling Legible for our clients.',
+  };
   const topic = new URLSearchParams(location.search).get('topic');
-  if (topic === 'audit' && form.elements.message && !form.elements.message.value) {
-    form.elements.message.value = 'I’d like an AI visibility preview for my website.';
+  if (Object.hasOwn(PREFILL, topic || '') && form.elements.message && !form.elements.message.value) {
+    form.elements.message.value = PREFILL[topic];
   }
 
   const say = (text, withEmail) => {

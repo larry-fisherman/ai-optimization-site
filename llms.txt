@@ -60,6 +60,16 @@ Legible works with businesses of any kind. Industry pages (https://legibletechno
 - [AI visibility for insurance](https://legibletechnologies.com/industry-insurance)
 - [Privacy notice](https://legibletechnologies.com/privacy)
 - [Terms and refunds](https://legibletechnologies.com/terms)
+- [Sample report (illustrative example, fictional data)](https://legibletechnologies.com/sample-report)
+- [Results and pilot programme (pilot results publishing soon)](https://legibletechnologies.com/results)
+- [Methodology: how the free automated preview works and its limits](https://legibletechnologies.com/methodology)
+- [Research (the published research Legible cites)](https://legibletechnologies.com/research)
+- [Resources](https://legibletechnologies.com/resources)
+- [Blog](https://legibletechnologies.com/blog)
+- [What is generative engine optimization?](https://legibletechnologies.com/blog-what-is-generative-engine-optimization)
+- [How AI assistants decide which businesses to mention](https://legibletechnologies.com/blog-how-ai-assistants-decide-which-businesses-to-mention)
+- [How to choose an AI visibility tool (neutral guide, no vendors named)](https://legibletechnologies.com/choosing-an-ai-visibility-tool)
+- [For agencies (referral and resale; white-label reports on request)](https://legibletechnologies.com/agencies)
 
 ## Contact
 

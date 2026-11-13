@@ -762,6 +762,8 @@ main:focus-visible, .lens:focus-visible { outline-offset: 6px; }
   max-width: 16ch;
 }
 .page-hero__lede { margin-top: var(--space-l); }
+.resources__more { margin-top: var(--space-xl); }
+.post__meta { margin-top: var(--space-s); color: var(--fg-soft); font-size: var(--fs-small); }
 .page-hero + .section { padding-top: var(--space-xl); }
 .page-hero + .section::before { content: none; }
 
@@ -849,6 +851,35 @@ html:not(.js) .pricing__fallback { display: block; }
   color: var(--fg-soft);
   font-size: var(--fs-small);
 }
+
+/* ---------- sample report (sample-report.html): a mock report, fictional data; data tables ---------- */
+.report { margin-top: var(--space-xl); padding: var(--space-l); border: 1px solid var(--line-strong); border-radius: var(--radius-l); background: var(--midnight); }
+.report > * + * { margin-top: var(--space-s); }
+.report > .page__h2 { margin-top: var(--space-m); }
+.report__label {
+  display: inline-block;
+  padding: .2rem .65rem;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-pill);
+  font-family: var(--font-mono);
+  font-size: var(--fs-mono);
+  letter-spacing: var(--track-mono);
+  text-transform: uppercase;
+}
+.report__disclaimer { padding: var(--space-s); border-radius: var(--radius-s); background: var(--night); font-weight: var(--fw-heading); }
+.report > .report__h3 { margin-top: var(--space-l); font-size: 1.125rem; font-weight: var(--fw-heading); }
+.report__quote { padding-left: var(--space-s); border-left: 3px solid var(--line-strong); color: var(--fg-soft); }
+.report__quote > * + * { margin-top: var(--space-2xs); }
+.report__list, .report__quote ul { padding-left: 1.25rem; list-style: disc; }
+ol.report__list { list-style: decimal; }
+.report__list li + li { margin-top: var(--space-2xs); }
+.report a { color: var(--fg); text-underline-offset: .2em; }
+.table-scroll { overflow-x: auto; }
+.table-scroll:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.data-table { width: 100%; min-width: 32rem; border-collapse: collapse; font-size: var(--fs-small); }
+.data-table th, .data-table td { padding: .6rem .75rem .6rem 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+.data-table thead th { color: var(--fg-soft); font-weight: var(--fw-heading); }
+.data-table tbody th { font-weight: var(--fw-heading); }
 
 /* ---------- faq: hairline rows, a thin "+" ---------- */
 .faq__list { border-top: 1px solid var(--line); }

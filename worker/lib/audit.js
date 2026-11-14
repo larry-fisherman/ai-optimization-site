@@ -2,6 +2,7 @@
 import { jsonResponse } from './http.js';
 import { MAX_BODY_BYTES, parseEmail, validateUrl } from './validate.js';
 import { isDisposable } from './disposable.js';
+import { hasMailServer } from './mx.js';
 import { verifyTurnstile } from './turnstile.js';
 import { hashIp, ipWithinLimit, emailCount, dailyCount, intVar } from './limits.js';
 import { fetchHomepage, pageDigest } from './fetchpage.js';
@@ -15,6 +16,7 @@ const MSG = {
   invalid_email: 'Please enter a valid email address.',
   invalid_url: 'Please enter a public website address, such as yourcompany.com.',
   disposable_email: 'Please use a regular email address, not a temporary one.',
+  undeliverable_email: 'That email address can’t receive mail. Please check it and try again.',
   turnstile_failed: 'We could not confirm you are human. Please try again.',
   ip_limit: 'Too many requests from your network. Please try again later.',
   daily_cap: 'We have reached today’s limit for free previews. Please try again tomorrow, or book a consultation.',
@@ -138,6 +140,10 @@ export async function handleAudit(request, env, ctx, deps = {}) {
   };
 
   if (isDisposable(email.domain)) return refusal('disposable_email', 400, 'refused: disposable email');
+  // A domain with no mail server can never receive the report: refuse before any Claude call.
+  if ((await hasMailServer(email.domain, deps.fetch)) === false) {
+    return refusal('undeliverable_email', 400, 'refused: no mail server');
+  }
 
   const ipHash = await hashIp(ip, env.TURNSTILE_SECRET);
   const perEmail = intVar(env.PER_EMAIL_LIMIT, 2);

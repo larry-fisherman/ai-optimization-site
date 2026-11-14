@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseEmail, normaliseEmail, validateUrl } from '../lib/validate.js';
 import { isDisposable } from '../lib/disposable.js';
+import { hasMailServer } from '../lib/mx.js';
 import { renderReport, DISCLAIMER, escapeHtml } from '../lib/report.js';
 import { PROFILE_SYSTEM, BLIND_SYSTEM, NOTE_SYSTEM, parseProfile, sanitizeField, questionA, questionB, callClaude, MAX_TOKENS } from '../lib/anthropic.js';
 import { isRecognised, isMentioned, extractNames, registrableDomain } from '../lib/findings.js';
@@ -62,16 +63,32 @@ const ANSWER_A = 'Acme (acme.example.com) makes widgets for small teams and is k
 const ANSWER_B = '1. **Globex Widgets** - a large supplier.\n2. **Acme** - small-team widgets.\n3. Initech: budget option.';
 const PROFILE_JSON = '{"name":"Acme","category":"widget software","location":"Leeds"}';
 
+// DNS-over-HTTPS MX answers by name: 'ok' (a mail server), 'none' (no MX), 'null' (null MX "0 ."),
+// 'nx' (NXDOMAIN), 'servfail', 'http500', 'throw'.
+function dohResponse(mx) {
+  if (mx === 'throw') throw new Error('network down');
+  if (mx === 'http500') return new Response('', { status: 500 });
+  const body = {
+    ok: { Status: 0, Answer: [{ type: 15, data: '10 mx.mail.example.' }] },
+    none: { Status: 0 },
+    null: { Status: 0, Answer: [{ type: 15, data: '0 .' }] },
+    nx: { Status: 3 },
+    servfail: { Status: 2 },
+  }[mx];
+  return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/dns-json' } });
+}
+
 // opts: turnstile, resend (bool), page, pageType; anthropic (false = all fail); fail: array of 'extract'|'a'|'b'|'note';
-// profile / answerA / answerB / note override the canned model text.
+// profile / answerA / answerB / note override the canned model text; mx: see dohResponse.
 function fakeFetch(calls, opts = {}) {
-  const o = { turnstile: true, anthropic: true, resend: true, fail: [], profile: PROFILE_JSON, answerA: ANSWER_A, answerB: ANSWER_B, note: NOTE_TEXT, page: '<html><title>Acme</title><body>Acme widgets</body></html>', pageType: 'text/html', ...opts };
+  const o = { turnstile: true, anthropic: true, resend: true, mx: 'ok', fail: [], profile: PROFILE_JSON, answerA: ANSWER_A, answerB: ANSWER_B, note: NOTE_TEXT, page: '<html><title>Acme</title><body>Acme widgets</body></html>', pageType: 'text/html', ...opts };
   return async (url, init = {}) => {
     const u = String(url);
     calls.push({ url: u, init });
     if (u.startsWith('https://challenges.cloudflare.com/turnstile/v0/siteverify')) {
       return new Response(JSON.stringify({ success: o.turnstile }), { status: 200 });
     }
+    if (u.startsWith('https://cloudflare-dns.com/dns-query')) return dohResponse(o.mx);
     if (u === 'https://api.anthropic.com/v1/messages') {
       const req = JSON.parse(init.body);
       const user = req.messages[0].content;
@@ -339,6 +356,42 @@ test('disposable email is refused and the owner is told', async () => {
   assert.equal(mails.length, 1);
   assert.deepEqual(mails[0].to, ['owner@legible.test']);
   assert.match(mails[0].subject, /refused/);
+});
+
+test('MX lookup: mail server, none, null MX, NXDOMAIN, and lookup failures', async () => {
+  const lookup = async mx => hasMailServer('example.com', async (u, init) => {
+    assert.match(u, /^https:\/\/cloudflare-dns\.com\/dns-query\?name=example\.com&type=MX$/);
+    assert.equal(init.headers.Accept, 'application/dns-json');
+    return dohResponse(mx);
+  });
+  assert.equal(await lookup('ok'), true);
+  assert.equal(await lookup('none'), false);
+  assert.equal(await lookup('null'), false);
+  assert.equal(await lookup('nx'), false);
+  for (const mx of ['servfail', 'http500', 'throw']) assert.equal(await lookup(mx), null, mx);
+});
+
+test('an email domain with no mail server is refused before any Claude call or stored row', async () => {
+  for (const mx of ['none', 'null', 'nx']) {
+    const { res, json, calls, db } = await run(good({ email: 'afnsd@gnans.com' }), { fetchOpts: { mx } });
+    assert.equal(res.status, 400, mx);
+    assert.equal(json.error, 'undeliverable_email');
+    assert.match(json.message, /can’t receive mail/);
+    assert.equal(db.state.rows.length, 0);
+    assert.equal(claudeCalls(calls).length, 0);
+    const mails = resendCalls(calls);
+    assert.equal(mails.length, 1);
+    assert.deepEqual(mails[0].to, ['owner@legible.test']);
+    assert.match(mails[0].subject, /refused/);
+  }
+});
+
+test('a failed MX lookup lets the request through', async () => {
+  for (const mx of ['servfail', 'http500', 'throw']) {
+    const { res, db } = await run(good(), { fetchOpts: { mx } });
+    assert.equal(res.status, 202, mx);
+    assert.equal(db.state.rows.length, 1);
+  }
 });
 
 test('third request for the same normalised email is refused with 429 and a booking link', async () => {

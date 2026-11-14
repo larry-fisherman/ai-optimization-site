@@ -39,7 +39,7 @@ export function initAudit() {
       const data = await res.json().catch(() => ({}));
       if (res.status === 202 && data.ok) {
         form.reset();
-        say('Check your inbox. We are asking Claude about your business and will email you its answers, usually within a few minutes. This is an automated preview, not a full audit. If it doesn’t, check your spam folder.');
+        say('Check your inbox. We are asking an agent about your business and will email you its answers, usually within a few minutes. This is an automated preview, not a full audit.');
         track('Audit Preview Submit');
       } else if (res.status === 429 && data.error === 'email_limit') {
         say(data.message || 'You have used your free previews.', { href: data.bookingUrl || fallback.href, label: 'Book a consultation', external: true });

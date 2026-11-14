@@ -30,13 +30,13 @@
      over the ocean band (site header on all 11 pages, inner-page heroes on the 10
        that have one), worst pixel under each text box at 375, 768 and 1440
        (tools/browser/band-contrast.mjs; pills measured inside their border):
-       wordmark 13.6 · nav links 7.6 · "Get started" and Menu on their night .6
+       wordmark 13.6 · nav links 7.7 · "Free AI check" and Menu on their night .6
        backing 11.0, on the night .8 hover backing 12.6 · Technologies fg-soft 6.6
        (from 960, where it first shows) · page-hero title 9.4 · title em 5.4 (large)
        · lede 5.3
      focus ring (--focus, 2px at a 3px offset) against the brightest band pixel
        beside it, every header control at 375, 768 and 1440: worst 3.3 (Menu at
-       375, "Get started" at 768; non-text, ≥ 3)
+       375, "Free AI check" at 768; non-text, ≥ 3)
      print / light contexts: charcoal on white 14.7 · slate on white 7.6
        · blue-700 on white 6.7 · midnight on white 15.5
    Rules: raw Blue (#3B82F6) is for fills, graphics, the logo, the bloom and

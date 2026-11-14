@@ -1,14 +1,16 @@
 #!/usr/bin/env node
-// Creates Legible's Stripe Products, monthly Prices (tax-exclusive) and first-month coupons.
+// Creates Legible's Stripe Products and monthly Prices (tax-exclusive). No coupons: every plan is its
+// monthly price plus tax from day one. The old legible_<tier>_first_month coupons are unused and can be
+// left or deleted in the dashboard.
 // Not deployed. Reads STRIPE_SECRET_KEY from the environment and prints only the created object IDs.
 //
 //   STRIPE_SECRET_KEY=... node tools/stripe-setup.mjs          # test mode (sk_test_ / rk_test_ only)
 //   STRIPE_SECRET_KEY=... node tools/stripe-setup.mjs --live   # live mode, only when the owner says go live
 //
-// Safe to re-run: products and coupons use fixed IDs and prices use lookup keys, so existing
-// objects are reused and printed instead of duplicated. The customer portal and Stripe Tax are
+// Safe to re-run: products use fixed IDs and prices use lookup keys, so existing
+// objects are reused and printed instead of duplicated. The customer portal and tax (Stripe Managed Payments) are
 // configured by the owner in the Stripe dashboard, not here.
-import { TIERS, couponAmountOff, toForm, STRIPE_API } from '../worker/lib/stripe.js';
+import { TIERS, toForm, STRIPE_API } from '../worker/lib/stripe.js';
 
 const live = process.argv.includes('--live');
 const key = process.env.STRIPE_SECRET_KEY || '';
@@ -82,38 +84,12 @@ async function ensurePrice(tier, product) {
   return made.data.id;
 }
 
-// amount_off = price minus $1, duration once: the first invoice is $1 plus tax, then the full price.
-async function ensureCoupon(tier, product) {
-  const id = `legible_${tier}_first_month`;
-  const got = await stripe('GET', `/coupons/${id}`);
-  if (got.ok) {
-    if (got.data.amount_off !== couponAmountOff(tier) || got.data.duration !== 'once') {
-      console.error(`Coupon ${id} does not match ${couponAmountOff(tier)} cents off, once. Fix it in the dashboard.`);
-      process.exit(1);
-    }
-    return got.data.id;
-  }
-  if (got.status !== 404) fail(`Looking up coupon ${id}`, got);
-  const made = await stripe('POST', '/coupons', {
-    id,
-    name: `${TIERS[tier].name}: first month $1`,
-    amount_off: couponAmountOff(tier),
-    currency: 'usd',
-    duration: 'once',
-    applies_to: { products: [product] },
-    metadata: { tier },
-  });
-  if (!made.ok) fail(`Creating coupon ${id}`, made);
-  return made.data.id;
-}
-
 const lines = [];
 for (const tier of Object.keys(TIERS)) {
   const product = await ensureProduct(tier);
   const price = await ensurePrice(tier, product);
-  const coupon = await ensureCoupon(tier, product);
   const T = tier.toUpperCase();
-  lines.push(`"STRIPE_PRICE_${T}": "${price}",`, `"STRIPE_COUPON_${T}": "${coupon}",`);
+  lines.push(`"STRIPE_PRICE_${T}": "${price}",`);
   console.error(`${tier}: product ${product}`);
 }
 console.log(`// ${live ? 'LIVE' : 'TEST'} mode IDs. Paste into the ${live ? 'production' : 'env.staging'} "vars" block of wrangler.jsonc.`);

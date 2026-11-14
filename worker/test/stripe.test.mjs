@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  TIERS, isTier, couponAmountOff, tierConfig, checkoutParams, portalUrl, toForm, hmacHex, verifyStripeSignature, FIRST_MONTH_CENTS,
+  TIERS, isTier, tierConfig, checkoutParams, portalUrl, toForm, hmacHex, verifyStripeSignature,
 } from '../lib/stripe.js';
 import { handleCheckout, handleStripeWebhook, subscriptionRow } from '../lib/checkout.js';
 import worker from '../index.js';
@@ -10,9 +10,9 @@ import worker from '../index.js';
 const ENV = {
   STRIPE_SECRET_KEY: 'sk_test_fake',
   STRIPE_WEBHOOK_SECRET: 'whsec_fake',
-  STRIPE_PRICE_STARTER: 'price_starter_fake', STRIPE_COUPON_STARTER: 'coupon_starter_fake',
-  STRIPE_PRICE_GROWTH: 'price_growth_fake', STRIPE_COUPON_GROWTH: 'coupon_growth_fake',
-  STRIPE_PRICE_PRO: 'price_pro_fake', STRIPE_COUPON_PRO: 'coupon_pro_fake',
+  STRIPE_PRICE_STARTER: 'price_starter_fake',
+  STRIPE_PRICE_GROWTH: 'price_growth_fake',
+  STRIPE_PRICE_PRO: 'price_pro_fake',
   OWNER_NOTIFY_EMAIL: 'owner@legible.test', RESEND_API_KEY: 'fake-resend-key',
 };
 const ORIGIN = 'https://site.test';
@@ -28,16 +28,7 @@ test('tier allow-list', () => {
   assert.equal(tierConfig(ENV, 'enterprise'), null);
   assert.equal(tierConfig({ ...ENV, STRIPE_PRICE_GROWTH: '' }, 'growth'), null);
   assert.equal(tierConfig({ ...ENV, STRIPE_SECRET_KEY: '' }, 'starter'), null);
-  assert.deepEqual(tierConfig(ENV, 'pro'), { tier: 'pro', name: 'Pro', cents: 34900, price: 'price_pro_fake', coupon: 'coupon_pro_fake' });
-});
-
-test('coupon math: first invoice is $1, then the tier price', () => {
-  assert.equal(FIRST_MONTH_CENTS, 100);
-  assert.equal(couponAmountOff('starter'), 6800);
-  assert.equal(couponAmountOff('growth'), 14800);
-  assert.equal(couponAmountOff('pro'), 34800);
-  for (const t of Object.keys(TIERS)) assert.equal(TIERS[t].cents - couponAmountOff(t), 100);
-  assert.throws(() => couponAmountOff('enterprise'));
+  assert.deepEqual(tierConfig(ENV, 'pro'), { tier: 'pro', name: 'Pro', cents: 34900, price: 'price_pro_fake' });
 });
 
 test('checkout params always enable automatic tax and tax ID collection', () => {
@@ -48,25 +39,23 @@ test('checkout params always enable automatic tax and tax ID collection', () => 
     assert.deepEqual(p.tax_id_collection, { enabled: true });
     assert.equal(p.billing_address_collection, 'required');
     assert.deepEqual(p.line_items, [{ price: `price_${t}_fake`, quantity: 1 }]);
-    assert.deepEqual(p.discounts, [{ coupon: `coupon_${t}_fake` }]);
+    assert.equal(p.discounts, undefined);
     assert.equal(p.success_url, `${ORIGIN}/pricing-thanks`);
     assert.equal(p.cancel_url, `${ORIGIN}/packages`);
-    assert.match(p.custom_text.submit.message, /\$1 for your first month, plus applicable tax/);
-    assert.ok(p.custom_text.submit.message.includes(`$${TIERS[t].cents / 100} per month plus applicable tax until you cancel`));
-    assert.ok(p.custom_text.submit.message.includes(`${ORIGIN}/terms`));
+    assert.equal(p.custom_text, undefined); // Managed Payments rejects custom_text
     assert.equal(p.consent_collection, undefined);
     const form = toForm(p);
     assert.equal(form.get('automatic_tax[enabled]'), 'true');
     assert.equal(form.get('tax_id_collection[enabled]'), 'true');
     assert.equal(form.get('line_items[0][price]'), `price_${t}_fake`);
-    assert.equal(form.get('discounts[0][coupon]'), `coupon_${t}_fake`);
+    assert.equal(form.get('discounts[0][coupon]'), null);
+    assert.equal(form.get('custom_text[submit][message]'), null);
   }
   assert.deepEqual(checkoutParams(tierConfig(ENV, 'starter'), ORIGIN, { tosConsent: true }).consent_collection, { terms_of_service: 'required' });
   const test = 'https://billing.stripe.com/p/login/test_8x2fZg4528jzbNi8stabK00';
   assert.equal(portalUrl({ STRIPE_PORTAL_URL: test }), test);
   assert.equal(portalUrl({ STRIPE_PORTAL_URL: 'https://evil.test/p/login/x' }), '');
   assert.equal(portalUrl({}), '');
-  assert.ok(checkoutParams(tierConfig(ENV, 'starter'), ORIGIN, { portal: test }).custom_text.submit.message.includes(`portal (${test})`));
 });
 
 test('POST /api/checkout: server-side mapping, request origin, {url}', async () => {
@@ -100,11 +89,11 @@ test('POST /api/checkout refusals', async () => {
   assert.equal(foreign.status, 403);
 });
 
-test('Stripe error (e.g. Stripe Tax not set up) is a 503 and the owner is notified', async () => {
+test('Stripe error (e.g. a parameter Managed Payments does not support) is a 503 and the owner is notified', async () => {
   const sent = [];
   const fetchFn = async (url, init) => {
     if (url.startsWith('https://api.stripe.com/')) {
-      return new Response(JSON.stringify({ error: { type: 'invalid_request_error', code: 'tax_not_configured', message: 'Stripe Tax has not been activated' } }), { status: 400 });
+      return new Response(JSON.stringify({ error: { type: 'invalid_request_error', code: 'parameter_unknown', message: 'custom_text cannot be used with Managed Payments' } }), { status: 400 });
     }
     sent.push(JSON.parse(init.body));
     return new Response('{}', { status: 200 });
@@ -113,10 +102,14 @@ test('Stripe error (e.g. Stripe Tax not set up) is a 503 and the owner is notifi
   const res = await handleCheckout(post('/api/checkout', JSON.stringify({ tier: 'pro' })), ENV, c, { fetch: fetchFn });
   await c.done();
   assert.equal(res.status, 503);
-  assert.equal((await res.json()).error, 'checkout_unavailable');
+  const body = await res.json();
+  assert.equal(body.error, 'checkout_unavailable');
+  assert.equal(body.message, 'Sorry, checkout isn’t available right now. Please try again later.');
   assert.equal(sent.length, 1);
   assert.deepEqual(sent[0].to, ['owner@legible.test']);
-  assert.match(sent[0].text, /tax_not_configured/);
+  assert.match(sent[0].text, /parameter_unknown/);
+  assert.ok(sent[0].text.includes('Managed Payments'));
+  assert.ok(!sent[0].text.includes('head office'));
   assert.ok(!sent[0].text.includes('sk_test_fake'));
 });
 

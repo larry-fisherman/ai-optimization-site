@@ -11,7 +11,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BASE = 'https://legibletechnologies.com'
 TOKEN = re.compile(r'PLACEHOLDER_[A-Z0-9_]+')
 NOINDEX_PAGES = {'pricing-thanks.html'}  # exist from Step 11; left out of the sitemap
-NAV = ['./#services', './#method', '/packages', '/about', '/contact']
+NAV = ['/industries', '/packages', '/resources', '/about', '/contact']
 
 
 def read(rel):
@@ -97,6 +97,18 @@ class SharedChrome(unittest.TestCase):
     def test_footer_year(self):
         self.assertIn('data-year', block(read('index.html'), 'footer'))
 
+    def test_header_free_check(self):
+        header = block(read('index.html'), 'header')
+        ctas = re.findall(r'<a class="[^"]*\bsite-header__cta\b[^"]*" href="([^"]+)"[^>]*>([^<]+)</a>', header)
+        self.assertEqual(ctas, [('/ai-visibility-audit#preview', 'Free AI check')])
+        items = re.findall(r'<li class="site-nav__cta-item"><a href="([^"]+)">([^<]+)</a></li>', header)
+        self.assertEqual(items, [('/ai-visibility-audit#preview', 'Free AI check')])
+
+    def test_footer_paths(self):
+        footer = block(read('index.html'), 'footer')
+        self.assertIn('href="/ai-visibility-audit#preview"', footer)
+        self.assertIn('href="/packages"', footer)
+
 
 class Booking(unittest.TestCase):
     URL = 'https://calendly.com/lucas-legibletechnologies'
@@ -108,7 +120,7 @@ class Booking(unittest.TestCase):
         self.assertEqual(found, {self.URL})
 
     def test_booking_link_on_key_pages(self):
-        for p in ('index.html', 'contact.html', 'packages.html'):
+        for p in ('contact.html', 'packages.html'):
             with self.subTest(page=p):
                 self.assertRegex(read(p), r'<a class="button button--pill" href="%s" rel="noopener" data-track="CTA Click"' % re.escape(self.URL))
 
@@ -231,7 +243,7 @@ class SitemapAndCanonical(unittest.TestCase):
 # page -> words allowed there (empty: no page may use them)
 CLAIM_WORD_ALLOW = {}
 PRICE_PAGES = {'packages.html', 'terms.html', 'pricing-thanks.html'}
-PRICES_ALLOWED = {'$1', '$69', '$149', '$349'}
+PRICES_ALLOWED = {'$69', '$149', '$349'}
 LENS_PRICE = '$18'  # the fictional Lens demo on index.html
 
 
@@ -269,6 +281,23 @@ class Claims(unittest.TestCase):
                 allowed.add(LENS_PRICE)
             with self.subTest(page=p):
                 self.assertEqual(set(amount.findall(src)) - allowed, set())
+
+    def test_no_first_month_offer(self):
+        for p, src in self.sources():
+            with self.subTest(page=p):
+                self.assertNotRegex(src, r'(?i)first month')
+
+
+class Pricing(unittest.TestCase):
+    def test_included_items_explained(self):
+        lists = re.findall(r'<ul class="checklist tier__list">(.*?)</ul>', read('packages.html'), re.S)
+        self.assertEqual(len(lists), 4)
+        for items in lists:
+            for li in re.findall(r'<li>(.*?)</li>', items, re.S):
+                if li.startswith('Everything in'):
+                    continue
+                with self.subTest(item=li[:40]):
+                    self.assertIn('class="tier__desc"', li)
 
 
 class Terms(unittest.TestCase):
@@ -542,6 +571,14 @@ class HomeOrder(unittest.TestCase):
 
 def hero_section():
     return re.search(r'<section[^>]*class="hero[^"]*"[^>]*>.*?</section>', read('index.html'), re.S).group(0)
+
+
+class HeroCta(unittest.TestCase):
+    def test_hero_cta(self):
+        hero = hero_section()
+        buttons = re.findall(r'<a class="button[^"]*" href="([^"]+)"', hero)
+        self.assertEqual(buttons, ['/ai-visibility-audit#preview'])
+        self.assertNotIn('calendly', hero.lower())
 
 
 class HeroMedia(unittest.TestCase):

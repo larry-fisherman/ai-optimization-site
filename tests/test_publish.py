@@ -195,6 +195,11 @@ class Guardrails(unittest.TestCase):
                 self.assertTrue(str(v[k]).isdigit(), k)
             self.assertNotIn('TURNSTILE_SECRET', v)
 
+    def test_no_coupon_vars(self):
+        cfg = json.loads(strip_jsonc(read(os.path.join(ROOT, 'wrangler.jsonc'))))
+        for env_cfg in (cfg, cfg['env']['staging']):
+            self.assertEqual([k for k in env_cfg['vars'] if k.startswith('STRIPE_COUPON_')], [])
+
     def test_csp_expectations(self):
         line = next(l for l in read(os.path.join(ROOT, '_headers')).splitlines() if 'Content-Security-Policy:' in l)
         csp = {}

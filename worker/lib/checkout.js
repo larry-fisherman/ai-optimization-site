@@ -4,12 +4,12 @@ import { jsonResponse } from './http.js';
 import { sendEmail } from './resend.js';
 import { escapeHtml } from './report.js';
 import {
-  isTier, tierConfig, checkoutParams, portalUrl, stripePost, verifyStripeSignature, CHECKOUT_URL_PREFIX,
+  isTier, tierConfig, checkoutParams, stripePost, verifyStripeSignature, CHECKOUT_URL_PREFIX,
 } from './stripe.js';
 
 const MAX_CHECKOUT_BODY = 1024;
 const MAX_WEBHOOK_BODY = 512 * 1024;
-const UNAVAILABLE = 'Checkout is not available right now. Please try again later, or contact us and we will set up your plan.';
+const UNAVAILABLE = 'Sorry, checkout isn’t available right now. Please try again later.';
 const clip = (s, n) => String(s ?? '').replace(/[\r\n]+/g, ' ').slice(0, n);
 
 async function notifyOwner(env, fetchFn, subject, lines) {
@@ -37,12 +37,12 @@ export async function handleCheckout(request, env, ctx, deps = {}) {
   }
   const cfg = tierConfig(env, tier);
   if (!cfg) {
-    // Price/coupon vars or the secret key are not set yet (owner-pending setup).
+    // Price vars or the secret key are not set yet (owner-pending setup).
     return jsonResponse({ ok: false, error: 'checkout_unconfigured', message: UNAVAILABLE }, 503);
   }
   // The router has already required Origin === this request's origin; use that, never client JSON.
   const origin = new URL(request.url).origin;
-  const params = checkoutParams(cfg, origin, { tosConsent: env.STRIPE_TOS_CONSENT === 'true', portal: portalUrl(env) });
+  const params = checkoutParams(cfg, origin, { tosConsent: env.STRIPE_TOS_CONSENT === 'true' });
   let result;
   try {
     result = await stripePost(env, '/checkout/sessions', params, fetchFn);
@@ -53,11 +53,12 @@ export async function handleCheckout(request, env, ctx, deps = {}) {
   if (result.ok && typeof url === 'string' && url.startsWith(CHECKOUT_URL_PREFIX)) {
     return jsonResponse({ ok: true, url }, 200);
   }
-  // No fallback to untaxed checkout: a Stripe Tax or configuration error is a 503 and the owner is told.
+  // No fallback to untaxed checkout: a Stripe refusal or configuration error is a 503 and the owner is told.
   const err = (result.data && result.data.error) || {};
   console.error('checkout_failed', result.status, clip(err.code || err.type, 60));
   const lines = [`Tier: ${tier}`, `Stripe status: ${result.status}`, `Type: ${clip(err.type, 60)}`,
-    `Code: ${clip(err.code, 80)}`, `Message: ${clip(err.message, 300)}`];
+    `Code: ${clip(err.code, 80)}`, `Message: ${clip(err.message, 300)}`,
+    'Most common cause: Stripe Managed Payments (on by default) rejects Checkout parameters it does not support; the Stripe message above names the one it refused. See README → Troubleshooting.'];
   ctx.waitUntil(notifyOwner(env, fetchFn, 'Checkout failed', lines));
   return jsonResponse({ ok: false, error: 'checkout_unavailable', message: UNAVAILABLE }, 503);
 }

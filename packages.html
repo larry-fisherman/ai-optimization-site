@@ -51,7 +51,7 @@
     },
     {
       "@type": "WebPage",
-      "dateModified": "2026-11-12",
+      "dateModified": "2026-11-13",
       "@id": "https://legibletechnologies.com/packages#webpage",
       "url": "https://legibletechnologies.com/packages",
       "name": "Pricing — Legible",
@@ -211,14 +211,15 @@
       <nav class="site-nav" aria-label="Primary">
         <button class="site-nav__toggle" type="button" aria-expanded="false" aria-controls="site-nav-list">Menu</button>
         <ul class="site-nav__list" id="site-nav-list">
-          <li><a href="./#services">Services</a></li>
-          <li><a href="./#method">Method</a></li>
-          <li><a href="/packages">Packages</a></li>
+          <li><a href="/industries">Industries</a></li>
+          <li><a href="/packages">Pricing</a></li>
+          <li><a href="/resources">Resources</a></li>
           <li><a href="/about">About</a></li>
           <li><a href="/contact">Contact</a></li>
+          <li class="site-nav__cta-item"><a href="/ai-visibility-audit#preview">Free AI check</a></li>
         </ul>
       </nav>
-      <a class="button button--pill button--sm site-header__cta" href="/contact" data-track="CTA Click" data-track-label="Header: Get started">Get started</a>
+      <a class="button button--pill button--sm site-header__cta" href="/ai-visibility-audit#preview" data-track="CTA Click" data-track-label="Header: Free AI check">Free AI check</a>
     </div>
   </header>
   <!-- END shared:header -->
@@ -227,7 +228,7 @@
     <section class="page-hero has-bloom" aria-labelledby="page-title">
       <div class="wrap page-hero__inner">
         <h1 class="page-hero__title" id="page-title">Pricing</h1>
-        <p class="lede page-hero__lede">Four plans, from one brand to many. Prices are per month, excl. VAT, and every paid plan starts with a $1 first month.</p>
+        <p class="lede page-hero__lede">Four plans, from one brand to many. Prices are per month, excl. VAT; tax is added at checkout.</p>
       </div>
     </section>
     <section class="section pricing" aria-label="Plans">
@@ -244,11 +245,11 @@
             </dl>
             <h3 class="tier__h3">Included</h3>
             <ul class="checklist tier__list">
-              <li>A recurring <a href="/ai-visibility-audit">AI Visibility Audit</a></li>
-              <li>A monthly summary</li>
+              <li>A recurring <a href="/ai-visibility-audit">AI Visibility Audit</a> <span class="tier__desc">How AI assistants describe you, and who they recommend instead.</span></li>
+              <li>A monthly summary <span class="tier__desc">A short report each month: what changed and what to do next.</span></li>
             </ul>
-            <a class="button button--pill tier__cta" href="/contact" data-tier="starter" data-track="CTA Click" data-track-label="Pricing: Starter">Start for $1</a>
-            <p class="tier__note">Your first month costs $1 plus applicable tax. After that, Starter renews at $69 a month plus applicable tax until you cancel. Cancel any time in the Stripe customer portal. See <a href="/terms">terms and refunds</a>.</p>
+            <a class="button button--pill tier__cta" href="/contact" data-tier="starter" data-track="CTA Click" data-track-label="Pricing: Starter">Subscribe to Starter</a>
+            <p class="tier__note">Billed monthly at $69 plus applicable tax until you cancel. Cancel any time in the Stripe customer portal. See <a href="/terms">terms and refunds</a>.</p>
           </li>
           <li class="tier tier--featured" id="growth" data-reveal>
             <h2 class="tier__name">Growth</h2>
@@ -263,11 +264,11 @@
             <h3 class="tier__h3">Included</h3>
             <ul class="checklist tier__list">
               <li>Everything in Starter</li>
-              <li><a href="/machine-readable-foundations">Machine-Readable Foundations</a></li>
-              <li><a href="/brand-signal-monitoring">Brand Signal Monitoring</a></li>
+              <li><a href="/machine-readable-foundations">Machine-Readable Foundations</a> <span class="tier__desc">Behind-the-scenes code and files that help AI read your site correctly.</span></li>
+              <li><a href="/brand-signal-monitoring">Brand Signal Monitoring</a> <span class="tier__desc">We watch how AI describes you and correct the source when it drifts.</span></li>
             </ul>
-            <a class="button button--pill tier__cta" href="/contact" data-tier="growth" data-track="CTA Click" data-track-label="Pricing: Growth">Start for $1</a>
-            <p class="tier__note">Your first month costs $1 plus applicable tax. After that, Growth renews at $149 a month plus applicable tax until you cancel. Cancel any time in the Stripe customer portal. See <a href="/terms">terms and refunds</a>.</p>
+            <a class="button button--pill tier__cta" href="/contact" data-tier="growth" data-track="CTA Click" data-track-label="Pricing: Growth">Subscribe to Growth</a>
+            <p class="tier__note">Billed monthly at $149 plus applicable tax until you cancel. Cancel any time in the Stripe customer portal. See <a href="/terms">terms and refunds</a>.</p>
           </li>
           <li class="tier" id="pro" data-reveal>
             <h2 class="tier__name">Pro</h2>
@@ -281,10 +282,10 @@
             <h3 class="tier__h3">Included</h3>
             <ul class="checklist tier__list">
               <li>Everything in Growth</li>
-              <li><a href="/answer-ready-content">Answer-Ready Content</a></li>
+              <li><a href="/answer-ready-content">Answer-Ready Content</a> <span class="tier__desc">Key pages rewritten into clear answers AI assistants can quote.</span></li>
             </ul>
-            <a class="button button--pill tier__cta" href="/contact" data-tier="pro" data-track="CTA Click" data-track-label="Pricing: Pro">Start for $1</a>
-            <p class="tier__note">Your first month costs $1 plus applicable tax. After that, Pro renews at $349 a month plus applicable tax until you cancel. Cancel any time in the Stripe customer portal. See <a href="/terms">terms and refunds</a>.</p>
+            <a class="button button--pill tier__cta" href="/contact" data-tier="pro" data-track="CTA Click" data-track-label="Pricing: Pro">Subscribe to Pro</a>
+            <p class="tier__note">Billed monthly at $349 plus applicable tax until you cancel. Cancel any time in the Stripe customer portal. See <a href="/terms">terms and refunds</a>.</p>
           </li>
           <li class="tier" id="enterprise" data-reveal>
             <h2 class="tier__name">Enterprise</h2>
@@ -298,15 +299,15 @@
             <h3 class="tier__h3">Included</h3>
             <ul class="checklist tier__list">
               <li>Everything in Pro</li>
-              <li><a href="/internal-ai-readiness">Internal AI Readiness</a></li>
-              <li>Dedicated support</li>
+              <li><a href="/internal-ai-readiness">Internal AI Readiness</a> <span class="tier__desc">Training and guidelines so your team uses AI tools well.</span></li>
+              <li>Dedicated support <span class="tier__desc">One point of contact who knows your account.</span></li>
             </ul>
             <a class="button button--pill tier__cta" href="https://calendly.com/lucas-legibletechnologies" rel="noopener" data-track="CTA Click" data-track-label="Pricing: Enterprise talk to sales">Talk to sales</a>
             <p class="tier__note">Enterprise terms, limits and price are agreed with you before you start.</p>
           </li>
         </ol>
         <p class="pricing__status" role="status" aria-live="polite" data-checkout-status></p>
-        <p class="pricing__fallback">Checkout needs JavaScript. Without it, the Start buttons take you to the <a href="/contact">contact page</a> and we set up your plan with you.</p>
+        <p class="pricing__fallback">Checkout needs JavaScript. Without it, the Subscribe buttons take you to the <a href="/contact">contact page</a> and we set up your plan with you.</p>
         <p class="pricing__aside">Looking for the free automated preview? It is a one-off email generated by one AI assistant, on the <a href="/ai-visibility-audit#preview">AI Visibility Audit page</a>. It is separate from these plans and is not the Starter audit.</p>
         <p class="disclaimer">None of this is a guarantee of citation or ranking. We can’t guarantee results. We optimise your site to improve its effectiveness with AI.</p>
       </div>
@@ -378,6 +379,8 @@
       </div>
       <ul class="site-footer__links">
         <li><a href="mailto:contact@legibletechnologies.com">contact@legibletechnologies.com</a></li>
+        <li><a href="/ai-visibility-audit#preview">Free AI check</a></li>
+        <li><a href="/packages">Pricing</a></li>
         <li><a href="/industries">Industries</a></li>
         <li><a href="/resources">Resources</a></li>
         <li><a href="/packages#faq">FAQ</a></li>

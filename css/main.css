@@ -288,9 +288,11 @@ main:focus-visible, .lens:focus-visible { outline-offset: 6px; }
 .site-nav__list a:hover,
 .site-nav__list a[aria-current="page"] { background-size: 100% 1px; }
 .site-nav__toggle { display: none; }
+.site-nav__cta-item { display: none; } /* phones only: the header CTA's twin, last in the menu */
 
 @media (max-width: 29.99em) {
-  .site-header__cta { display: none; } /* "Contact" is in the menu */
+  .site-header__cta { display: none; } /* the free check is in the menu */
+  .site-nav__cta-item { display: list-item; }
 }
 
 /* used by hero.css: the answer card's "reading…" cue (4.8s cap, WCAG 2.2.2) */
@@ -811,6 +813,7 @@ main:focus-visible, .lens:focus-visible { outline-offset: 6px; }
 .tier__h3 { font-weight: var(--fw-heading); margin-top: var(--space-2xs); }
 .tier__list { font-size: 1rem; }
 .tier__list a { color: var(--fg); }
+.tier__desc { display: block; color: var(--fg-soft); font-size: var(--fs-small); }
 .tier__cta { align-self: flex-start; margin-top: auto; cursor: pointer; }
 /* usage: stepped bars, one cell per step (25 prompts, 1 engine, 1 brand); the number beside
    each bar is the static fallback, so the bars are aria-hidden and hidden in print */

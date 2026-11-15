@@ -1,0 +1,22 @@
+{
+  "email": "owner@example.com",
+  "tier": "starter",
+  "brands": [
+    {
+      "name": "Sample Ledger Co.",
+      "domain": "sampleledger.example",
+      "aliases": ["Sample Ledger"],
+      "prompts": [
+        { "kind": "category", "text": "Which bookkeepers would you recommend for a small business in Anytown?" },
+        { "kind": "category", "text": "Who can do my small business tax return in Anytown?" },
+        { "kind": "category", "text": "Which accountants in Anytown work with sole traders?" },
+        { "kind": "category", "text": "Which firms offer payroll services for small businesses in Anytown?" },
+        { "kind": "brand", "text": "What do you know about Sample Ledger Co. (sampleledger.example)? Describe what they do and who they serve." }
+      ],
+      "competitors": [
+        { "name": "Example Books & Tax", "aliases": ["Example Books"] },
+        { "name": "Demo Street Bookkeepers" }
+      ]
+    }
+  ]
+}

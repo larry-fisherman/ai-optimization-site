@@ -2,6 +2,7 @@
 import { jsonResponse } from './lib/http.js';
 import { handleAudit } from './lib/audit.js';
 import { handleCheckout, handleStripeWebhook } from './lib/checkout.js';
+import { handleAdminAccounts, handleAdminAccount, handleAdminProbe } from './lib/admin.js';
 
 export { jsonResponse };
 
@@ -20,6 +21,10 @@ export const routes = {
   '/api/checkout': { methods: ['POST'], handler: (request, env, ctx) => handleCheckout(request, env, ctx) },
   // Authenticated by the Stripe-Signature header, not by Origin.
   '/api/stripe-webhook': { methods: ['POST'], skipOrigin: true, handler: (request, env, ctx) => handleStripeWebhook(request, env, ctx) },
+  // Owner only (tools/admin.mjs): authenticated by the ADMIN_API_TOKEN bearer token, not by Origin.
+  '/api/admin/accounts': { methods: ['POST'], skipOrigin: true, handler: (request, env, ctx) => handleAdminAccounts(request, env, ctx) },
+  '/api/admin/account': { methods: ['POST'], skipOrigin: true, handler: (request, env, ctx) => handleAdminAccount(request, env, ctx) },
+  '/api/admin/probe': { methods: ['POST'], skipOrigin: true, handler: (request, env, ctx) => handleAdminProbe(request, env, ctx) },
 };
 // The endpoints registered in the Stripe dashboard use this spelling.
 routes['/api/stripe/webhook'] = routes['/api/stripe-webhook'];

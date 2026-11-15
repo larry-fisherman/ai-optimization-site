@@ -31,6 +31,15 @@ KNOWN_COMPETITORS = [
 SECRET_PATTERNS = [
     r'sk_live_[A-Za-z0-9]{10,}', r'sk_test_[A-Za-z0-9]{10,}', r'whsec_[A-Za-z0-9]{10,}',
     r'sk-ant-[A-Za-z0-9_-]{10,}', r'\bre_\w{20,}',
+    # OpenAI project keys, Perplexity keys, and the two Gemini key shapes (AIza..., AQ. ...).
+    r'sk-proj-[A-Za-z0-9_-]{20,}', r'pplx-[A-Za-z0-9]{20,}',
+    r'AIza[0-9A-Za-z_-]{30,}', r'AQ\.[0-9A-Za-z_-]{30,}',
+]
+# Secret names that .dev.vars.example must list, each with an empty value.
+DEV_VARS_SECRETS = [
+    'ANTHROPIC_API_KEY', 'RESEND_API_KEY', 'TURNSTILE_SECRET', 'OWNER_NOTIFY_EMAIL', 'STRIPE_SECRET_KEY',
+    'STRIPE_WEBHOOK_SECRET', 'OPENAI_API_KEY', 'PERPLEXITY_API_KEY', 'GEMINI_API_KEY', 'ADMIN_API_TOKEN',
+    'SESSION_SECRET',
 ]
 SECRET_SKIP_DIRS = {'.venv', '.git', 'dist', 'node_modules', '.wrangler'}
 SECRET_SKIP_FILES = {'.env', '.dev.vars'}
@@ -136,6 +145,14 @@ class Guardrails(unittest.TestCase):
             for p in pats:
                 self.assertIsNone(p.search(src), name)
 
+    def test_dev_vars_example_lists_secret_names_empty(self):
+        lines = [l.strip() for l in read(os.path.join(ROOT, '.dev.vars.example')).splitlines()]
+        assigned = dict(l.split('=', 1) for l in lines if l and not l.startswith('#'))
+        for name in DEV_VARS_SECRETS:
+            self.assertIn(name, assigned, f'.dev.vars.example lacks {name}')
+        filled = [k for k, v in assigned.items() if v.strip()]
+        self.assertEqual(filled, [], '.dev.vars.example must hold names only')
+
     def test_checkout_js_has_no_stripe_ids_or_keys(self):
         src = read(os.path.join(ROOT, 'js', 'checkout.js'))
         self.assertIsNone(re.search(r'\b(?:price|prod|coupon|cs|pk|sk|rk|whsec)_[A-Za-z0-9]', src))
@@ -194,6 +211,17 @@ class Guardrails(unittest.TestCase):
             for k in ('DAILY_AUDIT_CAP', 'PER_EMAIL_LIMIT', 'PER_IP_LIMIT'):
                 self.assertTrue(str(v[k]).isdigit(), k)
             self.assertNotIn('TURNSTILE_SECRET', v)
+
+    def test_wrangler_var_parity(self):
+        cfg = json.loads(strip_jsonc(read(os.path.join(ROOT, 'wrangler.jsonc'))))
+        prod, staging = cfg['vars'], cfg['env']['staging']['vars']
+        self.assertEqual(sorted(prod), sorted(staging), 'production and staging must define the same var names')
+        for name in prod:
+            self.assertFalse(name.endswith(('_KEY', '_SECRET', '_TOKEN')), f'{name} looks like a secret; use wrangler secret put')
+        for env_vars in (prod, staging):
+            self.assertEqual(env_vars['ENGINES_STARTER'], 'anthropic,openai,gemini')
+            for name in ('ENGINES_GROWTH', 'ENGINES_PRO'):
+                self.assertEqual(env_vars[name], 'anthropic,openai,perplexity,gemini')
 
     def test_no_coupon_vars(self):
         cfg = json.loads(strip_jsonc(read(os.path.join(ROOT, 'wrangler.jsonc'))))

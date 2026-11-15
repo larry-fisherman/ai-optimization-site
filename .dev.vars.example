@@ -6,7 +6,14 @@ TURNSTILE_SECRET=
 OWNER_NOTIFY_EMAIL=
 STRIPE_SECRET_KEY=
 STRIPE_WEBHOOK_SECRET=
+# Daily checks and dashboard. OWNER: fill in locally; set per environment with wrangler secret put.
+OPENAI_API_KEY=
+PERPLEXITY_API_KEY=
+GEMINI_API_KEY=
+ADMIN_API_TOKEN=
+SESSION_SECRET=
 # Non-secret vars live in wrangler.jsonc (ENVIRONMENT, ANTHROPIC_MODEL, ANTHROPIC_EXTRACT_MODEL, EMAIL_FROM,
-# DAILY_AUDIT_CAP, PER_EMAIL_LIMIT, PER_IP_LIMIT, STRIPE_PRICE_*, STRIPE_PORTAL_URL).
+# DAILY_AUDIT_CAP, PER_EMAIL_LIMIT, PER_IP_LIMIT, STRIPE_PRICE_*, STRIPE_PORTAL_URL, ENGINES_STARTER, ENGINES_GROWTH,
+# ENGINES_PRO, ANTHROPIC_RUN_MODEL, OPENAI_MODEL, GEMINI_MODEL, PERPLEXITY_MODEL).
 # Override them here for local runs if needed. Locally use a Stripe TEST key (sk_test_ or rk_test_) only.
 # Optional: STRIPE_TOS_CONSENT=true only once a terms URL is set in the Stripe dashboard.

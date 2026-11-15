@@ -32,7 +32,18 @@
 		"STRIPE_PRICE_GROWTH": "",
 		"STRIPE_PRICE_PRO": "",
 		// Customer portal login link (live mode); the static pages link to the same URL.
-		"STRIPE_PORTAL_URL": "https://billing.stripe.com/p/login/8x2aEW9sYaf0cYd6Q3gQE00"
+		"STRIPE_PORTAL_URL": "https://billing.stripe.com/p/login/8x2aEW9sYaf0cYd6Q3gQE00",
+		// Daily checks: the engines each plan asks, in display order (Claude first). See worker/lib/plans.js.
+		"ENGINES_STARTER": "anthropic,openai,gemini",
+		"ENGINES_GROWTH": "anthropic,openai,perplexity,gemini",
+		"ENGINES_PRO": "anthropic,openai,perplexity,gemini",
+		// OWNER: fill in. The model each engine uses for the daily checks (approved 2026-11-14: the cheapest
+		// models until go-live). An empty value switches that engine off. ANTHROPIC_MODEL above is the free preview's.
+		"ANTHROPIC_RUN_MODEL": "claude-haiku-5-5",
+		"OPENAI_MODEL": "gpt-5.4-nano",
+		"GEMINI_MODEL": "gemini-3.5-flash-lite",
+		// The bare id "sonar" is refused by Perplexity's /v1/responses.
+		"PERPLEXITY_MODEL": "perplexity/sonar"
 	},
 	// Wrangler environments do not inherit assets, bindings, triggers or vars,
 	// so the staging block repeats them with its own Worker name and database.
@@ -69,7 +80,18 @@
 				"STRIPE_PRICE_GROWTH": "price_1Uans3Ces4mcSZ9DG4dny2JH",
 				"STRIPE_PRICE_PRO": "price_1Uans5Ces4mcSZ9D1iDyoq09",
 				// Test-mode customer portal login link (the static pages carry the live one).
-				"STRIPE_PORTAL_URL": "https://billing.stripe.com/p/login/test_8x2fZg4528jzbNi8stabK00"
+				"STRIPE_PORTAL_URL": "https://billing.stripe.com/p/login/test_8x2fZg4528jzbNi8stabK00",
+				// Daily checks: the engines each plan asks, in display order (Claude first). Same as production.
+				"ENGINES_STARTER": "anthropic,openai,gemini",
+				"ENGINES_GROWTH": "anthropic,openai,perplexity,gemini",
+				"ENGINES_PRO": "anthropic,openai,perplexity,gemini",
+				// OWNER: fill in. The model each engine uses for the daily checks (approved 2026-11-14: the cheapest
+				// models until go-live). An empty value switches that engine off. ANTHROPIC_MODEL above is the free preview's.
+				"ANTHROPIC_RUN_MODEL": "claude-haiku-5-5",
+				"OPENAI_MODEL": "gpt-5.4-nano",
+				"GEMINI_MODEL": "gemini-3.5-flash-lite",
+				// The bare id "sonar" is refused by Perplexity's /v1/responses.
+				"PERPLEXITY_MODEL": "perplexity/sonar"
 			}
 		}
 	}

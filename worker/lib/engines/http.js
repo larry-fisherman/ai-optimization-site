@@ -65,3 +65,12 @@ export function responsesText(data) {
 }
 
 export const configuredValue = v => String(v ?? '').trim();
+
+// The id a call is priced by. Providers answer with a dated id for the model that was asked for; when the
+// returned id is the configured one plus only a date ("-2026-03-17" or "-20260317"), the configured id is used.
+// Any other returned id is priced as itself (pricing.js then tries the exact id and the longest matching prefix).
+export function pricedModel(configuredModel, returned) {
+  const id = typeof returned === 'string' && returned ? returned : configuredModel;
+  if (id.startsWith(configuredModel) && /^(?:-\d{4}-\d{2}-\d{2}|-\d{8})?$/.test(id.slice(configuredModel.length))) return configuredModel;
+  return id;
+}

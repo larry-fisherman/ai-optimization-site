@@ -1,12 +1,12 @@
 // Gemini: one plain generateContent call, no tools. The key goes in a header, never in the URL.
 import { BLIND_SYSTEM } from '../anthropic.js';
-import { postJson, finishAnswer, tokenUsage, engineError, configuredValue, MAX_OUTPUT_TOKENS } from './http.js';
+import { postJson, finishAnswer, tokenUsage, engineError, configuredValue, pricedModel, MAX_OUTPUT_TOKENS } from './http.js';
 
 const ENGINE = 'gemini';
 export const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta/models/';
 export const geminiUrl = model => `${GEMINI_BASE}${encodeURIComponent(model)}:generateContent`;
 
-// Returns { answer, usage, model }, or null when the key or GEMINI_MODEL is empty.
+// Returns { answer, usage, model, pricedAs } (model: the id the provider answered with; pricedAs: the id to cost it by), or null when the key or GEMINI_MODEL is empty.
 // No candidate, or a block reason, is Error('gemini_blocked') and is not retryable.
 export async function ask(env, prompt, fetchFn = fetch, { timeoutMs } = {}) {
   const key = configuredValue(env.GEMINI_API_KEY);
@@ -31,5 +31,6 @@ export async function ask(env, prompt, fetchFn = fetch, { timeoutMs } = {}) {
     answer: finishAnswer(ENGINE, text),
     usage: tokenUsage(meta.promptTokenCount, output),
     model: typeof data.modelVersion === 'string' && data.modelVersion ? data.modelVersion : model,
+    pricedAs: pricedModel(model, data.modelVersion),
   };
 }

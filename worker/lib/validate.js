@@ -66,7 +66,7 @@ export function validateUrl(input) {
 
 export const MAX_PROMPT = 200;
 export const MAX_NAME = 80;
-export const MIN_ALIAS = 2;
+export const MIN_ALIAS = 3;
 export const MAX_ALIASES = 10;
 export const PROMPT_KINDS = Object.freeze(['category', 'brand']);
 
@@ -87,8 +87,8 @@ function parseName(v) {
   return name.length >= 1 && name.length <= MAX_NAME ? name : null;
 }
 
-// Optional list of other spellings: at most 10 names of at least 2 characters (a one-letter alias would match
-// almost any answer), repeats (ignoring case) dropped. Returns the list or null.
+// Optional list of other spellings: at most 10 names of at least 3 characters (a one- or two-letter alias would
+// match almost any answer), repeats (ignoring case) dropped. Returns the list or null.
 function parseAliases(v) {
   if (v === undefined || v === null) return [];
   if (!Array.isArray(v) || v.length > MAX_ALIASES) return null;

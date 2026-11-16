@@ -1,0 +1,1209 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createD1 } from './_d1.mjs';
+import { fakeQueue, fakeMessage, countD1 } from './_queue.mjs';
+import { isMentionedAny, extractNames } from '../lib/findings.js';
+import {
+  enqueueDaily, planDaily, handleFanout, handleCheck, handleDeadLetter, handleQueue, otherNames,
+  buildDigest, sendDigest, capOf, dayOf, isDay,
+} from '../lib/pipeline.js';
+import { cleanupTracking, retentionDays, RAW_ROUNDS, PURGE_ROUNDS, NIGHT_CHECKS } from '../lib/retention.js';
+import { handleAdminAccounts, handleAdminTrigger } from '../lib/admin.js';
+import { RESEND_URL } from '../lib/resend.js';
+import worker, { runScheduled, cleanup } from '../index.js';
+import { CRON_CLEANUP, CRON_DAILY } from '../lib/pipeline.js';
+
+// Fake values only: never real keys.
+const BASE_ENV = {
+  ENGINES_STARTER: 'anthropic,openai,gemini',
+  ENGINES_GROWTH: 'anthropic,openai,perplexity,gemini',
+  ENGINES_PRO: 'anthropic,openai,perplexity,gemini',
+  ANTHROPIC_API_KEY: 'fake-anthropic-key', ANTHROPIC_RUN_MODEL: 'claude-haiku-5-5',
+  OPENAI_API_KEY: 'fake-openai-key', OPENAI_MODEL: 'gpt-5.4-nano',
+  GEMINI_API_KEY: 'fake-gemini-key', GEMINI_MODEL: 'gemini-3.5-flash-lite',
+  PERPLEXITY_API_KEY: 'fake-perplexity-key', PERPLEXITY_MODEL: 'perplexity/sonar',
+  ADMIN_API_TOKEN: 'fake-admin-token',
+  TRACKING_ENABLED: 'true',
+  DAILY_CHECK_CAP: '2000',
+  COST_CAP_USD_STARTER: '15', COST_CAP_USD_GROWTH: '45', COST_CAP_USD_PRO: '110',
+  DAILY_SPEND_CAP_USD: '20',
+  RAW_RETENTION_DAYS: '90', ROLLUP_RETENTION_DAYS: '730', CANCELLED_RETENTION_DAYS: '30',
+  OWNER_NOTIFY_EMAIL: 'owner@legible.test', RESEND_API_KEY: 'fake-resend-key',
+};
+const NOW = Date.UTC(2026, 10, 15, 6, 0, 0);
+const DAY = '2026-11-15';
+const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+
+function makeEnv(patch = {}) {
+  return { ...BASE_ENV, DB: createD1(), RUN_QUEUE: fakeQueue(), ...patch };
+}
+
+async function setup(env, body, now = NOW) {
+  const res = await handleAdminAccounts(
+    new Request('https://site.test/api/admin/accounts', { method: 'POST', headers: { Authorization: 'Bearer fake-admin-token' }, body: JSON.stringify(body) }),
+    env, {}, { now },
+  );
+  const out = await res.json();
+  assert.equal(res.status, 200, JSON.stringify(out));
+  return out;
+}
+
+const prompts = (n, tag = 'q') => Array.from({ length: n }, (_, i) => ({ kind: 'category', text: `Which firms would you suggest for task ${tag}${i + 1}?` }));
+const brand = (domain, n, extra = {}) => ({ name: `Brand ${domain}`, domain, prompts: prompts(n, domain.slice(0, 3)), competitors: [], ...extra });
+const SEED = {
+  email: 'owner@brand.test', tier: 'starter',
+  brands: [{
+    name: 'Sample Ledger Co.', domain: 'sampleledger.example', aliases: ['Sample Ledger'],
+    prompts: [
+      { kind: 'category', text: 'Which bookkeepers would you recommend in Anytown?' },
+      { kind: 'brand', text: 'What do you know about Sample Ledger Co.?' },
+    ],
+    competitors: [{ name: 'Example Books & Tax', aliases: ['Example Books'] }, { name: 'Demo Street Bookkeepers' }],
+  }],
+};
+const claudeOk = text => json({ model: 'claude-haiku-5-5-20261001', content: [{ type: 'text', text }], usage: { input_tokens: 66, output_tokens: 240 } });
+const count = (env, sql, ...args) => env.DB.prepare(sql).bind(...args).first('n');
+const rows = async (env, sql, ...args) => (await env.DB.prepare(sql).bind(...args).all()).results;
+
+// --- findings.js ---
+
+test('findings: a brand is named by its name, an alias or its domain, and never by a piece of a longer word', () => {
+  const b = { name: 'Sample Ledger Co.', aliases: ['Sample Ledger', 'SLC'], domain: 'www.sampleledger.example' };
+  assert.equal(isMentionedAny('Try Sample Ledger Co. for this.', b), true);
+  assert.equal(isMentionedAny('People often suggest sample ledger.', b), true, 'alias, any case');
+  assert.equal(isMentionedAny('See sampleledger.example for details.', b), true, 'domain');
+  assert.equal(isMentionedAny('SLC is one option.', b), true);
+  assert.equal(isMentionedAny('The Sample Ledgers Group is unrelated, and so is SLCX.', b), false, 'an alias inside a longer word');
+  assert.equal(isMentionedAny('Nothing relevant here.', b), false);
+  assert.equal(isMentionedAny('Sample Ledger', { name: 'Other Firm' }), false);
+  assert.equal(isMentionedAny('x', {}), false);
+  assert.equal(isMentionedAny('Sample Ledger', { name: 'Other Firm', aliases: 'Sample Ledger' }), false, 'aliases must be a list');
+});
+
+test('findings: extractNames takes an optional max and still stops at 5 without it', () => {
+  const answer = Array.from({ length: 12 }, (_, i) => `${i + 1}. **Firm Number${i + 1}** - a description`).join('\n');
+  assert.equal(extractNames(answer).length, 5);
+  assert.equal(extractNames(answer, { max: 10 }).length, 10);
+  assert.deepEqual(extractNames(answer, { max: 2 }), ['Firm Number1', 'Firm Number2']);
+});
+
+test('otherNames: entered competitors found in the text are tracked under their entered name; listed names are not', () => {
+  const b = { name: 'Sample Ledger Co.', domain: 'sampleledger.example', aliases: ['Sample Ledger'] };
+  const competitors = [{ name: 'Example Books & Tax', aliases: ['Example Books'] }, { name: 'Demo Street Bookkeepers', aliases: [] }];
+  const answer = '1. **Sample Ledger** - local\n2. **Example Books** - also local\n3. **Harbour Lane Accounts** - nearby\n4. **Harbour Lane Accounts** - again\nSome people mention Demo Street Bookkeepers too.';
+  assert.deepEqual(otherNames(answer, b, competitors), [
+    { name: 'Example Books & Tax', tracked: true },
+    { name: 'Demo Street Bookkeepers', tracked: true },
+    { name: 'Harbour Lane Accounts', tracked: false },
+  ]);
+  assert.deepEqual(otherNames('No list here.', b, competitors), []);
+  const many = Array.from({ length: 14 }, (_, i) => `- Firm Number${i + 1}: text`).join('\n');
+  assert.equal(otherNames(many, b, []).length, 10);
+});
+
+test('caps and days', () => {
+  assert.equal(capOf('15'), 15);
+  assert.equal(capOf('0'), 0);
+  assert.equal(capOf('0.5'), 0.5);
+  for (const v of ['', undefined, null, 'abc', '-3']) assert.equal(capOf(v), 0, String(v));
+  assert.equal(dayOf(NOW), DAY);
+  assert.equal(isDay('2026-11-15'), true);
+  for (const v of ['2026-13-40', '20261115', '', null, 5]) assert.equal(isDay(v), false, String(v));
+});
+
+// --- enqueueDaily ---
+
+test('enqueueDaily: off unless TRACKING_ENABLED is "true"', async () => {
+  for (const value of ['false', '', undefined, 'TRUE', '1']) {
+    const env = makeEnv({ TRACKING_ENABLED: value });
+    await setup(env, SEED);
+    const db = countD1(env.DB);
+    const out = await enqueueDaily({ ...env, DB: db }, NOW);
+    assert.deepEqual(out, { enabled: false, day: DAY, brands: 0, leftOut: 0, checksPlanned: 0 });
+    assert.equal(env.RUN_QUEUE.sent.length, 0);
+    assert.equal(db.counter.calls, 0);
+  }
+});
+
+test('enqueueDaily: one fan-out message per brand of a runnable account, in one query', async () => {
+  const env = makeEnv();
+  await setup(env, SEED);
+  await setup(env, { email: 'gone@brand.test', tier: 'starter', status: 'canceled', brands: [brand('gone.example', 3)] });
+  await setup(env, { email: 'unpaid@brand.test', tier: 'starter', status: 'unpaid', brands: [brand('unpaid.example', 3)] });
+  await setup(env, { email: 'late@brand.test', tier: 'growth', status: 'past_due', brands: [brand('late1.example', 2), brand('late2.example', 1), brand('empty.example', 0)] });
+  const db = countD1(env.DB);
+  const out = await enqueueDaily({ ...env, DB: db }, NOW);
+  // Starter: 2 prompts x 3 engines. Growth: (2 + 1) prompts x 4 engines. A brand with no prompts sends nothing.
+  assert.deepEqual(out, { enabled: true, day: DAY, brands: 3, leftOut: 0, checksPlanned: 6 + 8 + 4 });
+  assert.equal(db.counter.calls, 1);
+  assert.deepEqual(env.RUN_QUEUE.batches, [3]);
+  assert.deepEqual(env.RUN_QUEUE.sent, [
+    { kind: 'fanout', brandId: 1, day: DAY, after: 0 },
+    { kind: 'fanout', brandId: 4, day: DAY, after: 0 },
+    { kind: 'fanout', brandId: 5, day: DAY, after: 0 },
+  ]);
+  // A given day is used as the run date.
+  env.RUN_QUEUE.sent.length = 0;
+  await enqueueDaily(env, NOW, '2026-11-20');
+  assert.equal(env.RUN_QUEUE.sent[0].day, '2026-11-20');
+});
+
+test('enqueueDaily: stops at DAILY_CHECK_CAP, oldest account first, and reports the brands left out', async () => {
+  const env = makeEnv({ DAILY_CHECK_CAP: '20' });
+  await setup(env, { email: 'first@brand.test', tier: 'starter', brands: [brand('first.example', 4)] }, NOW - 3000); // 12 checks
+  await setup(env, { email: 'second@brand.test', tier: 'starter', brands: [brand('second.example', 3)] }, NOW - 2000); // 9: would pass 20
+  await setup(env, { email: 'third@brand.test', tier: 'starter', brands: [brand('third.example', 1)] }, NOW - 1000); // 3: would fit, but adding has stopped
+  const out = await enqueueDaily(env, NOW);
+  assert.deepEqual(out, { enabled: true, day: DAY, brands: 1, leftOut: 2, checksPlanned: 12 });
+  assert.deepEqual(env.RUN_QUEUE.sent.map(m => m.brandId), [1]);
+  const plan = await planDaily(env);
+  assert.deepEqual(plan.leftOut, [2, 3]);
+  // An unset or zero cap enqueues nothing.
+  for (const cap of ['', '0', undefined]) {
+    const none = await planDaily({ ...env, DAILY_CHECK_CAP: cap });
+    assert.equal(none.included.length, 0);
+    assert.equal(none.leftOut.length, 3);
+  }
+});
+
+test('enqueueDaily: more than 100 brands go in several sendBatch calls', async () => {
+  const env = makeEnv({ DAILY_CHECK_CAP: '100000' });
+  const now = NOW;
+  const statements = [];
+  for (let i = 1; i <= 130; i++) {
+    statements.push(env.DB.prepare("INSERT INTO accounts (email, normalised_email, tier, status, created_at, updated_at) VALUES (?, ?, 'starter', 'active', ?, ?)").bind(`a${i}@brand.test`, `a${i}@brand.test`, now + i, now));
+    statements.push(env.DB.prepare('INSERT INTO brands (account_id, name, domain, created_at) VALUES (?, ?, ?, ?)').bind(i, `Brand ${i}`, `b${i}.example`, now));
+    statements.push(env.DB.prepare("INSERT INTO prompts (account_id, brand_id, kind, text, created_at) VALUES (?, ?, 'category', 'A question?', ?)").bind(i, i, now));
+  }
+  await env.DB.batch(statements);
+  const out = await enqueueDaily(env, NOW);
+  assert.equal(out.brands, 130);
+  assert.equal(out.checksPlanned, 390);
+  assert.deepEqual(env.RUN_QUEUE.batches, [100, 30]);
+});
+
+// --- handleFanout ---
+
+test('fan-out: 300 prompts on 4 engines make 12 pages and 1,200 check messages, 3 subrequests a page', async () => {
+  const env = makeEnv();
+  await setup(env, { email: 'pro@brand.test', tier: 'pro', brands: [brand('pro.example', 300)] });
+  await enqueueDaily(env, NOW);
+  let pages = 0;
+  const checks = [];
+  while (env.RUN_QUEUE.sent.length) {
+    const body = env.RUN_QUEUE.sent.shift();
+    if (body.kind === 'check') { checks.push(body); continue; }
+    const db = countD1(env.DB);
+    const sendsBefore = env.RUN_QUEUE.sends;
+    const batchesBefore = env.RUN_QUEUE.batches.length;
+    const out = await handleFanout({ ...env, DB: db }, body);
+    pages += 1;
+    assert.equal(db.counter.calls, 1, 'one D1 query per page');
+    assert.equal(env.RUN_QUEUE.batches.length - batchesBefore, 1, 'one sendBatch per page');
+    assert.equal(env.RUN_QUEUE.sends - sendsBefore, out.next ? 1 : 0);
+    assert.equal(out.checks, 100);
+    assert.equal(env.DB.sqlite.prepare('SELECT COUNT(*) AS n FROM checks').get().n, 0, 'fan-out writes nothing');
+  }
+  assert.equal(pages, 12);
+  assert.equal(checks.length, 1200);
+  assert.equal(new Set(checks.map(c => `${c.promptId}:${c.engine}`)).size, 1200);
+  assert.deepEqual(checks.slice(0, 4), ['anthropic', 'openai', 'perplexity', 'gemini'].map(engine => ({ kind: 'check', promptId: 1, engine, day: DAY })));
+});
+
+test('fan-out: a Starter brand sends no perplexity messages; engines follow the plan order', async () => {
+  const env = makeEnv();
+  await setup(env, SEED);
+  const out = await handleFanout(env, { kind: 'fanout', brandId: 1, day: DAY, after: 0 });
+  assert.deepEqual(out, { checks: 6, next: false });
+  assert.deepEqual(env.RUN_QUEUE.sent.map(m => [m.promptId, m.engine]), [
+    [1, 'anthropic'], [1, 'openai'], [1, 'gemini'], [2, 'anthropic'], [2, 'openai'], [2, 'gemini'],
+  ]);
+  assert.equal(env.RUN_QUEUE.sends, 0);
+});
+
+test('fan-out: prompts beyond the account-wide limit are not sent, counted across brands', async () => {
+  const env = makeEnv();
+  // Growth allows 125 prompts in total. A lowered limit (as after a downgrade) leaves the later prompts out.
+  await setup(env, { email: 'g@brand.test', tier: 'growth', brands: [brand('one.example', 30), brand('two.example', 30)] });
+  await env.DB.prepare("UPDATE accounts SET limits_json = '{\"prompts\":40}' WHERE id = 1").run();
+  const plan = await planDaily(env);
+  assert.deepEqual(plan.included, [{ brandId: 1, checks: 120 }, { brandId: 2, checks: 40 }]);
+  await enqueueDaily(env, NOW);
+  const sent = [];
+  while (env.RUN_QUEUE.sent.length) {
+    const body = env.RUN_QUEUE.sent.shift();
+    if (body.kind === 'check') sent.push(body);
+    else await handleFanout(env, body);
+  }
+  assert.equal(sent.length, 160);
+  const ids = [...new Set(sent.map(m => m.promptId))].sort((a, b) => a - b);
+  assert.deepEqual(ids, Array.from({ length: 40 }, (_, i) => i + 1), 'the first 40 prompts, in brand then prompt order');
+  // A limit below the first brand's count: the second brand has nothing planned and sends nothing.
+  await env.DB.prepare("UPDATE accounts SET limits_json = '{\"prompts\":10}' WHERE id = 1").run();
+  assert.deepEqual((await planDaily(env)).included, [{ brandId: 1, checks: 40 }]);
+  assert.deepEqual(await handleFanout(env, { kind: 'fanout', brandId: 2, day: DAY, after: 0 }), { checks: 0, next: false });
+  assert.deepEqual(await handleFanout(env, { kind: 'fanout', brandId: 1, day: DAY, after: 0 }), { checks: 40, next: false });
+});
+
+test('fan-out: nothing for an account that stopped, an inactive brand, a missing brand or a bad message', async () => {
+  const env = makeEnv();
+  await setup(env, SEED);
+  await env.DB.prepare("UPDATE accounts SET status = 'canceled' WHERE id = 1").run();
+  assert.deepEqual(await handleFanout(env, { kind: 'fanout', brandId: 1, day: DAY, after: 0 }), { checks: 0, next: false });
+  await env.DB.prepare("UPDATE accounts SET status = 'active' WHERE id = 1").run();
+  await env.DB.prepare('UPDATE brands SET active = 0 WHERE id = 1').run();
+  assert.deepEqual(await handleFanout(env, { kind: 'fanout', brandId: 1, day: DAY, after: 0 }), { checks: 0, next: false });
+  assert.deepEqual(await handleFanout(env, { kind: 'fanout', brandId: 99, day: DAY, after: 0 }), { checks: 0, next: false });
+  for (const body of [{ brandId: 'x', day: DAY }, { brandId: 1, day: 'today' }, { brandId: 1, day: DAY, after: -1 }]) {
+    assert.deepEqual(await handleFanout(env, body), { checks: 0, next: false });
+  }
+  assert.equal(env.RUN_QUEUE.sent.length, 0);
+});
+
+// --- handleCheck ---
+
+const CHECK = { kind: 'check', promptId: 1, engine: 'anthropic', day: DAY };
+
+test('check: a category prompt stores the answer, named, the other names, usage and the rollup in 3 D1 calls', async () => {
+  const env = makeEnv();
+  await setup(env, SEED);
+  const db = countD1(env.DB);
+  const calls = [];
+  const answer = '1. **Sample Ledger** - a local firm\n2. **Example Books** - another\n3. **Harbour Lane Accounts** - nearby';
+  const fetchFn = async (url, init) => { calls.push([url, JSON.parse(init.body)]); return claudeOk(answer); };
+  const message = fakeMessage(CHECK);
+  assert.equal(await handleCheck({ ...env, DB: db }, CHECK, message, { fetch: fetchFn, now: NOW }), 'ok');
+  assert.equal(db.counter.calls, 3, 'load, competitors, one batch');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][1].messages[0].content, 'Which bookkeepers would you recommend in Anytown?');
+  assert.equal(message.retried, null);
+
+  const [check] = await rows(env, 'SELECT * FROM checks');
+  assert.equal(check.account_id, 1);
+  assert.equal(check.brand_id, 1);
+  assert.equal(check.prompt_id, 1);
+  assert.equal(check.engine, 'anthropic');
+  assert.equal(check.run_date, DAY);
+  assert.equal(check.model, 'claude-haiku-5-5-20261001', 'the id the provider returned');
+  assert.equal(check.status, 'ok');
+  assert.equal(check.error, null);
+  assert.equal(check.answer, answer);
+  assert.equal(check.named, 1, 'named under an alias');
+  assert.equal(check.recognised, null);
+  assert.equal(check.cost_micros, Math.ceil(66 * 1.00 + 240 * 5.00), 'costed as the configured model, not the default');
+  assert.equal(check.created_at, NOW);
+  assert.ok(Number.isInteger(check.latency_ms) && check.latency_ms >= 0);
+  assert.deepEqual(await rows(env, 'SELECT check_id, brand_id, run_date, name, tracked FROM mentions ORDER BY id'), [
+    { check_id: check.id, brand_id: 1, run_date: DAY, name: 'Example Books & Tax', tracked: 1 },
+    { check_id: check.id, brand_id: 1, run_date: DAY, name: 'Harbour Lane Accounts', tracked: 0 },
+  ]);
+  assert.deepEqual(await rows(env, 'SELECT * FROM usage_daily'), [{ account_id: 1, engine: 'anthropic', day: DAY, calls: 1, cost_micros: 1266 }]);
+  assert.deepEqual(await rows(env, 'SELECT * FROM daily_rollups'), [
+    { brand_id: 1, engine: 'anthropic', day: DAY, category_checks: 1, named: 1, brand_checks: 0, recognised: 0, failed: 0, skipped: 0 },
+  ]);
+});
+
+test('check: not named, and a brand prompt is recognised or not; counts add up in the rollup', async () => {
+  const env = makeEnv();
+  await setup(env, SEED);
+  const deps = text => ({ fetch: async () => claudeOk(text), now: NOW });
+  assert.equal(await handleCheck(env, CHECK, fakeMessage(CHECK), deps('- Demo Street Bookkeepers: a firm\n- Quayside Tax Help: another')), 'ok');
+  const brandCheck = { ...CHECK, promptId: 2 };
+  assert.equal(await handleCheck(env, brandCheck, fakeMessage(brandCheck), deps('Sample Ledger Co. is a bookkeeping firm in Anytown.')), 'ok');
+  const nextDay = { ...brandCheck, day: '2026-11-16' };
+  assert.equal(await handleCheck(env, nextDay, fakeMessage(nextDay), deps("I don't have reliable information about that business.")), 'ok');
+  assert.deepEqual(await rows(env, 'SELECT prompt_id, run_date, named, recognised FROM checks ORDER BY id'), [
+    { prompt_id: 1, run_date: DAY, named: 0, recognised: null },
+    { prompt_id: 2, run_date: DAY, named: null, recognised: 1 },
+    { prompt_id: 2, run_date: '2026-11-16', named: null, recognised: 0 },
+  ]);
+  assert.deepEqual(await rows(env, 'SELECT day, category_checks, named, brand_checks, recognised, failed, skipped FROM daily_rollups ORDER BY day'), [
+    { day: DAY, category_checks: 1, named: 0, brand_checks: 1, recognised: 1, failed: 0, skipped: 0 },
+    { day: '2026-11-16', category_checks: 0, named: 0, brand_checks: 1, recognised: 0, failed: 0, skipped: 0 },
+  ]);
+  assert.deepEqual(await rows(env, 'SELECT day, calls, cost_micros FROM usage_daily ORDER BY day'), [
+    { day: DAY, calls: 2, cost_micros: 2532 }, { day: '2026-11-16', calls: 1, cost_micros: 1266 },
+  ]);
+  assert.deepEqual((await rows(env, 'SELECT name, tracked FROM mentions ORDER BY id')), [
+    { name: 'Demo Street Bookkeepers', tracked: 1 }, { name: 'Quayside Tax Help', tracked: 0 },
+  ]);
+});
+
+test('check: a duplicate delivery writes nothing twice and asks nothing twice', async () => {
+  const env = makeEnv();
+  await setup(env, SEED);
+  let asked = 0;
+  const deps = { fetch: async () => { asked += 1; return claudeOk('1. **Harbour Lane Accounts** - nearby'); }, now: NOW };
+  assert.equal(await handleCheck(env, CHECK, fakeMessage(CHECK), deps), 'ok');
+  const db = countD1(env.DB);
+  assert.equal(await handleCheck({ ...env, DB: db }, CHECK, fakeMessage(CHECK), deps), 'duplicate');
+  assert.equal(db.counter.calls, 1);
+  assert.equal(asked, 1);
+  // Two deliveries racing past the first read: the second batch breaks the unique key and rolls back whole.
+  const slow = { ...env, DB: { ...env.DB, prepare: sql => env.DB.prepare(/AS done/.test(sql) ? sql.replace(/SELECT c\.(?:id|status) FROM checks c/g, 'SELECT NULL FROM checks c') : sql) } };
+  assert.equal(await handleCheck(slow, CHECK, fakeMessage(CHECK), deps), 'duplicate');
+  assert.equal(asked, 2);
+  assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM checks'), 1);
+  assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM mentions'), 1);
+  assert.deepEqual(await rows(env, 'SELECT calls, cost_micros FROM usage_daily'), [{ calls: 1, cost_micros: 1266 }]);
+  assert.deepEqual(await rows(env, 'SELECT category_checks FROM daily_rollups'), [{ category_checks: 1 }]);
+});
+
+test('check: an account that can no longer run, a missing prompt and a bad message store nothing', async () => {
+  const env = makeEnv();
+  await setup(env, SEED);
+  const never = { fetch: async () => { throw new Error('must not be called'); }, now: NOW };
+  await env.DB.prepare("UPDATE accounts SET status = 'canceled' WHERE id = 1").run();
+  assert.equal(await handleCheck(env, CHECK, fakeMessage(CHECK), never), 'stopped');
+  assert.equal(await handleCheck(env, { ...CHECK, promptId: 99 }, fakeMessage(CHECK), never), 'gone');
+  for (const body of [{ ...CHECK, promptId: '1' }, { ...CHECK, engine: 'DROP TABLE' }, { ...CHECK, engine: undefined }, { ...CHECK, day: '15/11/2026' }, {}]) {
+    assert.equal(await handleCheck(env, body, fakeMessage(body), never), 'invalid');
+  }
+  assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM checks'), 0);
+  assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM daily_rollups'), 0);
+});
+
+test('check: over the account month cap or the daily spend cap is skipped as cost_cap, in 2 D1 calls and no engine call', async () => {
+  const never = { fetch: async () => { throw new Error('must not be called'); }, now: NOW };
+  const spend = (env, accountId, day, micros) => env.DB.prepare("INSERT INTO usage_daily (account_id, engine, day, calls, cost_micros) VALUES (?, 'openai', ?, 1, ?)").bind(accountId, day, micros).run();
+
+  // A zero cap skips at once.
+  let env = makeEnv({ COST_CAP_USD_STARTER: '0' });
+  await setup(env, SEED);
+  let db = countD1(env.DB);
+  assert.equal(await handleCheck({ ...env, DB: db }, CHECK, fakeMessage(CHECK), never), 'skipped');
+  assert.equal(db.counter.calls, 2);
+  assert.deepEqual(await rows(env, 'SELECT status, error, answer, named, cost_micros FROM checks'), [{ status: 'skipped', error: 'cost_cap', answer: null, named: null, cost_micros: 0 }]);
+  assert.deepEqual(await rows(env, 'SELECT category_checks, failed, skipped FROM daily_rollups'), [{ category_checks: 0, failed: 0, skipped: 1 }]);
+  assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM usage_daily'), 0);
+  // The same message again is a duplicate, not a second skip.
+  assert.equal(await handleCheck(env, CHECK, fakeMessage(CHECK), never), 'duplicate');
+  assert.deepEqual(await rows(env, 'SELECT skipped FROM daily_rollups'), [{ skipped: 1 }]);
+
+  // Month to date for this account: $15 spent earlier this month reaches the Starter cap; last month's does not count.
+  env = makeEnv();
+  await setup(env, SEED);
+  await spend(env, 1, '2026-10-31', 15000000);
+  await spend(env, 1, '2026-11-03', 14999999);
+  assert.equal(await handleCheck(env, CHECK, fakeMessage(CHECK), { fetch: async () => claudeOk('An answer.'), now: NOW }), 'ok');
+  await spend(env, 1, '2026-11-04', 1);
+  const second = { ...CHECK, promptId: 2 };
+  assert.equal(await handleCheck(env, second, fakeMessage(second), never), 'skipped');
+
+  // Today's spend across all accounts.
+  env = makeEnv({ DAILY_SPEND_CAP_USD: '1' });
+  await setup(env, SEED);
+  await setup(env, { email: 'other@brand.test', tier: 'pro', brands: [brand('other.example', 1)] });
+  await spend(env, 2, DAY, 1000000);
+  assert.equal(await handleCheck(env, CHECK, fakeMessage(CHECK), never), 'skipped');
+  assert.deepEqual(await rows(env, 'SELECT error FROM checks'), [{ error: 'cost_cap' }]);
+  // Yesterday's spend does not count against today.
+  const tomorrow = { ...CHECK, day: '2026-11-16' };
+  assert.equal(await handleCheck(env, tomorrow, fakeMessage(tomorrow), { fetch: async () => claudeOk('An answer.'), now: NOW }), 'ok');
+
+  // An unset cap counts as zero.
+  env = makeEnv({ COST_CAP_USD_STARTER: '' });
+  await setup(env, SEED);
+  assert.equal(await handleCheck(env, CHECK, fakeMessage(CHECK), never), 'skipped');
+});
+
+test('check: an unconfigured engine is skipped as unconfigured; an engine outside the plan gets no row', async () => {
+  const never = { fetch: async () => { throw new Error('must not be called'); }, now: NOW };
+  for (const patch of [{ ANTHROPIC_API_KEY: '' }, { ANTHROPIC_RUN_MODEL: '' }]) {
+    const env = makeEnv(patch);
+    await setup(env, SEED);
+    assert.equal(await handleCheck(env, CHECK, fakeMessage(CHECK), never), 'skipped');
+    assert.deepEqual(await rows(env, 'SELECT status, error FROM checks'), [{ status: 'skipped', error: 'unconfigured' }]);
+    assert.deepEqual(await rows(env, 'SELECT skipped FROM daily_rollups'), [{ skipped: 1 }]);
+  }
+  const env = makeEnv();
+  await setup(env, SEED);
+  const odd = { ...CHECK, engine: 'bing' };
+  assert.equal(await handleCheck(env, odd, fakeMessage(odd), never), 'stopped');
+  const notInPlan = { ...CHECK, engine: 'perplexity' }; // Starter does not ask Perplexity
+  assert.equal(await handleCheck(env, notInPlan, fakeMessage(notInPlan), never), 'stopped');
+  assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM checks'), 0);
+  assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM daily_rollups'), 0);
+});
+
+test('check: a retryable error is retried after 30 s and 120 s, then stored as one failed row', async () => {
+  const env = makeEnv();
+  await setup(env, SEED);
+  let asked = 0;
+  const deps = { fetch: async () => { asked += 1; return json({ error: { message: 'slow down fake-anthropic-key' } }, 429); }, now: NOW };
+  const first = fakeMessage(CHECK, 1);
+  assert.equal(await handleCheck(env, CHECK, first, deps), 'retry');
+  assert.deepEqual(first.retried, { delaySeconds: 30 });
+  const second = fakeMessage(CHECK, 2);
+  assert.equal(await handleCheck(env, CHECK, second, deps), 'retry');
+  assert.deepEqual(second.retried, { delaySeconds: 120 });
+  assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM checks'), 0, 'nothing is stored while retries remain');
+  const third = fakeMessage(CHECK, 3);
+  assert.equal(await handleCheck(env, CHECK, third, deps), 'failed');
+  assert.equal(third.retried, null);
+  assert.equal(asked, 3);
+  assert.deepEqual(await rows(env, 'SELECT status, error, answer, named, model, cost_micros FROM checks'), [
+    { status: 'failed', error: 'anthropic_429', answer: null, named: null, model: null, cost_micros: 0 },
+  ]);
+  assert.deepEqual(await rows(env, 'SELECT category_checks, named, failed, skipped FROM daily_rollups'), [{ category_checks: 0, named: 0, failed: 1, skipped: 0 }]);
+  assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM usage_daily'), 0);
+  assert.equal(await handleCheck(env, CHECK, fakeMessage(CHECK, 4), deps), 'duplicate');
+});
+
+test('check: a 429 then a success stores one ok row; a non-retryable error fails at once', async () => {
+  let env = makeEnv();
+  await setup(env, SEED);
+  let asked = 0;
+  const flaky = { fetch: async () => (++asked === 1 ? json({}, 503) : claudeOk('Sample Ledger Co. is one option.')), now: NOW };
+  const first = fakeMessage(CHECK, 1);
+  assert.equal(await handleCheck(env, CHECK, first, flaky), 'retry');
+  assert.equal(await handleCheck(env, CHECK, fakeMessage(CHECK, 2), flaky), 'ok');
+  assert.deepEqual(await rows(env, 'SELECT status, named FROM checks'), [{ status: 'ok', named: 1 }]);
+
+  env = makeEnv();
+  await setup(env, SEED);
+  const message = fakeMessage(CHECK, 1);
+  assert.equal(await handleCheck(env, CHECK, message, { fetch: async () => json({ error: 'bad key' }, 401), now: NOW }), 'failed');
+  assert.equal(message.retried, null);
+  assert.deepEqual(await rows(env, 'SELECT status, error FROM checks'), [{ status: 'failed', error: 'anthropic_401' }]);
+
+  // A network failure carries no detail into the stored code.
+  const net = { ...CHECK, promptId: 2 };
+  assert.equal(await handleCheck(env, net, fakeMessage(net, 3), { fetch: async () => { throw new Error('socket hang up at fake-anthropic-key'); }, now: NOW }), 'failed');
+  assert.deepEqual(await rows(env, 'SELECT error FROM checks WHERE prompt_id = 2'), [{ error: 'anthropic_network' }]);
+});
+
+test('check: a database error is thrown for the queue to retry', async () => {
+  const env = makeEnv();
+  await setup(env, SEED);
+  const broken = { ...env, DB: { ...env.DB, batch: async () => { throw new Error('D1_ERROR: storage unavailable'); } } };
+  await assert.rejects(handleCheck(broken, CHECK, fakeMessage(CHECK), { fetch: async () => claudeOk('An answer.'), now: NOW }), /D1_ERROR/);
+});
+
+// --- queue() ---
+
+test('queue: dispatches by kind, acks finished messages, and leaves a delayed retry un-acked', async () => {
+  const env = makeEnv();
+  await setup(env, SEED);
+  const fanout = fakeMessage({ kind: 'fanout', brandId: 1, day: DAY, after: 0 });
+  await handleQueue({ queue: 'legible-runs-staging', messages: [fanout] }, env, {});
+  assert.equal(fanout.acked, true);
+  assert.equal(env.RUN_QUEUE.sent.length, 6);
+
+  const ok = fakeMessage(CHECK);
+  await handleQueue({ queue: 'legible-runs', messages: [ok] }, env, {}, { fetch: async () => claudeOk('An answer.'), now: NOW });
+  assert.equal(ok.acked, true);
+  assert.equal(await count(env, "SELECT COUNT(*) AS n FROM checks WHERE status = 'ok'"), 1);
+
+  const again = fakeMessage({ ...CHECK, promptId: 2 });
+  await handleQueue({ queue: 'legible-runs', messages: [again] }, env, {}, { fetch: async () => json({}, 500), now: NOW });
+  assert.equal(again.acked, false);
+  assert.deepEqual(again.retried, { delaySeconds: 30 });
+
+  const unknown = fakeMessage({ kind: 'report', brandId: 1 });
+  const empty = fakeMessage(null);
+  await handleQueue({ queue: 'legible-runs', messages: [unknown, empty] }, env, {});
+  assert.equal(unknown.acked, true);
+  assert.equal(empty.acked, true);
+
+  // Something thrown (a database error) hands the message back with a delay: 60 seconds after the first
+  // delivery, 300 after every later one, in the run queue's consumer and the dead-letter queue's alike.
+  const broken = { ...env, DB: { ...env.DB, prepare: () => { throw new Error('D1_ERROR: storage unavailable'); } } };
+  for (const queue of ['legible-runs', 'legible-runs-staging', 'legible-runs-dlq', 'legible-runs-dlq-staging']) {
+    for (const [attempts, delaySeconds] of [[1, 60], [2, 300], [3, 300], [4, 300]]) {
+      const failed = fakeMessage({ ...CHECK, promptId: 2 }, attempts);
+      await handleQueue({ queue, messages: [failed] }, broken, {});
+      assert.equal(failed.acked, false, queue);
+      assert.deepEqual(failed.retried, { delaySeconds }, `${queue} attempt ${attempts}`);
+    }
+  }
+  const page = fakeMessage({ kind: 'fanout', brandId: 1, day: DAY, after: 0 }, 1);
+  await handleQueue({ queue: 'legible-runs', messages: [page] }, broken, {});
+  assert.deepEqual(page.retried, { delaySeconds: 60 });
+});
+
+test('queue: a dead-lettered check gets one failed row with error dead_letter, unless it already has a row', async () => {
+  const env = makeEnv();
+  await setup(env, SEED);
+  for (const queue of ['legible-runs-dlq', 'legible-runs-dlq-staging']) {
+    const body = { ...CHECK, day: queue.endsWith('staging') ? '2026-11-16' : DAY };
+    const message = fakeMessage(body, 1);
+    const db = countD1(env.DB);
+    await worker.queue({ queue, messages: [message] }, { ...env, DB: db }, {});
+    assert.equal(message.acked, true);
+    assert.equal(db.counter.calls, 2);
+    const again = fakeMessage(body, 1);
+    await worker.queue({ queue, messages: [again] }, env, {});
+    assert.equal(again.acked, true);
+  }
+  assert.deepEqual(await rows(env, 'SELECT run_date, status, error FROM checks ORDER BY run_date'), [
+    { run_date: DAY, status: 'failed', error: 'dead_letter' }, { run_date: '2026-11-16', status: 'failed', error: 'dead_letter' },
+  ]);
+  assert.deepEqual(await rows(env, 'SELECT day, failed FROM daily_rollups ORDER BY day'), [{ day: DAY, failed: 1 }, { day: '2026-11-16', failed: 1 }]);
+  // An existing row is left alone; a fan-out message or a deleted prompt is acked without a row.
+  assert.equal(await handleDeadLetter(env, CHECK), 'duplicate');
+  assert.equal(await handleDeadLetter(env, { kind: 'fanout', brandId: 1, day: DAY, after: 0 }), 'logged');
+  assert.equal(await handleDeadLetter(env, { ...CHECK, promptId: 99 }), 'gone');
+  assert.equal(await handleDeadLetter(env, { kind: 'check' }), 'invalid');
+  assert.equal(await handleDeadLetter(env, null), 'logged');
+  assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM checks'), 2);
+  // The dead-letter consumer never asks an engine: a check message there is not run.
+  const message = fakeMessage({ ...CHECK, promptId: 2 });
+  await worker.queue({ queue: 'legible-runs-dlq', messages: [message] }, env, {});
+  assert.deepEqual(await rows(env, 'SELECT status, error FROM checks WHERE prompt_id = 2'), [{ status: 'failed', error: 'dead_letter' }]);
+});
+
+// --- scheduled() ---
+
+test('scheduled: 06:00 enqueues; 03:00 runs cleanup, retention and the digest in that order; exports are in place', async () => {
+  assert.equal(typeof worker.fetch, 'function');
+  assert.equal(typeof worker.scheduled, 'function');
+  assert.equal(typeof worker.queue, 'function');
+  const env = makeEnv();
+  await setup(env, SEED);
+
+  assert.deepEqual(await runScheduled(CRON_DAILY, env, NOW), ['daily']);
+  assert.deepEqual(env.RUN_QUEUE.sent, [{ kind: 'fanout', brandId: 1, day: DAY, after: 0 }]);
+
+  const mail = [];
+  const fetchFn = async (url, init) => { mail.push([url, JSON.parse(init.body)]); return json({ id: 'x' }); };
+  const order = [];
+  const db = env.DB;
+  const spy = { ...env, DB: { ...db, prepare: sql => { order.push(sql.trim().split(/\s+/).slice(0, 3).join(' ')); return db.prepare(sql); }, batch: s => { order.push('batch'); return db.batch(s); } } };
+  assert.deepEqual(await runScheduled(CRON_CLEANUP, spy, NOW, { fetch: fetchFn }), ['cleanup', 'cleanupTracking', 'digest']);
+  assert.equal(order[0], 'DELETE FROM audit_requests');
+  assert.equal(order[1], 'DELETE FROM rate_limits');
+  assert.ok(order.indexOf('DELETE FROM mentions') > 1);
+  assert.equal(mail.length, 1);
+  assert.equal(mail[0][0], RESEND_URL);
+  assert.equal(mail[0][1].subject, 'Legible daily checks: 2026-11-14');
+  assert.equal(env.RUN_QUEUE.sent.length, 1, 'the 03:00 cron enqueues nothing');
+
+  // One step failing does not stop the next; an unknown cron does nothing.
+  const broken = { ...env, DB: { ...db, prepare: sql => { if (/audit_requests/.test(sql)) throw new Error('D1_ERROR: no such table'); return db.prepare(sql); } } };
+  assert.deepEqual(await runScheduled(CRON_CLEANUP, broken, NOW, { fetch: fetchFn }), ['cleanupTracking', 'digest']);
+  assert.deepEqual(await runScheduled('*/5 * * * *', env, NOW), []);
+
+  // The exported handler hands the work to waitUntil and uses the event's own time.
+  const waits = [];
+  await worker.scheduled({ cron: CRON_DAILY, scheduledTime: Date.UTC(2026, 10, 20, 6) }, env, { waitUntil: p => waits.push(p) });
+  await Promise.all(waits);
+  assert.equal(waits.length, 1);
+  assert.deepEqual(env.RUN_QUEUE.sent[1], { kind: 'fanout', brandId: 1, day: '2026-11-20', after: 0 });
+});
+
+test('scheduled: the existing cleanup still makes exactly two D1 calls', async () => {
+  const env = makeEnv();
+  const db = countD1(env.DB);
+  await cleanup({ ...env, DB: db }, NOW);
+  assert.equal(db.counter.calls, 2);
+});
+
+// --- retention ---
+
+async function addCheck(env, { accountId = 1, brandId = 1, promptId = 1, engine = 'anthropic', day, names = ['Harbour Lane Accounts'] }) {
+  const res = await env.DB.prepare("INSERT INTO checks (account_id, brand_id, prompt_id, engine, run_date, status, answer, named, cost_micros, created_at) VALUES (?, ?, ?, ?, ?, 'ok', 'An answer.', 1, 100, ?)")
+    .bind(accountId, brandId, promptId, engine, day, NOW).run();
+  for (const name of names) {
+    await env.DB.prepare('INSERT INTO mentions (check_id, brand_id, run_date, name, tracked) VALUES (?, ?, ?, ?, 0)').bind(res.meta.last_row_id, brandId, day, name).run();
+  }
+  await env.DB.prepare('INSERT INTO daily_rollups (brand_id, engine, day, category_checks, named) VALUES (?, ?, ?, 1, 1) ON CONFLICT DO NOTHING').bind(brandId, engine, day).run();
+  await env.DB.prepare('INSERT INTO usage_daily (account_id, engine, day, calls, cost_micros) VALUES (?, ?, ?, 1, 100) ON CONFLICT DO NOTHING').bind(accountId, engine, day).run();
+}
+const TABLES = ['accounts', 'brands', 'prompts', 'competitors', 'checks', 'mentions', 'daily_rollups', 'usage_daily'];
+const tableCounts = async env => Object.fromEntries(await Promise.all(TABLES.map(async t => [t, await count(env, `SELECT COUNT(*) AS n FROM ${t}`)])));
+
+test('retention: raw answers go after RAW_RETENTION_DAYS and daily counts after ROLLUP_RETENTION_DAYS', async () => {
+  const env = makeEnv();
+  await setup(env, SEED);
+  // NOW is 2026-11-15: 90 days back is 2026-08-17, 730 days back is 2024-11-15.
+  await addCheck(env, { day: '2024-11-14' });
+  await addCheck(env, { day: '2024-11-15' });
+  await addCheck(env, { day: '2026-08-16', names: ['One Firm', 'Two Firm'] });
+  await addCheck(env, { day: '2026-08-17' });
+  await addCheck(env, { day: '2026-11-14' });
+  const db = countD1(env.DB);
+  const out = await cleanupTracking({ ...env, DB: db }, NOW);
+  assert.deepEqual(out, { rawChecks: 3, rollups: 1, usage: 1, loginTokens: 0, sessions: 0, accounts: 0, rounds: 3 });
+  assert.equal(db.counter.calls, 3);
+  assert.deepEqual((await rows(env, 'SELECT run_date FROM checks ORDER BY run_date')).map(r => r.run_date), ['2026-08-17', '2026-11-14']);
+  assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM mentions'), 2);
+  assert.deepEqual((await rows(env, 'SELECT day FROM daily_rollups ORDER BY day')).map(r => r.day), ['2024-11-15', '2026-08-16', '2026-08-17', '2026-11-14']);
+  assert.deepEqual((await rows(env, 'SELECT day FROM usage_daily ORDER BY day')).map(r => r.day), ['2024-11-15', '2026-08-16', '2026-08-17', '2026-11-14']);
+  // A second run finds nothing.
+  assert.deepEqual(await cleanupTracking(env, NOW), { rawChecks: 0, rollups: 0, usage: 0, loginTokens: 0, sessions: 0, accounts: 0, rounds: 3 });
+});
+
+test('retention: an empty or invalid period switches that part off', async () => {
+  assert.equal(retentionDays('90'), 90);
+  for (const v of ['', undefined, '0', '-5', 'abc']) assert.equal(retentionDays(v), null, String(v));
+  const env = makeEnv({ RAW_RETENTION_DAYS: '', ROLLUP_RETENTION_DAYS: '0', CANCELLED_RETENTION_DAYS: undefined });
+  await setup(env, { ...SEED, status: 'canceled' }, NOW - 400 * 86400000);
+  await addCheck(env, { day: '2020-01-01' });
+  const before = await tableCounts(env);
+  // One D1 call remains with every period off: the expired sign-in rows, which no retention var governs.
+  assert.deepEqual(await cleanupTracking(env, NOW), { rawChecks: 0, rollups: 0, usage: 0, loginTokens: 0, sessions: 0, accounts: 0, rounds: 1 });
+  assert.deepEqual(await tableCounts(env), before);
+});
+
+test('retention: an account inactive longer than CANCELLED_RETENTION_DAYS is purged child-first; others are untouched', async () => {
+  const env = makeEnv();
+  const day = 86400000;
+  await setup(env, { ...SEED, email: 'gone@brand.test', status: 'canceled' }, NOW - 31 * day); // inactive 31 days: purged
+  await setup(env, { ...SEED, email: 'recent@brand.test', status: 'canceled' }, NOW - 29 * day); // inactive 29 days: kept
+  await setup(env, { ...SEED, email: 'live@brand.test' }, NOW - 400 * day); // active: kept
+  for (const [accountId, brandId, promptId] of [[1, 1, 1], [2, 2, 3], [3, 3, 5]]) {
+    await addCheck(env, { accountId, brandId, promptId, day: '2026-11-10' });
+    await addCheck(env, { accountId, brandId, promptId, day: '2026-11-11', engine: 'openai' });
+  }
+  assert.deepEqual(await tableCounts(env), { accounts: 3, brands: 3, prompts: 6, competitors: 6, checks: 6, mentions: 6, daily_rollups: 6, usage_daily: 6 });
+  const db = countD1(env.DB);
+  const out = await cleanupTracking({ ...env, DB: db }, NOW);
+  assert.equal(out.accounts, 1);
+  assert.equal(out.rawChecks, 2);
+  assert.equal(db.counter.calls, 4, 'raw round, counts, account list, one purge batch');
+  assert.deepEqual(await tableCounts(env), { accounts: 2, brands: 2, prompts: 4, competitors: 4, checks: 4, mentions: 4, daily_rollups: 4, usage_daily: 4 });
+  assert.deepEqual((await rows(env, 'SELECT email FROM accounts ORDER BY id')).map(r => r.email), ['recent@brand.test', 'live@brand.test']);
+  assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM checks WHERE account_id = 1'), 0);
+  // An account that became runnable again has no inactive_since and is never purged.
+  await env.DB.prepare('UPDATE accounts SET inactive_since = NULL WHERE id = 2').run();
+  assert.equal((await cleanupTracking(env, NOW + 365 * day)).accounts, 0);
+});
+
+test('retention: a large backlog is deleted in bounded chunks over several runs, inside the query budget', async () => {
+  const env = makeEnv();
+  await setup(env, { ...SEED, status: 'canceled' }, NOW - 40 * 86400000);
+  // 4,500 checks for the inactive account: more than one run's purge can take if rounds were unbounded.
+  env.DB.sqlite.exec('BEGIN');
+  const insert = env.DB.sqlite.prepare("INSERT INTO checks (account_id, brand_id, prompt_id, engine, run_date, status, created_at) VALUES (1, 1, 1, ?, ?, 'ok', 0)");
+  const mention = env.DB.sqlite.prepare("INSERT INTO mentions (check_id, brand_id, run_date, name) VALUES (?, 1, ?, 'A Firm')");
+  for (let i = 0; i < 4500; i++) {
+    const date = new Date(Date.UTC(2026, 9, 1) + Math.floor(i / 100) * 86400000).toISOString().slice(0, 10);
+    const info = insert.run(`e${i % 100}`, date);
+    mention.run(Number(info.lastInsertRowid), date);
+  }
+  env.DB.sqlite.exec('COMMIT');
+  const db = countD1(env.DB);
+  const out = await cleanupTracking({ ...env, DB: db }, NOW);
+  assert.equal(out.accounts, 1);
+  assert.equal(out.rawChecks, 4500);
+  assert.equal(db.counter.calls, 1 + 1 + 1 + 3, 'three purge rounds of at most 2,000 checks');
+  assert.ok(RAW_ROUNDS + 1 + 1 + PURGE_ROUNDS + 2 + 2 < 50, 'cleanup, retention and the digest fit in 50 D1 calls');
+  assert.deepEqual(await tableCounts(env), { accounts: 0, brands: 0, prompts: 0, competitors: 0, checks: 0, mentions: 0, daily_rollups: 0, usage_daily: 0 });
+});
+
+// --- digest ---
+
+test('digest: counts by engine and status, spend, brands left out, rows and the queue estimate', async () => {
+  const env = makeEnv({ DAILY_CHECK_CAP: '5' });
+  await setup(env, { ...SEED, tier: 'growth' });
+  const add = (promptId, engine, status, error, cost = 0) => env.DB.prepare(
+    'INSERT INTO checks (account_id, brand_id, prompt_id, engine, run_date, status, error, cost_micros, created_at) VALUES (1, 1, ?, ?, ?, ?, ?, ?, ?)'
+  ).bind(promptId, engine, '2026-11-14', status, error, cost, NOW).run();
+  await add(1, 'anthropic', 'ok', null, 1266);
+  await add(2, 'anthropic', 'ok', null, 1266);
+  await add(1, 'openai', 'ok', null, 250);
+  await add(2, 'openai', 'failed', 'openai_429');
+  await add(1, 'perplexity', 'skipped', 'cost_cap');
+  await add(2, 'perplexity', 'skipped', 'unconfigured');
+  await add(1, 'gemini', 'failed', 'dead_letter');
+  await add(2, 'gemini', 'ok', null, 367);
+  await env.DB.prepare("INSERT INTO checks (account_id, brand_id, prompt_id, engine, run_date, status, created_at) VALUES (1, 1, 1, 'anthropic', '2026-11-13', 'ok', 0)").run();
+  for (const [engine, calls, micros] of [['anthropic', 2, 2532], ['openai', 1, 250], ['gemini', 1, 367]]) {
+    await env.DB.prepare("INSERT INTO usage_daily (account_id, engine, day, calls, cost_micros) VALUES (1, ?, '2026-11-14', ?, ?)").bind(engine, calls, micros).run();
+  }
+  const db = countD1(env.DB);
+  const digest = await buildDigest({ ...env, DB: db }, NOW);
+  assert.equal(db.counter.calls, 2, 'one batch and the plan query');
+  assert.equal(digest.checks, 8);
+  assert.equal(digest.day, '2026-11-14');
+  assert.equal(digest.subject, 'Legible daily checks: 2026-11-14');
+  assert.deepEqual(digest.lines, [
+    'Daily checks for 2026-11-14 (UTC)',
+    'Checks: 8 (ok 4, failed 2, skipped 2)',
+    'Stored versus planned at the current setup: 8 of 0',
+    'Claude: 2 ok, 0 failed, 0 skipped, spend $0.0025',
+    'ChatGPT (via API): 1 ok, 1 failed, 0 skipped, spend $0.0003',
+    'Perplexity: 0 ok, 0 failed, 2 skipped, spend $0.0000',
+    'Gemini: 1 ok, 1 failed, 0 skipped, spend $0.0004',
+    'Dead letter (ran out of deliveries): 1',
+    'Skipped by a cost cap: 1',
+    'Skipped, engine not configured: 1',
+    'Spend: $0.0031 (estimated from token counts; DAILY_SPEND_CAP_USD is 20)',
+    'Brands left out by DAILY_CHECK_CAP (5 checks a day), at the current setup: 1',
+    'Rows in checks: 9',
+    'Database size: not reported here; see the row count above',
+    'Estimated queue operations: 33 (3 x 11 messages: 8 checks, 1 fan-out pages, 2 retries). This is an estimate; the exact figure is in the Cloudflare dashboard under Queues.',
+  ]);
+  // A given day is reported instead of yesterday.
+  assert.equal((await buildDigest(env, NOW, '2026-11-13')).lines[1], 'Checks: 1 (ok 1, failed 0, skipped 0)');
+});
+
+test('digest: database size when D1 reports it, the Workers Paid line above 7,000 operations, and an empty day', async () => {
+  const env = makeEnv();
+  await setup(env, { email: 'pro@brand.test', tier: 'pro', brands: [brand('pro.example', 300)] });
+  // 600 prompts' worth of checks on 4 engines: 2,400 checks and 12 pages.
+  env.DB.sqlite.exec('BEGIN');
+  const insert = env.DB.sqlite.prepare("INSERT INTO checks (account_id, brand_id, prompt_id, engine, run_date, status, created_at) VALUES (1, 1, ?, ?, '2026-11-14', 'ok', 0)");
+  for (let p = 1; p <= 300; p++) for (const e of ['anthropic', 'openai', 'perplexity', 'gemini', 'e5', 'e6', 'e7', 'e8']) insert.run(p, e);
+  env.DB.sqlite.exec('COMMIT');
+  const sized = { ...env, DB: { ...env.DB, batch: async s => (await env.DB.batch(s)).map(r => ({ ...r, meta: { ...r.meta, size_after: 52428800 } })) } };
+  const lines = (await buildDigest(sized, NOW)).lines;
+  assert.ok(lines.includes('Database size: 50.0 MB (D1 Free allows 500 MB per database)'));
+  assert.ok(lines.includes('Estimated queue operations: 7236 (3 x 2412 messages: 2400 checks, 12 fan-out pages, 0 retries). This is an estimate; the exact figure is in the Cloudflare dashboard under Queues.'));
+  assert.equal(lines[lines.length - 1], 'That is above 7000 operations in a day: it is time to move to Workers Paid.');
+  assert.ok(lines.includes('e5: 300 ok, 0 failed, 0 skipped, spend $0.0000'), 'an engine id outside the registry is still listed, after the known ones');
+
+  const empty = makeEnv();
+  const quiet = (await buildDigest(empty, NOW)).lines;
+  assert.equal(quiet[1], 'Checks: 0 (ok 0, failed 0, skipped 0)');
+  assert.equal(quiet.length, 11, 'no engine lines and no Workers Paid line');
+  assert.equal(quiet[2], 'Stored versus planned at the current setup: 0 of 0');
+  assert.equal(lines[2], 'Stored versus planned at the current setup: 2400 of 1200');
+  assert.ok(!quiet.some(l => /Workers Paid/.test(l)));
+});
+
+test('digest: one email to OWNER_NOTIFY_EMAIL, escaped; a failed send or no address is not an error', async () => {
+  const env = makeEnv();
+  const mail = [];
+  let out = await sendDigest(env, NOW, async (url, init) => { mail.push([url, init, JSON.parse(init.body)]); return json({ id: 'x' }); });
+  assert.equal(out.sent, true);
+  assert.equal(mail.length, 1);
+  const [url, init, body] = mail[0];
+  assert.equal(url, RESEND_URL);
+  assert.equal(init.headers.Authorization, 'Bearer fake-resend-key');
+  assert.deepEqual(body.to, ['owner@legible.test']);
+  assert.equal(body.subject, 'Legible daily checks: 2026-11-14');
+  assert.equal(body.text, out.lines.join('\n'));
+  assert.match(body.html, /^<p>Daily checks for 2026-11-14 \(UTC\)<br>/);
+  assert.ok(!/<(?!\/?p>|br>)/.test(body.html), 'only the paragraph and line breaks are markup');
+
+  out = await sendDigest(env, NOW, async () => json({}, 500));
+  assert.equal(out.sent, false);
+  let called = 0;
+  out = await sendDigest({ ...env, OWNER_NOTIFY_EMAIL: '' }, NOW, async () => { called += 1; return json({}); });
+  assert.equal(out.sent, false);
+  assert.equal(called, 0);
+});
+
+// --- POST /api/admin/trigger ---
+
+const triggerReq = (body, token = 'fake-admin-token') => new Request('https://site.test/api/admin/trigger', {
+  method: 'POST', headers: token ? { Authorization: `Bearer ${token}` } : {}, body: JSON.stringify(body),
+});
+
+test('trigger: owner only, routed without an Origin, bad input refused', async () => {
+  const env = makeEnv();
+  assert.equal((await worker.fetch(triggerReq({ job: 'daily' }, null), env, {})).status, 401);
+  assert.equal((await worker.fetch(triggerReq({ job: 'daily' }, 'wrong'), env, {})).status, 401);
+  assert.equal((await worker.fetch(triggerReq({ job: 'daily' }), { ...env, ADMIN_API_TOKEN: '' }, {})).status, 503);
+  assert.equal((await worker.fetch(new Request('https://site.test/api/admin/trigger'), env, {})).status, 405);
+  for (const [body, error] of [[{ job: 'monthly' }, 'invalid_job'], [{}, 'invalid_job'], [{ job: 'daily', day: 'today' }, 'invalid_day'], [{ job: 'digest', day: 20261115 }, 'invalid_day']]) {
+    const res = await worker.fetch(triggerReq(body), env, {});
+    assert.equal(res.status, 400, error);
+    const out = await res.json();
+    assert.equal(out.error, error);
+    if (error === 'invalid_job') assert.deepEqual(out.allowed, ['daily', 'cleanup', 'digest']);
+  }
+  assert.equal(env.RUN_QUEUE.sent.length, 0);
+});
+
+test('trigger: daily enqueues and answers with brands included, brands left out and checks planned', async () => {
+  const env = makeEnv({ DAILY_CHECK_CAP: '10' });
+  await setup(env, SEED, NOW - 2000);
+  await setup(env, { email: 'second@brand.test', tier: 'starter', brands: [brand('second.example', 2)] }, NOW - 1000);
+  let res = await handleAdminTrigger(triggerReq({ job: 'daily' }), env, {}, { now: NOW });
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { ok: true, job: 'daily', enabled: true, day: DAY, brands: 1, leftOut: 1, checksPlanned: 6 });
+  assert.deepEqual(env.RUN_QUEUE.sent, [{ kind: 'fanout', brandId: 1, day: DAY, after: 0 }]);
+  assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM checks'), 0, 'enqueue only: the queue runs the checks');
+  // The run date may be today or yesterday (UTC) and nothing else: the spend caps are counted per run date.
+  res = await handleAdminTrigger(triggerReq({ job: 'daily', day: '2026-11-14' }), env, {}, { now: NOW });
+  assert.equal((await res.json()).day, '2026-11-14');
+  for (const day of ['2026-11-16', '2026-11-13', '2026-11-20', '2025-11-15']) {
+    res = await handleAdminTrigger(triggerReq({ job: 'daily', day }), env, {}, { now: NOW });
+    assert.equal(res.status, 400, day);
+    assert.deepEqual(await res.json(), { ok: false, error: 'invalid_day', allowed: [DAY, '2026-11-14'] });
+  }
+  // The switch still applies.
+  res = await handleAdminTrigger(triggerReq({ job: 'daily' }), { ...env, TRACKING_ENABLED: 'false' }, {}, { now: NOW });
+  assert.deepEqual(await res.json(), { ok: true, job: 'daily', enabled: false, day: DAY, brands: 0, leftOut: 0, checksPlanned: 0 });
+  assert.equal(env.RUN_QUEUE.sent.length, 2);
+});
+
+test('trigger: cleanup and digest run inline and answer with a summary; a failure is JSON 500', async () => {
+  const env = makeEnv();
+  await setup(env, SEED);
+  await addCheck(env, { day: '2026-01-01' });
+  await addCheck(env, { day: '2026-11-14' });
+  await env.DB.prepare("INSERT INTO rate_limits (key, window_start, count) VALUES ('ip:x', 0, 1)").run();
+  let res = await worker.fetch(triggerReq({ job: 'cleanup' }), env, {});
+  assert.equal(res.status, 200);
+  const cleaned = await res.json();
+  assert.equal(cleaned.ok, true);
+  assert.equal(cleaned.job, 'cleanup');
+  assert.equal(cleaned.tracking.rawChecks, 1);
+  assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM rate_limits'), 0, 'the audit cleanup ran too');
+
+  const mail = [];
+  res = await handleAdminTrigger(triggerReq({ job: 'digest' }), env, {}, { now: NOW, fetch: async (url, init) => { mail.push(JSON.parse(init.body)); return json({ id: 'x' }); } });
+  const digest = await res.json();
+  assert.equal(digest.ok, true);
+  assert.equal(digest.sent, true);
+  assert.equal(digest.day, '2026-11-14');
+  assert.equal(digest.lines[1], 'Checks: 1 (ok 1, failed 0, skipped 0)');
+  assert.equal(mail.length, 1);
+  assert.equal(mail[0].text, digest.lines.join('\n'));
+  res = await handleAdminTrigger(triggerReq({ job: 'digest', day: '2026-01-01' }), env, {}, { now: NOW, fetch: async () => json({ id: 'x' }) });
+  assert.equal((await res.json()).subject, 'Legible daily checks: 2026-01-01');
+
+  const broken = { ...env, DB: { ...env.DB, batch: async () => { throw new Error('D1_ERROR: no such table: checks'); } } };
+  res = await handleAdminTrigger(triggerReq({ job: 'digest' }), broken, {}, { now: NOW });
+  assert.equal(res.status, 500);
+  assert.deepEqual(await res.json(), { ok: false, error: 'trigger_failed', job: 'digest' });
+});
+
+// --- Revision: review findings ---
+
+test('findings: isMentionedAny normalises the answer, guards the domain, ignores closing punctuation, and holds short aliases to their case', () => {
+  // (a) the domain is not named from inside another host name.
+  const apple = { name: 'Orchard Devices', domain: 'apple.com' };
+  assert.equal(isMentionedAny('Try pineapple.com for fruit.', apple), false);
+  assert.equal(isMentionedAny('See shop.apple.com today.', apple), false, 'preceded by a dot');
+  assert.equal(isMentionedAny('See my-apple.com today.', apple), false, 'preceded by a hyphen');
+  assert.equal(isMentionedAny('See 4apple.com today.', apple), false, 'preceded by a digit');
+  assert.equal(isMentionedAny('See apple.com today.', apple), true);
+  assert.equal(isMentionedAny('See (Apple.com) or https://www.apple.com/shop.', apple), true);
+  // (b) a name or alias that ends in punctuation also matches without it.
+  const ledger = { name: 'Sample Ledger Co.', aliases: ['Ledger Inc.'], domain: 'sampleledger.example' };
+  assert.equal(isMentionedAny('Sample Ledger Co is one option.', ledger), true);
+  assert.equal(isMentionedAny('Sample Ledger Co. is one option.', ledger), true);
+  assert.equal(isMentionedAny('Ledger Inc, among others.', ledger), true);
+  assert.equal(isMentionedAny('Sample Ledger Company is another firm.', ledger), false);
+  // (c) an alias of 3 characters or fewer matches in its own case only, as a whole word.
+  const short = { name: 'International Tooling', aliases: ['ITL', 'Tooling Intl'] };
+  assert.equal(isMentionedAny('ITL is well regarded.', short), true);
+  assert.equal(isMentionedAny('Ask for it; itl is not a word.', short), false);
+  assert.equal(isMentionedAny('The ITLX group.', short), false);
+  assert.equal(isMentionedAny('tooling intl is fine.', short), true, 'longer aliases ignore case');
+  // (d) the answer is NFC-normalised, as the names entered at setup are.
+  assert.equal(isMentionedAny('Café Uno is nearby.', { name: 'Café Uno' }), true);
+});
+
+test('findings: extractNames max of 0 gives none; null, undefined or NaN mean the default 5', () => {
+  const answer = Array.from({ length: 8 }, (_, i) => `- Firm Number${i + 1}: text`).join('\n');
+  assert.deepEqual(extractNames(answer, { max: 0 }), []);
+  assert.deepEqual(extractNames(answer, { max: -1 }), []);
+  for (const max of [null, undefined, NaN, '3']) assert.equal(extractNames(answer, { max }).length, 5, String(max));
+  assert.equal(extractNames(answer, { max: 1 }).length, 1);
+});
+
+test('isDay refuses dates that do not exist', () => {
+  for (const v of ['2026-02-30', '2026-04-31', '2025-02-29', '2026-00-10', '2026-11-00']) assert.equal(isDay(v), false, v);
+  for (const v of ['2026-02-28', '2028-02-29', '2026-12-31']) assert.equal(isDay(v), true, v);
+});
+
+test('enqueueDaily: DAILY_CHECK_CAP is per day, so checks already stored for the day come off the allowance', async () => {
+  const env = makeEnv({ DAILY_CHECK_CAP: '10' });
+  await setup(env, SEED, NOW - 2000); // 6 checks
+  await setup(env, { email: 'second@brand.test', tier: 'starter', brands: [brand('second.example', 1)] }, NOW - 1000); // 3 checks
+  let plan = await planDaily(env, DAY);
+  assert.deepEqual([plan.cap, plan.stored, plan.allowance, plan.planned, plan.leftOut.length], [10, 0, 10, 9, 0]);
+  // The cron's run stores its 6 checks for brand 1. A manual trigger the same day has 4 left: brand 1 no longer fits.
+  for (const [promptId, engine] of [[1, 'anthropic'], [1, 'openai'], [1, 'gemini'], [2, 'anthropic'], [2, 'openai'], [2, 'gemini']]) {
+    await env.DB.prepare("INSERT INTO checks (account_id, brand_id, prompt_id, engine, run_date, status, created_at) VALUES (1, 1, ?, ?, ?, 'ok', 0)").bind(promptId, engine, DAY).run();
+  }
+  const db = countD1(env.DB);
+  const out = await enqueueDaily({ ...env, DB: db }, NOW);
+  assert.equal(db.counter.calls, 1, 'the plan and the stored count share one batch');
+  assert.deepEqual(out, { enabled: true, day: DAY, brands: 0, leftOut: 2, checksPlanned: 0 });
+  assert.equal(env.RUN_QUEUE.sent.length, 0);
+  // Another day starts from the whole cap, and so does the plan without a day (the digest's).
+  assert.equal((await planDaily(env, '2026-11-16')).planned, 9);
+  plan = await planDaily(env);
+  assert.deepEqual([plan.stored, plan.allowance, plan.planned], [0, 10, 9]);
+});
+
+test('check: a brand prompt stores no other names and needs no competitor query', async () => {
+  const env = makeEnv();
+  await setup(env, SEED);
+  const body = { ...CHECK, promptId: 2 };
+  const db = countD1(env.DB);
+  const answer = 'Sample Ledger Co. offers:\n- Bookkeeping: monthly\n- Payroll: weekly\n- Example Books: a partner';
+  assert.equal(await handleCheck({ ...env, DB: db }, body, fakeMessage(body), { fetch: async () => claudeOk(answer), now: NOW }), 'ok');
+  assert.equal(db.counter.calls, 2, 'load and one batch');
+  assert.deepEqual(await rows(env, 'SELECT recognised, named FROM checks'), [{ recognised: 1, named: null }]);
+  assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM mentions'), 0);
+});
+
+test('check: a prompt or brand deactivated since the fan-out is acked without a row or an engine call', async () => {
+  const never = { fetch: async () => { throw new Error('must not be called'); }, now: NOW };
+  let env = makeEnv();
+  await setup(env, SEED);
+  await env.DB.prepare('UPDATE prompts SET active = 0 WHERE id = 1').run();
+  assert.equal(await handleCheck(env, CHECK, fakeMessage(CHECK), never), 'stopped');
+  const other = { ...CHECK, promptId: 2 };
+  assert.equal(await handleCheck(env, other, fakeMessage(other), { fetch: async () => claudeOk('Sample Ledger Co. is a firm.'), now: NOW }), 'ok', 'the other prompt still runs');
+  env = makeEnv();
+  await setup(env, SEED);
+  await env.DB.prepare('UPDATE brands SET active = 0 WHERE id = 1').run();
+  assert.equal(await handleCheck(env, CHECK, fakeMessage(CHECK), never), 'stopped');
+  // An engine dropped from the plan since the fan-out.
+  env = makeEnv();
+  await setup(env, SEED);
+  assert.equal(await handleCheck({ ...env, ENGINES_STARTER: 'openai,gemini' }, CHECK, fakeMessage(CHECK), never), 'stopped');
+  assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM checks'), 0);
+  // Through the queue handler the message is acked.
+  const message = fakeMessage(CHECK);
+  await handleQueue({ queue: 'legible-runs', messages: [message] }, { ...env, ENGINES_STARTER: 'openai,gemini' }, {}, never);
+  assert.equal(message.acked, true);
+});
+
+test('check: costCapUsd in the account limits overrides the tier cap', async () => {
+  const never = { fetch: async () => { throw new Error('must not be called'); }, now: NOW };
+  const env = makeEnv();
+  await setup(env, { ...SEED, limits: { costCapUsd: 20 } });
+  await env.DB.prepare("INSERT INTO usage_daily (account_id, engine, day, calls, cost_micros) VALUES (1, 'openai', '2026-11-03', 1, 16000000)").run();
+  // $16 this month: over Starter's $15, under the account's own $20.
+  assert.equal(await handleCheck(env, CHECK, fakeMessage(CHECK), { fetch: async () => claudeOk('An answer.'), now: NOW }), 'ok');
+  // Lowered below the spend: skipped.
+  const lowered = await setup(env, { ...SEED, limits: { costCapUsd: 16 } });
+  assert.deepEqual(lowered.account.limitsOverride, { costCapUsd: 16 });
+  assert.deepEqual(lowered.account.limits, { prompts: 50, engines: 3, brands: 1, competitors: 10 });
+  const second = { ...CHECK, promptId: 2 };
+  assert.equal(await handleCheck(env, second, fakeMessage(second), never), 'skipped');
+  // Setup refuses a cap that is not a number of at least 0.
+  for (const costCapUsd of [-1, '20', null]) {
+    const res = await handleAdminAccounts(
+      new Request('https://site.test/api/admin/accounts', { method: 'POST', headers: { Authorization: 'Bearer fake-admin-token' }, body: JSON.stringify({ ...SEED, limits: { costCapUsd } }) }),
+      env, {}, { now: NOW },
+    );
+    assert.equal(res.status, 400, String(costCapUsd));
+    assert.equal((await res.json()).error, 'invalid_limits');
+  }
+});
+
+// --- A retry run (trigger daily --retry) ---
+
+test('retry run: the flag travels from the trigger through the fan-out to each check message', async () => {
+  const env = makeEnv();
+  await setup(env, { email: 'pro@brand.test', tier: 'pro', brands: [brand('pro.example', 30)] });
+  const res = await handleAdminTrigger(triggerReq({ job: 'daily', retry: true }), env, {}, { now: NOW });
+  assert.deepEqual(await res.json(), { ok: true, job: 'daily', enabled: true, day: DAY, brands: 1, leftOut: 0, checksPlanned: 120, retry: true });
+  assert.deepEqual(env.RUN_QUEUE.sent, [{ kind: 'fanout', brandId: 1, day: DAY, after: 0, retry: true }]);
+  const first = await handleFanout(env, env.RUN_QUEUE.sent.shift());
+  assert.equal(first.next, true);
+  const next = env.RUN_QUEUE.sent.pop();
+  assert.deepEqual(next, { kind: 'fanout', brandId: 1, day: DAY, after: 25, retry: true });
+  assert.ok(env.RUN_QUEUE.sent.every(m => m.kind === 'check' && m.retry === true));
+  // Without the flag no message carries it, and only a boolean on the daily job is accepted.
+  env.RUN_QUEUE.sent.length = 0;
+  await handleAdminTrigger(triggerReq({ job: 'daily', retry: false }), env, {}, { now: NOW });
+  assert.deepEqual(env.RUN_QUEUE.sent, [{ kind: 'fanout', brandId: 1, day: DAY, after: 0 }]);
+  await handleFanout(env, env.RUN_QUEUE.sent.shift());
+  assert.ok(env.RUN_QUEUE.sent.every(m => !('retry' in m)));
+  for (const body of [{ job: 'daily', retry: 'yes' }, { job: 'daily', retry: 1 }, { job: 'digest', retry: true }, { job: 'cleanup', retry: true }]) {
+    const bad = await handleAdminTrigger(triggerReq(body), env, {}, { now: NOW });
+    assert.equal(bad.status, 400, JSON.stringify(body));
+    assert.equal((await bad.json()).error, 'invalid_retry');
+  }
+});
+
+test('retry run: a failed or skipped row is replaced in one batch; an ok row never is; without the flag nothing changes', async () => {
+  const env = makeEnv({ COST_CAP_USD_STARTER: '0' });
+  await setup(env, SEED);
+  const never = { fetch: async () => { throw new Error('must not be called'); }, now: NOW };
+  const good = { fetch: async () => claudeOk('1. **Sample Ledger** - a local firm\n2. **Harbour Lane Accounts** - nearby'), now: NOW + 1000 };
+  const RETRY = { ...CHECK, retry: true };
+
+  // Skipped by the cost cap; the cap is then raised.
+  assert.equal(await handleCheck(env, CHECK, fakeMessage(CHECK), never), 'skipped');
+  const raised = { ...env, COST_CAP_USD_STARTER: '15' };
+  assert.equal(await handleCheck(raised, CHECK, fakeMessage(CHECK), never), 'duplicate', 'without the flag the skipped row stands');
+  const db = countD1(env.DB);
+  assert.equal(await handleCheck({ ...raised, DB: db }, RETRY, fakeMessage(RETRY), good), 'ok');
+  assert.equal(db.counter.calls, 3, 'load, competitors and one batch that removes the old row and stores the new one');
+  assert.deepEqual(await rows(env, 'SELECT status, error, named, created_at FROM checks'), [{ status: 'ok', error: null, named: 1, created_at: NOW + 1000 }]);
+  assert.deepEqual(await rows(env, 'SELECT category_checks, named, failed, skipped FROM daily_rollups'), [{ category_checks: 1, named: 1, failed: 0, skipped: 0 }]);
+  assert.deepEqual(await rows(env, 'SELECT m.name FROM mentions m JOIN checks c ON c.id = m.check_id'), [{ name: 'Harbour Lane Accounts' }]);
+  assert.deepEqual(await rows(env, 'SELECT calls FROM usage_daily'), [{ calls: 1 }]);
+
+  // The ok row is never replaced, flag or not.
+  assert.equal(await handleCheck(raised, RETRY, fakeMessage(RETRY), never), 'duplicate');
+  assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM checks'), 1);
+
+  // A failed row, retried while the engine still fails: replaced by the new failure, counted once.
+  const second = { ...CHECK, promptId: 2 };
+  const down = { fetch: async () => json({}, 401), now: NOW };
+  assert.equal(await handleCheck(raised, second, fakeMessage(second), down), 'failed');
+  const firstId = await env.DB.prepare('SELECT id FROM checks WHERE prompt_id = 2').first('id');
+  assert.equal(await handleCheck(raised, { ...second, retry: true }, fakeMessage(second), { fetch: async () => json({}, 403), now: NOW }), 'failed');
+  const replaced = await rows(env, 'SELECT id, status, error FROM checks WHERE prompt_id = 2');
+  assert.equal(replaced.length, 1);
+  assert.equal(replaced[0].error, 'anthropic_403');
+  assert.notEqual(replaced[0].id, firstId);
+  assert.deepEqual(await rows(env, 'SELECT category_checks, brand_checks, failed, skipped FROM daily_rollups'), [{ category_checks: 1, brand_checks: 0, failed: 1, skipped: 0 }]);
+  // A retryable error on a retry message leaves the old row in place until the delayed attempt.
+  const again = fakeMessage({ ...second, retry: true }, 1);
+  assert.equal(await handleCheck(raised, again.body, again, { fetch: async () => json({}, 503), now: NOW }), 'retry');
+  assert.deepEqual(await rows(env, 'SELECT error FROM checks WHERE prompt_id = 2'), [{ error: 'anthropic_403' }]);
+  // Then it succeeds: failed goes back to 0 and the brand check is counted.
+  assert.equal(await handleCheck(raised, { ...second, retry: true }, fakeMessage(second, 2), { fetch: async () => claudeOk('Sample Ledger Co. is a firm.'), now: NOW }), 'ok');
+  assert.deepEqual(await rows(env, 'SELECT category_checks, brand_checks, recognised, failed, skipped FROM daily_rollups'), [{ category_checks: 1, brand_checks: 1, recognised: 1, failed: 0, skipped: 0 }]);
+});
+
+test('retry run: two deliveries racing to replace the same row store one result and take one off the counter', async () => {
+  const env = makeEnv({ ANTHROPIC_API_KEY: '' });
+  await setup(env, SEED);
+  const RETRY = { ...CHECK, retry: true };
+  assert.equal(await handleCheck(env, CHECK, fakeMessage(CHECK), { now: NOW }), 'skipped');
+  const old = await env.DB.prepare('SELECT id, status FROM checks').first();
+  const keyed = { ...env, ANTHROPIC_API_KEY: 'fake-anthropic-key' };
+  const good = { fetch: async () => claudeOk('Sample Ledger Co. is one option.'), now: NOW };
+  assert.equal(await handleCheck(keyed, RETRY, fakeMessage(RETRY), good), 'ok');
+  // The second delivery read the row before the first replaced it: it still sees the old id and status.
+  const stale = { ...keyed, DB: { ...env.DB, prepare: sql => env.DB.prepare(/AS done_status/.test(sql)
+    ? sql.replace('SELECT c.id FROM checks c', `SELECT ${old.id} FROM checks c`).replace('SELECT c.status FROM checks c', "SELECT 'skipped' FROM checks c")
+    : sql) } };
+  assert.equal(await handleCheck(stale, RETRY, fakeMessage(RETRY), good), 'duplicate');
+  assert.deepEqual(await rows(env, 'SELECT status FROM checks'), [{ status: 'ok' }]);
+  assert.deepEqual(await rows(env, 'SELECT category_checks, named, failed, skipped FROM daily_rollups'), [{ category_checks: 1, named: 1, failed: 0, skipped: 0 }]);
+  assert.deepEqual(await rows(env, 'SELECT calls FROM usage_daily'), [{ calls: 1 }]);
+});
+
+// --- Trigger days, the quiet digest, retention guards ---
+
+test('trigger: digest takes any day up to today, cleanup takes no day, and impossible dates are refused', async () => {
+  const env = makeEnv();
+  const deps = { now: NOW, fetch: async () => json({ id: 'x' }) };
+  for (const day of ['2026-11-15', '2026-11-14', '2025-01-01']) {
+    const res = await handleAdminTrigger(triggerReq({ job: 'digest', day }), env, {}, deps);
+    assert.equal(res.status, 200, day);
+    const out = await res.json();
+    assert.deepEqual(Object.keys(out), ['ok', 'job', 'day', 'subject', 'lines', 'sent']);
+    assert.equal(out.day, day);
+  }
+  for (const body of [{ job: 'digest', day: '2026-11-16' }, { job: 'digest', day: '2026-02-30' }, { job: 'daily', day: '2026-02-30' }, { job: 'cleanup', day: '2026-11-15' }, { job: 'cleanup', day: 'x' }]) {
+    const res = await handleAdminTrigger(triggerReq(body), env, {}, deps);
+    assert.equal(res.status, 400, JSON.stringify(body));
+    assert.equal((await res.json()).error, 'invalid_day');
+  }
+});
+
+test('digest: the 03:00 cron sends nothing while tracking is off and the day has no checks', async () => {
+  const mail = [];
+  const fetchFn = async (url, init) => { mail.push(JSON.parse(init.body)); return json({ id: 'x' }); };
+  const env = makeEnv({ TRACKING_ENABLED: 'false' });
+  await setup(env, SEED);
+  assert.deepEqual(await runScheduled(CRON_CLEANUP, env, NOW, { fetch: fetchFn }), ['cleanup', 'cleanupTracking', 'digest']);
+  assert.equal(mail.length, 0);
+  let out = await sendDigest(env, NOW, fetchFn, undefined, { quietWhenOff: true });
+  assert.deepEqual([out.sent, out.skipped, out.checks], [false, true, 0]);
+  // A day that has rows is still reported after the switch is turned off.
+  await addCheck(env, { day: '2026-11-14' });
+  await runScheduled(CRON_CLEANUP, env, NOW, { fetch: fetchFn });
+  assert.equal(mail.length, 1);
+  // Tracking on: an empty day is reported, because zero checks is then news.
+  const on = makeEnv();
+  await runScheduled(CRON_CLEANUP, on, NOW, { fetch: fetchFn });
+  assert.equal(mail.length, 2);
+  // The owner's trigger is unconditional.
+  out = await sendDigest(makeEnv({ TRACKING_ENABLED: 'false' }), NOW, fetchFn);
+  assert.deepEqual([out.sent, out.skipped], [true, false]);
+  assert.equal(mail.length, 3);
+});
+
+test('digest: a shortfall against the plan is shown as missing checks', async () => {
+  const env = makeEnv();
+  await setup(env, SEED); // 2 prompts on 3 engines: 6 planned
+  await addCheck(env, { day: '2026-11-14' });
+  const lines = (await buildDigest(env, NOW)).lines;
+  assert.equal(lines[2], 'Stored versus planned at the current setup: 1 of 6 (5 missing)');
+});
+
+test('retention: an active account with a stale inactive_since is never purged', async () => {
+  const env = makeEnv();
+  const day = 86400000;
+  await setup(env, { ...SEED, email: 'gone@brand.test', status: 'canceled' }, NOW - 60 * day);
+  await setup(env, { ...SEED, email: 'paying@brand.test' }, NOW - 60 * day);
+  // A status corrected outside the admin endpoint: runnable again, but inactive_since was left behind.
+  for (const [id, status] of [[2, 'active']]) {
+    await env.DB.prepare('UPDATE accounts SET status = ?, inactive_since = ? WHERE id = ?').bind(status, NOW - 59 * day, id).run();
+  }
+  await addCheck(env, { accountId: 2, brandId: 2, promptId: 3, day: '2026-11-10' });
+  const out = await cleanupTracking(env, NOW);
+  assert.equal(out.accounts, 1);
+  assert.deepEqual(await rows(env, 'SELECT email, status FROM accounts'), [{ email: 'paying@brand.test', status: 'active' }]);
+  assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM checks WHERE account_id = 2'), 1);
+  assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM prompts WHERE account_id = 2'), 2);
+  for (const status of ['trialing', 'past_due']) {
+    await env.DB.prepare('UPDATE accounts SET status = ? WHERE id = 2').bind(status).run();
+    assert.equal((await cleanupTracking(env, NOW)).accounts, 0, status);
+  }
+  // Once it really is not runnable, the same row is purged.
+  await env.DB.prepare("UPDATE accounts SET status = 'unpaid' WHERE id = 2").run();
+  assert.equal((await cleanupTracking(env, NOW)).accounts, 1);
+  assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM accounts'), 0);
+});
+
+test('retention: one night deletes at most 5,000 checks across the raw pass and the purge, and carries on the next night', async () => {
+  assert.equal(NIGHT_CHECKS, 5000);
+  const env = makeEnv();
+  await setup(env, { ...SEED, email: 'gone@brand.test', status: 'canceled' }, NOW - 40 * 86400000);
+  await setup(env, { ...SEED, email: 'live@brand.test' }, NOW - 400 * 86400000);
+  env.DB.sqlite.exec('BEGIN');
+  const insert = env.DB.sqlite.prepare("INSERT INTO checks (account_id, brand_id, prompt_id, engine, run_date, status, created_at) VALUES (?, ?, ?, ?, ?, 'ok', 0)");
+  const mention = env.DB.sqlite.prepare("INSERT INTO mentions (check_id, brand_id, run_date, name) VALUES (?, ?, ?, 'A Firm')");
+  const add = (accountId, brandId, promptId, i, date) => {
+    const info = insert.run(accountId, brandId, promptId, `e${i}`, date);
+    mention.run(Number(info.lastInsertRowid), brandId, date);
+  };
+  for (let i = 0; i < 3000; i++) add(2, 2, 3, i, '2026-01-01'); // the live account's old raw answers
+  for (let i = 0; i < 4000; i++) add(1, 1, 1, i, '2026-11-01'); // the inactive account's recent checks
+  env.DB.sqlite.exec('COMMIT');
+
+  let db = countD1(env.DB);
+  let out = await cleanupTracking({ ...env, DB: db }, NOW);
+  assert.equal(out.rawChecks, 5000, '3,000 old raw answers, then 2,000 of the inactive account');
+  assert.equal(out.accounts, 0);
+  assert.ok(db.counter.calls <= 2 + 1 + 1 + 1, `${db.counter.calls} D1 calls`);
+  assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM checks'), 2000);
+  assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM mentions'), 2000);
+  assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM accounts'), 2);
+
+  out = await cleanupTracking(env, NOW + 86400000);
+  assert.equal(out.rawChecks, 2000);
+  assert.equal(out.accounts, 1);
+  assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM checks'), 0);
+  assert.deepEqual(await rows(env, 'SELECT email FROM accounts'), [{ email: 'live@brand.test' }]);
+});
+
+test('retention: periods are whole positive integers; anything else is off and logged by var name', async () => {
+  const logged = [];
+  const original = console.error;
+  console.error = (...args) => logged.push(args.join(' '));
+  try {
+    assert.equal(retentionDays('90', 'RAW_RETENTION_DAYS'), 90);
+    assert.equal(retentionDays(' 730 ', 'ROLLUP_RETENTION_DAYS'), 730);
+    for (const v of ['1e3', '90days', '0', '-5', '1.5', '0x10', '09']) assert.equal(retentionDays(v, 'RAW_RETENTION_DAYS'), null, v);
+    assert.equal(logged.length, 7);
+    assert.ok(logged.every(l => l === 'retention_var_invalid RAW_RETENTION_DAYS'));
+    assert.equal(retentionDays('', 'RAW_RETENTION_DAYS'), null);
+    assert.equal(retentionDays(undefined, 'RAW_RETENTION_DAYS'), null);
+    assert.equal(logged.length, 7, 'an empty value is off without a log line');
+    // "1e3" does not delete after one day.
+    const env = makeEnv({ RAW_RETENTION_DAYS: '1e3', ROLLUP_RETENTION_DAYS: '', CANCELLED_RETENTION_DAYS: '' });
+    await setup(env, SEED);
+    await addCheck(env, { day: '2026-11-01' });
+    assert.equal((await cleanupTracking(env, NOW)).rawChecks, 0);
+    assert.equal(logged[logged.length - 1], 'retention_var_invalid RAW_RETENTION_DAYS');
+  } finally {
+    console.error = original;
+  }
+});
+
+test('migrations: 0004 adds the indexes the pipeline reads by day', async () => {
+  const env = makeEnv();
+  const names = (await rows(env, "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_usage_daily_day', 'idx_checks_run_date') ORDER BY name")).map(r => r.name);
+  assert.deepEqual(names, ['idx_checks_run_date', 'idx_usage_daily_day']);
+});

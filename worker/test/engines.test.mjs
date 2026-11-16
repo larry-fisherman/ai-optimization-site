@@ -8,7 +8,7 @@ import { ask as askOpenai, OPENAI_URL } from '../lib/engines/openai.js';
 import { ask as askGemini, geminiUrl } from '../lib/engines/gemini.js';
 import { ask as askPerplexity, PERPLEXITY_URL } from '../lib/engines/perplexity.js';
 import { ENGINES, ENGINE_IDS, engineById, configured } from '../lib/engines/index.js';
-import { ENGINE_TIMEOUT_MS, MAX_ANSWER } from '../lib/engines/http.js';
+import { ENGINE_TIMEOUT_MS, MAX_ANSWER, pricedModel } from '../lib/engines/http.js';
 import { handleAdminProbe } from '../lib/admin.js';
 import worker from '../index.js';
 
@@ -360,4 +360,70 @@ test('probe: unconfigured is 200 ok:false, an engine error is 502 with the code 
   res = await probe(ENV, { engine: 'openai', prompt: PROMPT }, async () => { throw new Error('socket hang up at fake-openai-key'); });
   assert.equal(res.status, 502);
   assert.deepEqual(await res.json(), { ok: false, error: 'openai_network' });
+});
+
+// --- Dated model ids ---
+
+test('pricing: a dated id is priced as its table model (exact id first, then the longest key it is a dated form of)', () => {
+  assert.equal(priceFor('openai', 'gpt-5.4-nano-2026-03-17'), PRICES.openai['gpt-5.4-nano']);
+  assert.equal(priceFor('anthropic', 'claude-haiku-5-5-20261001'), PRICES.anthropic['claude-haiku-5-5']);
+  // Only a date suffix counts. A sibling model that merely starts with a table key gets the high default.
+  assert.equal(priceFor('perplexity', 'perplexity/sonar-pro'), DEFAULT_PRICE);
+  assert.equal(priceFor('gemini', 'gemini-3.5-flash-lite-001'), DEFAULT_PRICE);
+  assert.equal(priceFor('openai', 'gpt-5.4-nano-mini'), DEFAULT_PRICE);
+  assert.equal(priceFor('openai', 'gpt-5.4-nano-2026-03-17-preview'), DEFAULT_PRICE);
+  assert.equal(priceFor('openai', 'gpt-5.4-nano-2026'), DEFAULT_PRICE);
+  assert.equal(estimateCostMicros('perplexity', 'perplexity/sonar-pro', { inputTokens: 0, outputTokens: 0 }), Math.ceil(DEFAULT_PRICE.request * 1e6));
+  // A key from another engine, or an id that only shares a shorter stem, does not match.
+  assert.equal(priceFor('gemini', 'gpt-5.4-nano-2026-03-17'), DEFAULT_PRICE);
+  assert.equal(priceFor('openai', 'gpt-5.4'), DEFAULT_PRICE);
+  assert.equal(priceFor('openai', undefined), DEFAULT_PRICE);
+  // The longest matching key wins over a shorter one, and an exact id over both.
+  PRICES.openai['gpt-5.4'] = { input: 9, output: 9, request: 0 };
+  try {
+    assert.equal(priceFor('openai', 'gpt-5.4-nano-2026-03-17'), PRICES.openai['gpt-5.4-nano']);
+    assert.equal(priceFor('openai', 'gpt-5.4-2026-03-17'), PRICES.openai['gpt-5.4']);
+    assert.equal(priceFor('openai', 'gpt-5.4'), PRICES.openai['gpt-5.4']);
+  } finally {
+    delete PRICES.openai['gpt-5.4'];
+  }
+  assert.equal(
+    estimateCostMicros('openai', 'gpt-5.4-nano-2026-03-17', { inputTokens: 48, outputTokens: 192 }),
+    Math.ceil(48 * PRICES.openai['gpt-5.4-nano'].input + 192 * PRICES.openai['gpt-5.4-nano'].output),
+  );
+  // The figures as dated in pricing.js.
+  assert.deepEqual(PRICES.openai['gpt-5.4-nano'], { input: 0.20, output: 1.25, request: 0 });
+  assert.deepEqual(PRICES.gemini['gemini-3.5-flash-lite'], { input: 0.30, output: 2.50, request: 0 });
+  assert.deepEqual(PRICES.anthropic['claude-haiku-5-5'], { input: 1.00, output: 5.00, request: 0 });
+});
+
+test('clients: model is the id the provider returned; pricedAs is the configured id when only a date was added', async () => {
+  assert.equal(pricedModel('gpt-5.4-nano', 'gpt-5.4-nano-2026-03-17'), 'gpt-5.4-nano');
+  assert.equal(pricedModel('claude-haiku-5-5', 'claude-haiku-5-5-20261001'), 'claude-haiku-5-5');
+  assert.equal(pricedModel('gpt-5.4-nano', 'gpt-5.4-nano'), 'gpt-5.4-nano');
+  assert.equal(pricedModel('gpt-5.4-nano', undefined), 'gpt-5.4-nano');
+  assert.equal(pricedModel('gpt-5.4-nano', 'gpt-5.4-nano-pro'), 'gpt-5.4-nano-pro');
+  assert.equal(pricedModel('gpt-5.4-nano', 'gpt-6'), 'gpt-6');
+  assert.equal(pricedModel('gemini-3.5-flash-lite', 'gemini-3.5-flash-lite-001'), 'gemini-3.5-flash-lite-001');
+
+  const env = { ...ENV, OPENAI_MODEL: 'gpt-5.4-nano', ANTHROPIC_RUN_MODEL: 'claude-haiku-5-5' };
+  const openai = await askOpenai(env, PROMPT, async () => json({ ...CASES.openai.ok('An answer.'), model: 'gpt-5.4-nano-2026-03-17', usage: { input_tokens: 48, output_tokens: 192 } }));
+  assert.equal(openai.model, 'gpt-5.4-nano-2026-03-17');
+  assert.equal(openai.pricedAs, 'gpt-5.4-nano');
+  const claude = await askAnthropic(env, PROMPT, async () => json({ ...CASES.anthropic.ok('An answer.'), model: 'claude-haiku-5-5-20261001' }));
+  assert.equal(claude.model, 'claude-haiku-5-5-20261001');
+  assert.equal(claude.pricedAs, 'claude-haiku-5-5');
+  const gemini = await askGemini(ENV, PROMPT, async () => json(CASES.gemini.ok('An answer.')));
+  assert.equal(gemini.pricedAs, 'gemini-test-model-001');
+  const sonar = await askPerplexity(ENV, PROMPT, async () => json(CASES.perplexity.ok('An answer.')));
+  assert.equal(sonar.pricedAs, 'perplexity/test-model');
+
+  // The probe reports the returned id and costs it at the table price, not the default.
+  const res = await handleAdminProbe(
+    new Request('https://site.test/api/admin/probe', { method: 'POST', headers: { Authorization: 'Bearer fake-admin-token' }, body: JSON.stringify({ engine: 'openai', prompt: PROMPT }) }),
+    env, {}, { fetch: async () => json({ ...CASES.openai.ok('An answer.'), model: 'gpt-5.4-nano-2026-03-17', usage: { input_tokens: 48, output_tokens: 192 } }) },
+  );
+  const out = await res.json();
+  assert.equal(out.model, 'gpt-5.4-nano-2026-03-17');
+  assert.equal(out.costMicros, Math.ceil(48 * 0.20 + 192 * 1.25));
 });

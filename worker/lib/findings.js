@@ -34,9 +34,36 @@ export function isMentioned(answer, name, hostname) {
   return new RegExp(`(?<![\\p{L}\\p{N}])${esc(n)}(?![\\p{L}\\p{N}])`, 'u').test(a);
 }
 
-// Other businesses named in numbered or bulleted lines: first **bold** name, else the text before a dash or colon. Max 5.
-export function extractNames(answer, { name = '', hostname = '' } = {}) {
+// Is the brand named under its name, any of its aliases, or its domain? Used by the daily checks; the free
+// preview keeps isMentioned above. The answer is NFC-normalised, like the names entered at setup.
+// - The domain counts unless a letter, digit, dot or hyphen comes straight before it ("apple.com" is not named
+//   by "pineapple.com" or "shop.apple.com"); a leading "www." is allowed.
+// - The name and each alias are matched as whole words, ignoring case and any punctuation they end in
+//   ("Sample Ledger Co." is named by "Sample Ledger Co is ...").
+// - An alias of 3 characters or fewer must match in the same case ("SLC" is not named by "slc").
+const SHORT_ALIAS = 3;
+const wholeWord = (text, word, flags) => new RegExp(`(?<![\\p{L}\\p{N}])${esc(word)}(?![\\p{L}\\p{N}])`, flags).test(text);
+const bare = s => norm(s).normalize('NFC').trim().replace(/[.,;:!?]+$/, '').trim();
+
+export function isMentionedAny(answer, { name = '', aliases = [], domain = '' } = {}) {
+  const a = norm(answer).normalize('NFC');
+  const dom = registrableDomain(domain);
+  if (dom && new RegExp(`(?<![\\p{L}\\p{N}.-])(?:www\\.)?${esc(dom)}`, 'iu').test(a)) return true;
+  const n = bare(name);
+  if (n.length >= 2 && wholeWord(a, n, 'iu')) return true;
+  for (const alias of Array.isArray(aliases) ? aliases : []) {
+    const w = bare(alias);
+    if (w.length >= 2 && wholeWord(a, w, w.length <= SHORT_ALIAS ? 'u' : 'iu')) return true;
+  }
+  return false;
+}
+
+// Other businesses named in numbered or bulleted lines: first **bold** name, else the text before a dash or colon.
+// At most `max` names: 5 when max is missing, null or not a number; none when it is 0 or less.
+export function extractNames(answer, { name = '', hostname = '', max } = {}) {
+  const limit = typeof max === 'number' && !Number.isNaN(max) ? max : 5;
   const out = [];
+  if (limit <= 0) return out;
   for (const raw of norm(answer).replace(/\r/g, '').split('\n')) {
     const m = raw.match(/^\s*(?:\d{1,2}[.)]|[-*•])\s+(.+)$/);
     if (!m) continue;
@@ -48,7 +75,7 @@ export function extractNames(answer, { name = '', hostname = '' } = {}) {
     if (name && isMentioned(cand, name, hostname)) continue; // that is the business itself
     if (out.some(x => x.toLowerCase() === cand.toLowerCase())) continue;
     out.push(cand);
-    if (out.length === 5) break;
+    if (out.length >= limit) break;
   }
   return out;
 }

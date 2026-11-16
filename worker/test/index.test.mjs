@@ -41,3 +41,10 @@ test('scheduled cleanup deletes old audit rows and prunes rate limits', async ()
   assert.ok(calls[0][1][0] < now - 360 * 86400000);
   assert.match(calls[1][0], /DELETE FROM rate_limits/);
 });
+
+test('the entry file exports only functions and handler objects (the Workers runtime refuses anything else)', async () => {
+  const mod = await import('../index.js');
+  for (const [name, value] of Object.entries(mod)) {
+    assert.ok(typeof value === 'function' || (value && typeof value === 'object'), `export ${name} is a ${typeof value}`);
+  }
+});

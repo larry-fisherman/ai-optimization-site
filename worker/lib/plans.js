@@ -9,6 +9,8 @@ export const PLAN_LIMITS = Object.freeze({
   pro: Object.freeze({ prompts: 300, engines: 4, brands: 10, competitors: COMPETITORS_PER_BRAND }),
 });
 export const LIMIT_KEYS = Object.freeze(['prompts', 'engines', 'brands', 'competitors']);
+// Also allowed in an account's limits_json: its own monthly API spend cap in US dollars (see costCapUsd).
+export const COST_CAP_KEY = 'costCapUsd';
 
 // Enterprise is agreed by hand: it has no built-in limits and must carry limits_json.
 export const ACCOUNT_TIERS = Object.freeze(['starter', 'growth', 'pro', 'enterprise']);
@@ -28,6 +30,11 @@ export function parseLimits(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
   const out = {};
   for (const [k, v] of Object.entries(input)) {
+    if (k === COST_CAP_KEY) {
+      if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > 1000000) return null;
+      out[k] = v;
+      continue;
+    }
     if (!LIMIT_KEYS.includes(k)) return null;
     if (!Number.isInteger(v) || v < (k === 'competitors' ? 0 : 1) || v > 100000) return null;
     out[k] = v;
@@ -45,8 +52,31 @@ export function limitsFor(account) {
   if (account.limits_json) {
     try { override = parseLimits(JSON.parse(account.limits_json)) || {}; } catch { override = {}; }
   }
-  const limits = { ...base, ...override };
+  const limits = {};
+  for (const k of LIMIT_KEYS) limits[k] = Object.hasOwn(override, k) ? override[k] : base[k];
   return LIMIT_KEYS.every(k => Number.isInteger(limits[k])) ? limits : null;
+}
+
+// A cap from a var: a number of at least 0. Empty or invalid counts as 0, so an unset cap stops checks
+// rather than letting them run without one.
+export function capOf(value) {
+  const s = String(value ?? '').trim();
+  if (!s) return 0;
+  const n = Number(s);
+  return Number.isFinite(n) && n >= 0 ? n : 0;
+}
+
+// The account's API spend cap for a calendar month, in US dollars: `costCapUsd` in its limits_json when set,
+// otherwise its tier's COST_CAP_USD_<TIER> var (Enterprise falls back to the Pro cap).
+export function costCapUsd(env, account) {
+  if (account && account.limits_json) {
+    try {
+      const override = parseLimits(JSON.parse(account.limits_json));
+      if (override && Object.hasOwn(override, COST_CAP_KEY)) return override[COST_CAP_KEY];
+    } catch { /* fall through to the tier cap */ }
+  }
+  const tier = account && account.tier === 'enterprise' ? 'PRO' : String((account && account.tier) || '').toUpperCase();
+  return capOf(env && env[`COST_CAP_USD_${tier}`]);
 }
 
 // Engine ids for the account, in the order of its tier's ENGINES_<TIER> var (the display order),

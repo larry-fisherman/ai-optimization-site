@@ -1,0 +1,481 @@
+// End to end, in process: the real router and the exported scheduled and queue handlers, the migrations on an
+// in-memory database, a fake queue the test drains into queue(), and a stubbed global fetch standing in for the
+// engines and Resend. Nothing touches the network. Later phases extend this file.
+import test, { after } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createD1 } from './_d1.mjs';
+import { fakeQueue, drain } from './_queue.mjs';
+import worker from '../index.js';
+import { ANTHROPIC_URL } from '../lib/anthropic.js';
+import { OPENAI_URL } from '../lib/engines/openai.js';
+import { GEMINI_BASE } from '../lib/engines/gemini.js';
+import { PERPLEXITY_URL } from '../lib/engines/perplexity.js';
+import { RESEND_URL } from '../lib/resend.js';
+import { SITEVERIFY_URL } from '../lib/turnstile.js';
+import { SESSION_COOKIE } from '../lib/auth.js';
+import { hmacHex } from '../lib/stripe.js';
+
+const SEED = JSON.parse(readFileSync(new URL('../../tools/seed.example.json', import.meta.url), 'utf8'));
+const BRAND_PROMPT = SEED.brands[0].prompts.find(p => p.kind === 'brand').text;
+
+// Fake values only: never real keys. Vars as in the staging block of wrangler.jsonc.
+const env = {
+  ENVIRONMENT: 'staging',
+  ENGINES_STARTER: 'anthropic,openai,gemini',
+  ENGINES_GROWTH: 'anthropic,openai,perplexity,gemini',
+  ENGINES_PRO: 'anthropic,openai,perplexity,gemini',
+  ANTHROPIC_API_KEY: 'fake-anthropic-key', ANTHROPIC_RUN_MODEL: 'claude-haiku-5-5',
+  OPENAI_API_KEY: 'fake-openai-key', OPENAI_MODEL: 'gpt-5.4-nano',
+  GEMINI_API_KEY: 'fake-gemini-key', GEMINI_MODEL: 'gemini-3.5-flash-lite',
+  PERPLEXITY_API_KEY: 'fake-perplexity-key', PERPLEXITY_MODEL: 'perplexity/sonar',
+  ADMIN_API_TOKEN: 'fake-admin-token',
+  TRACKING_ENABLED: 'true',
+  DAILY_CHECK_CAP: '60',
+  COST_CAP_USD_STARTER: '15', COST_CAP_USD_GROWTH: '45', COST_CAP_USD_PRO: '110',
+  DAILY_SPEND_CAP_USD: '1',
+  RAW_RETENTION_DAYS: '90', ROLLUP_RETENTION_DAYS: '730', CANCELLED_RETENTION_DAYS: '30',
+  OWNER_NOTIFY_EMAIL: 'owner@legible.test', RESEND_API_KEY: 'fake-resend-key',
+  SESSION_SECRET: 'fake-session-secret', TURNSTILE_SECRET: 'fake-turnstile-secret',
+  SESSION_TTL_DAYS: '30', LOGIN_LINK_TTL_MIN: '15',
+  RUN_QUEUE: fakeQueue(),
+};
+// The database, with a switch that makes every batch (every write of a check) fail like a D1 outage.
+const storage = { down: false };
+const d1 = createD1();
+env.DB = { ...d1, batch: statements => (storage.down ? Promise.reject(new Error('D1_ERROR: storage unavailable')) : d1.batch(statements)) };
+
+// --- The stubbed network ---
+
+// Crafted answers. Claude names the brand in a list beside a competitor (by its alias) and one other firm.
+// ChatGPT never names it and lists the other competitor. Gemini names it by its alias for the first two
+// category prompts and only inside a longer word for the last two.
+const ANSWERS = {
+  anthropic: prompt => (prompt === BRAND_PROMPT
+    ? 'Sample Ledger Co. is a bookkeeping firm in Anytown that works with small businesses.'
+    : '1. **Sample Ledger Co.** - a local bookkeeping firm\n2. **Example Books** - bookkeeping and tax\n3. **Harbour Lane Accounts** - a small practice'),
+  openai: prompt => (prompt === BRAND_PROMPT
+    ? "I don't have reliable information about a business called Sample Ledger Co."
+    : '- Demo Street Bookkeepers: a firm on Demo Street\n- Quayside Tax Help: sole traders and small firms'),
+  gemini: (prompt, index) => {
+    if (prompt === BRAND_PROMPT) return 'Sample Ledger Co. (sampleledger.example) offers bookkeeping for small businesses.';
+    return index < 2 ? 'People in Anytown often suggest Sample Ledger for this.' : 'You could ask the Sample Ledgers Association for a referral.';
+  },
+};
+const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+const net = { calls: [], mail: [], fail: () => null };
+const promptIndex = prompt => SEED.brands[0].prompts.findIndex(p => p.text === prompt);
+
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (url, init) => {
+  // Turnstile: a form post, not JSON. Any token but "bad" passes.
+  if (url === SITEVERIFY_URL) return json({ success: init.body.get('response') !== 'bad' });
+  const body = JSON.parse(init.body);
+  if (url === RESEND_URL) {
+    net.mail.push(body);
+    return json({ id: 'email-1' });
+  }
+  let engine;
+  let prompt;
+  if (url === ANTHROPIC_URL) { engine = 'anthropic'; prompt = body.messages[0].content; }
+  else if (url === OPENAI_URL) { engine = 'openai'; prompt = body.input; }
+  else if (url.startsWith(GEMINI_BASE)) { engine = 'gemini'; prompt = body.contents[0].parts[0].text; }
+  else if (url === PERPLEXITY_URL) { engine = 'perplexity'; prompt = body.input; }
+  else throw new Error(`unexpected request to ${new URL(url).host}`);
+  const index = promptIndex(prompt);
+  assert.ok(index >= 0, 'the engine is asked a prompt from the seed, word for word');
+  net.calls.push({ engine, index });
+  const failure = net.fail(engine, index);
+  if (failure) return json({ error: { message: 'unavailable' } }, failure);
+  const text = ANSWERS[engine](prompt, index);
+  // Dated ids, as the providers return them, and the token counts of the measured probes.
+  if (engine === 'anthropic') return json({ model: 'claude-haiku-5-5-20261001', content: [{ type: 'text', text }], usage: { input_tokens: 66, output_tokens: 240 } });
+  if (engine === 'openai') return json({ model: 'gpt-5.4-nano-2026-03-17', status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text }] }], usage: { input_tokens: 48, output_tokens: 192 } });
+  if (engine === 'gemini') return json({ candidates: [{ content: { parts: [{ text }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 39, candidatesTokenCount: 142 }, modelVersion: 'gemini-3.5-flash-lite' });
+  return json({ model: 'perplexity/sonar', output: [{ type: 'message', content: [{ type: 'output_text', text }] }], usage: { input_tokens: 67, output_tokens: 152, cost: { currency: 'USD', total_cost: 0.0004 } } });
+};
+// The clock: the router's handlers read Date.now(), so the test sets it to the moment each cron fires.
+const realNow = Date.now;
+const clock = { now: realNow() };
+Date.now = () => clock.now;
+after(() => { globalThis.fetch = realFetch; Date.now = realNow; });
+
+// --- Helpers ---
+
+const at = (day, hour) => Date.parse(`${day}T${String(hour).padStart(2, '0')}:00:00Z`);
+async function cron(expression, day, hour) {
+  const waits = [];
+  clock.now = at(day, hour);
+  await worker.scheduled({ cron: expression, scheduledTime: at(day, hour) }, env, { waitUntil: p => waits.push(p) });
+  await Promise.all(waits);
+}
+const daily = day => cron('0 6 * * *', day, 6);
+const all = async (sql, ...args) => (await env.DB.prepare(sql).bind(...args).all()).results;
+const n = (sql, ...args) => env.DB.prepare(sql).bind(...args).first('n');
+const admin = (path, body) => worker.fetch(new Request(`https://site.test${path}`, {
+  method: 'POST', headers: { Authorization: 'Bearer fake-admin-token', 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+}), env, {});
+
+const COST = { anthropic: Math.ceil(66 * 1.00 + 240 * 5.00), openai: Math.ceil(48 * 0.20 + 192 * 1.25), gemini: Math.ceil(39 * 0.30 + 142 * 2.50) };
+
+// --- The run ---
+
+test('admin setup of the seed account', async () => {
+  const res = await admin('/api/admin/accounts', SEED);
+  assert.equal(res.status, 200);
+  const out = await res.json();
+  assert.equal(out.created, true);
+  assert.deepEqual(out.account.engines, ['anthropic', 'openai', 'gemini']);
+  assert.equal(out.account.promptsUsed, 5);
+  assert.equal(out.brands[0].competitors.length, 2);
+});
+
+test('day 1: the 06:00 cron, the fan-out and 15 checks, all ok', async () => {
+  await daily('2026-11-16');
+  assert.deepEqual(env.RUN_QUEUE.sent, [{ kind: 'fanout', brandId: 1, day: '2026-11-16', after: 0 }]);
+  const run = await drain(worker, env, env.RUN_QUEUE);
+  assert.equal(run.deliveries, 16, 'one fan-out page and 15 checks');
+  assert.deepEqual(run.retries, []);
+  assert.deepEqual(env.RUN_QUEUE.batches, [1, 15]);
+  assert.equal(net.calls.length, 15, 'one engine call per check');
+  assert.equal(net.calls.filter(c => c.engine === 'perplexity').length, 0, 'Starter does not ask Perplexity');
+
+  const checks = await all("SELECT prompt_id, engine, status, model, named, recognised, cost_micros, answer FROM checks WHERE run_date = '2026-11-16' ORDER BY id");
+  assert.equal(checks.length, 15);
+  assert.ok(checks.every(c => c.status === 'ok'));
+  assert.equal(new Set(checks.map(c => `${c.prompt_id}:${c.engine}`)).size, 15);
+  const by = engine => checks.filter(c => c.engine === engine).sort((a, b) => a.prompt_id - b.prompt_id);
+  // named for the four category prompts, recognised for the brand prompt (prompt 5).
+  assert.deepEqual(by('anthropic').map(c => [c.named, c.recognised]), [[1, null], [1, null], [1, null], [1, null], [null, 1]]);
+  assert.deepEqual(by('openai').map(c => [c.named, c.recognised]), [[0, null], [0, null], [0, null], [0, null], [null, 0]]);
+  assert.deepEqual(by('gemini').map(c => [c.named, c.recognised]), [[1, null], [1, null], [0, null], [0, null], [null, 1]]);
+  // The stored model is the id the provider returned; the cost is the table price of the configured model.
+  assert.deepEqual([...new Set(by('anthropic').map(c => c.model))], ['claude-haiku-5-5-20261001']);
+  assert.deepEqual([...new Set(by('openai').map(c => c.model))], ['gpt-5.4-nano-2026-03-17']);
+  assert.deepEqual([...new Set(by('gemini').map(c => c.model))], ['gemini-3.5-flash-lite']);
+  for (const engine of ['anthropic', 'openai', 'gemini']) assert.ok(by(engine).every(c => c.cost_micros === COST[engine]), engine);
+  assert.equal(by('openai')[4].answer, "I don't have reliable information about a business called Sample Ledger Co.");
+
+  // Mentions: Claude's lists give a tracked competitor (under its entered name) and one other firm;
+  // ChatGPT's give the other competitor and one other firm; Gemini's prose gives none.
+  assert.deepEqual(await all("SELECT c.engine, m.name, m.tracked, COUNT(*) AS n FROM mentions m JOIN checks c ON c.id = m.check_id WHERE m.run_date = '2026-11-16' GROUP BY c.engine, m.name, m.tracked ORDER BY c.engine, m.name"), [
+    { engine: 'anthropic', name: 'Example Books & Tax', tracked: 1, n: 4 },
+    { engine: 'anthropic', name: 'Harbour Lane Accounts', tracked: 0, n: 4 },
+    { engine: 'openai', name: 'Demo Street Bookkeepers', tracked: 1, n: 4 },
+    { engine: 'openai', name: 'Quayside Tax Help', tracked: 0, n: 4 },
+  ]);
+  assert.deepEqual(await all("SELECT engine, category_checks, named, brand_checks, recognised, failed, skipped FROM daily_rollups WHERE day = '2026-11-16' ORDER BY engine"), [
+    { engine: 'anthropic', category_checks: 4, named: 4, brand_checks: 1, recognised: 1, failed: 0, skipped: 0 },
+    { engine: 'gemini', category_checks: 4, named: 2, brand_checks: 1, recognised: 1, failed: 0, skipped: 0 },
+    { engine: 'openai', category_checks: 4, named: 0, brand_checks: 1, recognised: 0, failed: 0, skipped: 0 },
+  ]);
+  assert.deepEqual(await all("SELECT engine, calls, cost_micros FROM usage_daily WHERE day = '2026-11-16' ORDER BY engine"), [
+    { engine: 'anthropic', calls: 5, cost_micros: 5 * COST.anthropic },
+    { engine: 'gemini', calls: 5, cost_micros: 5 * COST.gemini },
+    { engine: 'openai', calls: 5, cost_micros: 5 * COST.openai },
+  ]);
+});
+
+test('day 1 again: a second run the same day adds nothing and asks nothing', async () => {
+  const state = async () => ({ checks: await n('SELECT COUNT(*) AS n FROM checks'), mentions: await n('SELECT COUNT(*) AS n FROM mentions'), calls: net.calls.length });
+  const before = await state();
+  const usage = await all('SELECT * FROM usage_daily ORDER BY engine');
+  const rollups = await all('SELECT * FROM daily_rollups ORDER BY engine');
+  // Once by the cron and once by the owner's trigger.
+  await daily('2026-11-16');
+  const res = await admin('/api/admin/trigger', { job: 'daily', day: '2026-11-16' });
+  assert.deepEqual(await res.json(), { ok: true, job: 'daily', enabled: true, day: '2026-11-16', brands: 1, leftOut: 0, checksPlanned: 15 });
+  const run = await drain(worker, env, env.RUN_QUEUE);
+  assert.equal(run.deliveries, 32);
+  assert.deepEqual(await state(), before);
+  assert.deepEqual(await all('SELECT * FROM usage_daily ORDER BY engine'), usage);
+  assert.deepEqual(await all('SELECT * FROM daily_rollups ORDER BY engine'), rollups);
+});
+
+test('day 2: a 429 then a success is retried after 30 seconds and stored once, ok', async () => {
+  const seen = new Set();
+  net.fail = (engine, index) => {
+    if (engine !== 'openai' || seen.has(index)) return null;
+    seen.add(index);
+    return 429;
+  };
+  const callsBefore = net.calls.length;
+  await daily('2026-11-17');
+  const run = await drain(worker, env, env.RUN_QUEUE);
+  net.fail = () => null;
+  assert.equal(run.retries.length, 5);
+  assert.ok(run.retries.every(r => r.body.engine === 'openai' && r.attempts === 1 && r.delaySeconds === 30));
+  assert.equal(run.deliveries, 1 + 15 + 5);
+  assert.equal(run.deadLettered, 0);
+  assert.equal(net.calls.length - callsBefore, 20);
+  assert.deepEqual(await all("SELECT status, COUNT(*) AS n FROM checks WHERE run_date = '2026-11-17' GROUP BY status"), [{ status: 'ok', n: 15 }]);
+  assert.deepEqual(await all("SELECT calls FROM usage_daily WHERE day = '2026-11-17' AND engine = 'openai'"), [{ calls: 5 }]);
+});
+
+test('day 3: three failures in a row write one failed row per check', async () => {
+  net.fail = engine => (engine === 'gemini' ? 500 : null);
+  const callsBefore = net.calls.length;
+  await daily('2026-11-18');
+  const run = await drain(worker, env, env.RUN_QUEUE);
+  net.fail = () => null;
+  assert.deepEqual(run.retries.map(r => r.delaySeconds).sort((a, b) => a - b), [30, 30, 30, 30, 30, 120, 120, 120, 120, 120]);
+  assert.equal(run.deadLettered, 0, 'the third attempt stores the failure itself');
+  assert.equal(net.calls.length - callsBefore, 10 + 15);
+  assert.deepEqual(await all("SELECT engine, status, error, COUNT(*) AS n FROM checks WHERE run_date = '2026-11-18' GROUP BY engine, status, error ORDER BY engine"), [
+    { engine: 'anthropic', status: 'ok', error: null, n: 5 },
+    { engine: 'gemini', status: 'failed', error: 'gemini_500', n: 5 },
+    { engine: 'openai', status: 'ok', error: null, n: 5 },
+  ]);
+  assert.deepEqual(await all("SELECT category_checks, brand_checks, failed FROM daily_rollups WHERE day = '2026-11-18' AND engine = 'gemini'"), [{ category_checks: 0, brand_checks: 0, failed: 5 }]);
+  assert.equal(await n("SELECT COUNT(*) AS n FROM usage_daily WHERE day = '2026-11-18' AND engine = 'gemini'"), 0);
+});
+
+test('day 4: a zero cost cap writes skipped rows with cost_cap and asks no engine', async () => {
+  const callsBefore = net.calls.length;
+  env.COST_CAP_USD_STARTER = '0';
+  await daily('2026-11-19');
+  const run = await drain(worker, env, env.RUN_QUEUE);
+  env.COST_CAP_USD_STARTER = '15';
+  assert.equal(run.deliveries, 16);
+  assert.equal(net.calls.length, callsBefore);
+  assert.deepEqual(await all("SELECT status, error, COUNT(*) AS n FROM checks WHERE run_date = '2026-11-19' GROUP BY status, error"), [{ status: 'skipped', error: 'cost_cap', n: 15 }]);
+  assert.deepEqual(await all("SELECT engine, skipped FROM daily_rollups WHERE day = '2026-11-19' ORDER BY engine"), [
+    { engine: 'anthropic', skipped: 5 }, { engine: 'gemini', skipped: 5 }, { engine: 'openai', skipped: 5 },
+  ]);
+});
+
+test('day 5: with TRACKING_ENABLED off the cron and the trigger enqueue nothing', async () => {
+  env.TRACKING_ENABLED = 'false';
+  await daily('2026-11-20');
+  const res = await admin('/api/admin/trigger', { job: 'daily', day: '2026-11-20' });
+  env.TRACKING_ENABLED = 'true';
+  assert.deepEqual(await res.json(), { ok: true, job: 'daily', enabled: false, day: '2026-11-20', brands: 0, leftOut: 0, checksPlanned: 0 });
+  assert.equal(env.RUN_QUEUE.sent.length, 0);
+  assert.equal(await n("SELECT COUNT(*) AS n FROM checks WHERE run_date = '2026-11-20'"), 0);
+});
+
+test('day 6: a handler that keeps throwing dead-letters after its deliveries, and the dead-letter consumer writes one failed row', async () => {
+  const callsBefore = net.calls.length;
+  await daily('2026-11-21');
+  // The database is down whenever a Gemini check is delivered from the run queue, and back for the dead-letter queue.
+  const run = await drain(worker, env, env.RUN_QUEUE, {
+    onDeliver: item => { storage.down = item.queue === 'legible-runs-staging' && item.body.kind === 'check' && item.body.engine === 'gemini'; },
+  });
+  storage.down = false;
+  // max_retries 3: four deliveries each, handed back after 60 seconds and then 300, then the dead-letter queue.
+  assert.equal(run.retries.length, 20);
+  assert.ok(run.retries.every(r => r.body.engine === 'gemini' && r.queue === 'legible-runs-staging'));
+  assert.deepEqual([1, 2, 3, 4].map(a => [...new Set(run.retries.filter(r => r.attempts === a).map(r => r.delaySeconds))]), [[60], [300], [300], [300]]);
+  assert.equal(run.deadLettered, 5);
+  assert.equal(run.dropped, 0);
+  assert.equal(run.deliveries, 1 + 10 + 20 + 5);
+  assert.equal(net.calls.length - callsBefore, 10 + 20, 'the dead-letter consumer asks no engine');
+  assert.deepEqual(await all("SELECT engine, status, error, COUNT(*) AS n FROM checks WHERE run_date = '2026-11-21' GROUP BY engine, status, error ORDER BY engine"), [
+    { engine: 'anthropic', status: 'ok', error: null, n: 5 },
+    { engine: 'gemini', status: 'failed', error: 'dead_letter', n: 5 },
+    { engine: 'openai', status: 'ok', error: null, n: 5 },
+  ]);
+  assert.deepEqual(await all("SELECT failed FROM daily_rollups WHERE day = '2026-11-21' AND engine = 'gemini'"), [{ failed: 5 }]);
+  assert.equal(await n("SELECT COUNT(*) AS n FROM usage_daily WHERE day = '2026-11-21' AND engine = 'gemini'"), 0);
+
+  // The owner re-runs the day's failures: the five dead-letter rows are replaced by ok rows, the ok rows are untouched.
+  const okIds = (await all("SELECT id FROM checks WHERE run_date = '2026-11-21' AND status = 'ok' ORDER BY id")).map(r => r.id);
+  const res = await admin('/api/admin/trigger', { job: 'daily', retry: true });
+  assert.deepEqual(await res.json(), { ok: true, job: 'daily', enabled: true, day: '2026-11-21', brands: 1, leftOut: 0, checksPlanned: 15, retry: true });
+  const again = await drain(worker, env, env.RUN_QUEUE);
+  assert.equal(again.deliveries, 16);
+  assert.equal(net.calls.length - callsBefore, 30 + 5);
+  assert.deepEqual(await all("SELECT status, COUNT(*) AS n FROM checks WHERE run_date = '2026-11-21' GROUP BY status"), [{ status: 'ok', n: 15 }]);
+  assert.deepEqual((await all("SELECT id FROM checks WHERE run_date = '2026-11-21' AND engine != 'gemini' ORDER BY id")).map(r => r.id), okIds);
+  assert.deepEqual(await all("SELECT category_checks, named, brand_checks, recognised, failed, skipped FROM daily_rollups WHERE day = '2026-11-21' AND engine = 'gemini'"), [
+    { category_checks: 4, named: 2, brand_checks: 1, recognised: 1, failed: 0, skipped: 0 },
+  ]);
+  assert.deepEqual(await all("SELECT calls FROM usage_daily WHERE day = '2026-11-21' AND engine = 'gemini'"), [{ calls: 5 }]);
+});
+
+test('the 03:00 cron sends the owner a digest whose text shows the counts', async () => {
+  const total = await n('SELECT COUNT(*) AS n FROM checks');
+  assert.equal(total, 75);
+  // 03:00 on day 2 reports day 1.
+  await cron('0 3 * * *', '2026-11-17', 3);
+  assert.equal(net.mail.length, 1);
+  let mail = net.mail[0];
+  assert.deepEqual(mail.to, ['owner@legible.test']);
+  assert.equal(mail.subject, 'Legible daily checks: 2026-11-16');
+  const spend = micros => `$${(micros / 1e6).toFixed(4)}`;
+  assert.deepEqual(mail.text.split('\n'), [
+    'Daily checks for 2026-11-16 (UTC)',
+    'Checks: 15 (ok 15, failed 0, skipped 0)',
+    'Stored versus planned at the current setup: 15 of 15',
+    `Claude: 5 ok, 0 failed, 0 skipped, spend ${spend(5 * COST.anthropic)}`,
+    `ChatGPT (via API): 5 ok, 0 failed, 0 skipped, spend ${spend(5 * COST.openai)}`,
+    `Gemini: 5 ok, 0 failed, 0 skipped, spend ${spend(5 * COST.gemini)}`,
+    'Dead letter (ran out of deliveries): 0',
+    'Skipped by a cost cap: 0',
+    'Skipped, engine not configured: 0',
+    `Spend: ${spend(5 * (COST.anthropic + COST.openai + COST.gemini))} (estimated from token counts; DAILY_SPEND_CAP_USD is 1)`,
+    'Brands left out by DAILY_CHECK_CAP (60 checks a day), at the current setup: 0',
+    'Rows in checks: 75',
+    'Database size: not reported here; see the row count above',
+    'Estimated queue operations: 48 (3 x 16 messages: 15 checks, 1 fan-out pages, 0 retries). This is an estimate; the exact figure is in the Cloudflare dashboard under Queues.',
+  ]);
+  assert.ok(!mail.text.includes('Anytown') && !mail.html.includes('Anytown'), 'no prompt or answer text in the digest');
+
+  // 03:00 on day 4 reports day 3, with the Gemini failures; 03:00 on day 5 reports the cost-cap skips.
+  await cron('0 3 * * *', '2026-11-19', 3);
+  mail = net.mail[1];
+  assert.ok(mail.text.includes('Checks: 15 (ok 10, failed 5, skipped 0)'));
+  assert.ok(mail.text.includes('Gemini: 0 ok, 5 failed, 0 skipped, spend $0.0000'));
+  assert.ok(mail.text.includes('(3 x 26 messages: 15 checks, 1 fan-out pages, 10 retries)'));
+  await cron('0 3 * * *', '2026-11-20', 3);
+  mail = net.mail[2];
+  assert.ok(mail.text.includes('Checks: 15 (ok 0, failed 0, skipped 15)'));
+  assert.ok(mail.text.includes('Skipped by a cost cap: 15'));
+  // Retention ran with each 03:00 cron and deleted nothing this recent.
+  assert.equal(await n('SELECT COUNT(*) AS n FROM checks'), total);
+
+  // With tracking switched off, a day with no checks sends nothing; a day that has checks is still reported.
+  env.TRACKING_ENABLED = 'false';
+  await cron('0 3 * * *', '2026-11-21', 3); // reports 2026-11-20: nothing ran
+  assert.equal(net.mail.length, 3);
+  await cron('0 3 * * *', '2026-11-22', 3); // reports 2026-11-21
+  assert.equal(net.mail.length, 4);
+  assert.equal(net.mail[3].subject, 'Legible daily checks: 2026-11-21');
+  // The owner's trigger sends it either way.
+  const res = await admin('/api/admin/trigger', { job: 'digest', day: '2026-11-20' });
+  env.TRACKING_ENABLED = 'true';
+  const out = await res.json();
+  assert.equal(out.sent, true);
+  assert.equal(out.lines[1], 'Checks: 0 (ok 0, failed 0, skipped 0)');
+  assert.equal(net.mail.length, 5);
+});
+
+// --- Customer sign-in (Phase 4), through the same router with the same stubbed Resend ---
+
+const SITE = 'https://site.test';
+const browser = (path, { method = 'GET', body, cookie, origin = SITE } = {}) => {
+  const headers = { 'CF-Connecting-IP': '203.0.113.9' };
+  if (method === 'POST') { headers['Content-Type'] = 'application/json'; if (origin) headers.Origin = origin; }
+  if (cookie) headers.Cookie = cookie;
+  return new Request(SITE + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+};
+// One request through the router, with the waitUntil work finished before it returns.
+async function visit(path, init) {
+  const waits = [];
+  const res = await worker.fetch(browser(path, init), env, { waitUntil: p => waits.push(p) });
+  await Promise.all(waits);
+  return res;
+}
+const linkToken = mail => mail.text.match(/^https:\/\/site\.test\/login#t=([A-Za-z0-9_-]{43})$/m)[1];
+
+test('sign-in: request a link, verify it once, read the account, sign out', async () => {
+  clock.now = at('2026-11-23', 9);
+  const mailsBefore = net.mail.length;
+
+  // Request a link for the seed account. The email is the only place the token appears.
+  let res = await visit('/api/auth/request', { method: 'POST', body: { email: SEED.email, turnstileToken: 'ok' } });
+  assert.equal(res.status, 200);
+  const known = { body: await res.text(), headers: [...res.headers.entries()].sort() };
+  assert.equal(known.body, '{"ok":true}');
+  assert.equal(net.mail.length, mailsBefore + 1);
+  const mail = net.mail[net.mail.length - 1];
+  assert.deepEqual(mail.to, [SEED.email]);
+  assert.equal(mail.subject, 'Your Legible sign-in link');
+  assert.ok(mail.text.includes('The link works once and expires in 15 minutes.'));
+  assert.ok(mail.text.includes('If you did not ask for it, you can ignore this email.'));
+  const token = linkToken(mail);
+  assert.deepEqual(await all('SELECT token_hash, used_at FROM login_tokens'), [{ token_hash: await hmacHex('fake-session-secret', token), used_at: null }]);
+
+  // An unknown address: the same status, body and headers, and no email.
+  res = await visit('/api/auth/request', { method: 'POST', body: { email: 'nobody@example.com', turnstileToken: 'ok' } });
+  assert.equal(res.status, 200);
+  assert.deepEqual({ body: await res.text(), headers: [...res.headers.entries()].sort() }, known);
+  assert.equal(net.mail.length, mailsBefore + 1);
+  assert.equal(await n('SELECT COUNT(*) AS n FROM login_tokens'), 1);
+
+  // A tampered token fails and does not spend the real one.
+  const tampered = token.slice(0, 20) + (token[20] === 'x' ? 'y' : 'x') + token.slice(21);
+  res = await visit('/api/auth/verify', { method: 'POST', body: { token: tampered } });
+  assert.equal(res.status, 400);
+  assert.equal((await res.json()).error, 'invalid_link');
+  assert.equal(res.headers.get('Set-Cookie'), null);
+
+  // Verify: the cookie is set, and the session reads the account.
+  clock.now += 60 * 1000;
+  res = await visit('/api/auth/verify', { method: 'POST', body: { token } });
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { ok: true });
+  const setCookie = res.headers.get('Set-Cookie');
+  assert.match(setCookie, /^__Host-legible_session=[A-Za-z0-9_-]{43}; Path=\/; Max-Age=2592000; HttpOnly; Secure; SameSite=Lax$/);
+  const cookie = setCookie.split(';')[0];
+  assert.ok(cookie.startsWith(`${SESSION_COOKIE}=`));
+  assert.deepEqual(await all('SELECT id_hash FROM sessions'), [{ id_hash: await hmacHex('fake-session-secret', cookie.split('=')[1]) }]);
+
+  res = await visit('/api/auth/me', { cookie });
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { email: SEED.email, tier: 'starter', status: 'active', setup: true });
+  assert.equal(res.headers.get('cache-control'), 'no-store');
+  assert.equal(res.headers.get('Access-Control-Allow-Origin'), null);
+
+  // The same link a second time fails.
+  res = await visit('/api/auth/verify', { method: 'POST', body: { token } });
+  assert.equal(res.status, 400);
+  assert.equal((await res.json()).error, 'invalid_link');
+  assert.equal(await n('SELECT COUNT(*) AS n FROM sessions'), 1);
+
+  // A second link, left for 15 minutes, has expired.
+  await visit('/api/auth/request', { method: 'POST', body: { email: SEED.email, turnstileToken: 'ok' } });
+  assert.equal(net.mail.length, mailsBefore + 2);
+  const late = linkToken(net.mail[net.mail.length - 1]);
+  assert.notEqual(late, token);
+  clock.now += 15 * 60 * 1000;
+  res = await visit('/api/auth/verify', { method: 'POST', body: { token: late } });
+  assert.equal(res.status, 400);
+  assert.equal((await res.json()).error, 'invalid_link');
+  assert.equal(await n('SELECT COUNT(*) AS n FROM sessions'), 1);
+
+  // Without the site's Origin the POSTs are refused, and without the cookie there is no account.
+  assert.equal((await visit('/api/auth/logout', { method: 'POST', cookie, origin: 'https://evil.test' })).status, 403);
+  assert.equal((await visit('/api/auth/me')).status, 401);
+
+  // Sign out: the row is deleted, the cookie cleared, and the old cookie reads nothing.
+  res = await visit('/api/auth/logout', { method: 'POST', cookie });
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('Set-Cookie'), '__Host-legible_session=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax');
+  assert.equal(await n('SELECT COUNT(*) AS n FROM sessions'), 0);
+  res = await visit('/api/auth/me', { cookie });
+  assert.equal(res.status, 401);
+  assert.deepEqual(await res.json(), { error: 'unauthorized' });
+});
+
+test('sign-in: a session stops reading when its account becomes incomplete, and the 03:00 cron removes expired rows', async () => {
+  clock.now = at('2026-11-24', 9);
+  await visit('/api/auth/request', { method: 'POST', body: { email: SEED.email, turnstileToken: 'ok' } });
+  let res = await visit('/api/auth/verify', { method: 'POST', body: { token: linkToken(net.mail[net.mail.length - 1]) } });
+  const cookie = res.headers.get('Set-Cookie').split(';')[0];
+  assert.equal((await visit('/api/auth/me', { cookie })).status, 200);
+
+  await env.DB.prepare("UPDATE accounts SET status = 'incomplete' WHERE id = 1").run();
+  res = await visit('/api/auth/me', { cookie });
+  assert.equal(res.status, 401);
+  // An address whose only account cannot read gets the generic answer and no email.
+  const mails = net.mail.length;
+  res = await visit('/api/auth/request', { method: 'POST', body: { email: SEED.email, turnstileToken: 'ok' } });
+  assert.deepEqual([res.status, await res.text()], [200, '{"ok":true}']);
+  assert.equal(net.mail.length, mails);
+  await env.DB.prepare("UPDATE accounts SET status = 'active' WHERE id = 1").run();
+  assert.equal((await visit('/api/auth/me', { cookie })).status, 200);
+
+  // Three links were made in these tests; all are past their 15 minutes by the next 03:00, the session is not.
+  assert.equal(await n('SELECT COUNT(*) AS n FROM login_tokens'), 3);
+  env.TRACKING_ENABLED = 'false';
+  await cron('0 3 * * *', '2026-11-25', 3);
+  assert.equal(await n('SELECT COUNT(*) AS n FROM login_tokens'), 0);
+  assert.equal(await n('SELECT COUNT(*) AS n FROM sessions'), 1);
+  // 31 days on, the session has expired and the cron removes it too.
+  await cron('0 3 * * *', '2026-12-26', 3);
+  env.TRACKING_ENABLED = 'true';
+  assert.equal(await n('SELECT COUNT(*) AS n FROM sessions'), 0);
+  clock.now = at('2026-12-26', 4);
+  assert.equal((await visit('/api/auth/me', { cookie })).status, 401);
+});

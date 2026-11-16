@@ -8,6 +8,8 @@ import { estimateCostMicros } from './engines/pricing.js';
 import {
   ACCOUNT_TIERS, ACCOUNT_STATUSES, limitsFor, enginesFor, parseLimits, overLimit, canRun,
 } from './plans.js';
+import { enqueueDaily, sendDigest, dayOf, isDay } from './pipeline.js';
+import { cleanupTracking } from './retention.js';
 
 export const MAX_ADMIN_BODY = 256 * 1024;
 
@@ -324,7 +326,49 @@ export async function handleAdminProbe(request, env, ctx, deps = {}) {
     model: result.model,
     answer: result.answer,
     usage: result.usage,
-    costMicros: estimateCostMicros(engine.id, result.model, result.usage),
+    costMicros: estimateCostMicros(engine.id, result.pricedAs || result.model, result.usage),
     latencyMs: Date.now() - started,
   }, 200);
+}
+
+export const TRIGGER_JOBS = Object.freeze(['daily', 'cleanup', 'digest']);
+
+// POST /api/admin/trigger { job: 'daily' | 'cleanup' | 'digest', day?, retry? }: runs one scheduled job now,
+// inline, and answers with a summary. `daily` only enqueues (and only when TRACKING_ENABLED is "true"); the queue
+// does the checks. `day` (YYYY-MM-DD, UTC): for `daily` the run date, today (the default) or yesterday only,
+// because the spend caps are counted per run date; for `digest` the day reported, yesterday by default and
+// never a future day; `cleanup` takes no day. `retry: true` (daily only) re-runs that day's failed and skipped
+// checks: see pipeline.js. deps.cleanup is the audit cleanup from worker/index.js.
+export async function handleAdminTrigger(request, env, ctx, deps = {}) {
+  const denied = requireAdmin(request, env);
+  if (denied) return denied;
+  const fetchFn = deps.fetch || fetch;
+  const now = deps.now || Date.now();
+  const read = await readJson(request);
+  if (read.response) return read.response;
+  const { job, day, retry } = read.body;
+  if (!TRIGGER_JOBS.includes(job)) return invalid('invalid_job', { allowed: TRIGGER_JOBS });
+  const today = dayOf(now);
+  const yesterday = dayOf(now - 24 * 60 * 60 * 1000);
+  if (day !== undefined) {
+    if (!isDay(day) || job === 'cleanup') return invalid('invalid_day');
+    if (job === 'daily' && day !== today && day !== yesterday) return invalid('invalid_day', { allowed: [today, yesterday] });
+    if (job === 'digest' && day > today) return invalid('invalid_day');
+  }
+  if (retry !== undefined && (typeof retry !== 'boolean' || job !== 'daily')) return invalid('invalid_retry');
+  try {
+    if (job === 'daily') {
+      const out = await enqueueDaily(env, now, day || today, { retry: retry === true });
+      return jsonResponse({ ok: true, job, ...out }, 200);
+    }
+    if (job === 'cleanup') {
+      if (deps.cleanup) await deps.cleanup(env, now);
+      return jsonResponse({ ok: true, job, tracking: await cleanupTracking(env, now) }, 200);
+    }
+    const { checks, skipped, ...out } = await sendDigest(env, now, fetchFn, day);
+    return jsonResponse({ ok: true, job, ...out }, 200);
+  } catch (e) {
+    console.error('admin_trigger_failed', job, errorCode(e));
+    return jsonResponse({ ok: false, error: 'trigger_failed', job }, 500);
+  }
 }

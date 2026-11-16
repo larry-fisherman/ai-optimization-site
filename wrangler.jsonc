@@ -15,8 +15,19 @@
 			"migrations_dir": "migrations"
 		}
 	],
+	// Daily checks run on a queue: the 06:00 cron enqueues, one message is one check. The second consumer
+	// reads the dead-letter queue and records those checks as failed. retry_delay (seconds) is the default wait before
+	// a redelivery; the Worker also sets its own delay on each retry. See worker/lib/pipeline.js.
+	"queues": {
+		"producers": [{ "binding": "RUN_QUEUE", "queue": "legible-runs" }],
+		"consumers": [
+			{ "queue": "legible-runs", "max_batch_size": 1, "max_retries": 3, "max_concurrency": 2, "retry_delay": 60, "dead_letter_queue": "legible-runs-dlq" },
+			{ "queue": "legible-runs-dlq", "max_batch_size": 1, "max_retries": 3, "retry_delay": 60 }
+		]
+	},
+	// 03:00 UTC: cleanup, retention and the owner's digest. 06:00 UTC: enqueue the day's checks.
 	"triggers": {
-		"crons": ["0 3 * * *"]
+		"crons": ["0 3 * * *", "0 6 * * *"]
 	},
 	"vars": {
 		"ENVIRONMENT": "production",
@@ -43,7 +54,21 @@
 		"OPENAI_MODEL": "gpt-5.4-nano",
 		"GEMINI_MODEL": "gemini-3.5-flash-lite",
 		// The bare id "sonar" is refused by Perplexity's /v1/responses.
-		"PERPLEXITY_MODEL": "perplexity/sonar"
+		"PERPLEXITY_MODEL": "perplexity/sonar",
+		// Daily checks. TRACKING_ENABLED is the switch: anything but "true" enqueues nothing (production: off until go-live).
+		"TRACKING_ENABLED": "false",
+		// Checks enqueued per day across all accounts (Workers Free: about 10,000 queue operations a day, 3 per check).
+		"DAILY_CHECK_CAP": "2000",
+		// OWNER: confirm. API spend caps in US dollars: per account per month by plan, and per day across all accounts.
+		// A check over a cap is recorded as skipped (cost_cap). An empty or invalid value counts as 0.
+		"COST_CAP_USD_STARTER": "15",
+		"COST_CAP_USD_GROWTH": "45",
+		"COST_CAP_USD_PRO": "110",
+		"DAILY_SPEND_CAP_USD": "20",
+		// Retention in days: raw answers, daily counts, and everything once an account has been inactive this long.
+		"RAW_RETENTION_DAYS": "90",
+		"ROLLUP_RETENTION_DAYS": "730",
+		"CANCELLED_RETENTION_DAYS": "30"
 	},
 	// Wrangler environments do not inherit assets, bindings, triggers or vars,
 	// so the staging block repeats them with its own Worker name and database.
@@ -64,8 +89,18 @@
 					"migrations_dir": "migrations"
 				}
 			],
+			// Daily checks run on a queue: the 06:00 cron enqueues, one message is one check. The second consumer
+			// reads the dead-letter queue and records those checks as failed. retry_delay as in production.
+			"queues": {
+				"producers": [{ "binding": "RUN_QUEUE", "queue": "legible-runs-staging" }],
+				"consumers": [
+					{ "queue": "legible-runs-staging", "max_batch_size": 1, "max_retries": 3, "max_concurrency": 2, "retry_delay": 60, "dead_letter_queue": "legible-runs-dlq-staging" },
+					{ "queue": "legible-runs-dlq-staging", "max_batch_size": 1, "max_retries": 3, "retry_delay": 60 }
+				]
+			},
+			// 03:00 UTC: cleanup, retention and the owner's digest. 06:00 UTC: enqueue the day's checks.
 			"triggers": {
-				"crons": ["0 3 * * *"]
+				"crons": ["0 3 * * *", "0 6 * * *"]
 			},
 			"vars": {
 				"ENVIRONMENT": "staging",
@@ -91,7 +126,21 @@
 				"OPENAI_MODEL": "gpt-5.4-nano",
 				"GEMINI_MODEL": "gemini-3.5-flash-lite",
 				// The bare id "sonar" is refused by Perplexity's /v1/responses.
-				"PERPLEXITY_MODEL": "perplexity/sonar"
+				"PERPLEXITY_MODEL": "perplexity/sonar",
+				// Daily checks. TRACKING_ENABLED is the switch: anything but "true" enqueues nothing.
+				"TRACKING_ENABLED": "true",
+				// Checks enqueued per day across all accounts (Workers Free: about 10,000 queue operations a day, 3 per check).
+				"DAILY_CHECK_CAP": "60",
+				// OWNER: confirm. API spend caps in US dollars: per account per month by plan, and per day across all accounts.
+				// A check over a cap is recorded as skipped (cost_cap). An empty or invalid value counts as 0.
+				"COST_CAP_USD_STARTER": "15",
+				"COST_CAP_USD_GROWTH": "45",
+				"COST_CAP_USD_PRO": "110",
+				"DAILY_SPEND_CAP_USD": "1",
+				// Retention in days: raw answers, daily counts, and everything once an account has been inactive this long.
+				"RAW_RETENTION_DAYS": "90",
+				"ROLLUP_RETENTION_DAYS": "730",
+				"CANCELLED_RETENTION_DAYS": "30"
 			}
 		}
 	}

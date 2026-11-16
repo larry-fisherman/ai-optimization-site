@@ -25,3 +25,12 @@ run(initAudit, () => document.querySelector('.audit-form')?.classList.add('is-of
 run(initCheckout, () => {}); // the Start buttons stay links to the contact page
 // Analytics is loaded on its own: if it is blocked or missing, nothing else is affected.
 run(() => { import('./analytics.js').then(m => m.initAnalytics()).catch(console.error); }, () => {});
+// The sign-in and dashboard pages (<main data-app>) load their own code the same way. If it cannot load,
+// the page says so instead of sitting empty.
+const appFailed = () => {
+  const status = document.querySelector('[data-app] [data-app-status], [data-app] [data-form-status]');
+  if (status) status.textContent = 'Sorry, this page didn’t load. Please refresh, or email contact@legibletechnologies.com.';
+};
+run(() => {
+  if (document.querySelector('[data-app]')) import('./app/boot.js').then(m => m.initApp()).catch(e => { appFailed(); console.error(e); });
+}, appFailed);

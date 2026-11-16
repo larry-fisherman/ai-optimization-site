@@ -10,7 +10,7 @@ import xml.etree.ElementTree as ET
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BASE = 'https://legibletechnologies.com'
 TOKEN = re.compile(r'PLACEHOLDER_[A-Z0-9_]+')
-NOINDEX_PAGES = {'pricing-thanks.html'}  # exist from Step 11; left out of the sitemap
+NOINDEX_PAGES = {'pricing-thanks.html', 'login.html', 'dashboard.html'}  # left out of the sitemap
 NAV = ['/industries', '/packages', '/resources', '/about', '/contact']
 
 
@@ -448,7 +448,7 @@ class Seo(unittest.TestCase):
         self.assertTrue(groups)
         for g in groups:
             with self.subTest(group=g.splitlines()[-1]):
-                for path in ('/api/', '/pricing-thanks', '/pricing-thanks.html'):
+                for path in ('/api/', '/pricing-thanks', '/pricing-thanks.html', '/login', '/login.html', '/dashboard', '/dashboard.html'):
                     self.assertIn('Disallow: %s\n' % path, g + '\n')
         self.assertIn('Sitemap: %s/sitemap.xml' % BASE, src)
 
@@ -691,6 +691,20 @@ class Blog(unittest.TestCase):
                 self.assertEqual(len(re.findall(r'<h1[\s>]', src)), 1)
                 self.assertIn('<time datetime="%s">' % post['datePublished'], src)
                 self.assertIn('href="/%s"' % p[:-len('.html')], index)
+
+
+class Dashboard(unittest.TestCase):
+    APP_PAGES = {'login.html': 'login', 'dashboard.html': 'dashboard'}
+
+    def test_app_pages_are_noindex_with_data_app(self):
+        for p, app in self.APP_PAGES.items():
+            src = read(p)
+            with self.subTest(page=p):
+                self.assertIn(p, NOINDEX_PAGES)
+                self.assertIn('<meta name="robots" content="noindex">', src)
+                self.assertNotIn('rel="canonical"', src)
+                self.assertNotIn(page_url(p), sitemap_locs())
+                self.assertEqual(re.findall(r'<main\b[^>]*\sdata-app="([^"]+)"', src), [app])
 
 
 class Research(unittest.TestCase):

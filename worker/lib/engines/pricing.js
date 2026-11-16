@@ -1,12 +1,11 @@
 // What a check costs, in micro-dollars (millionths of a US dollar).
 //
-// UNVERIFIED ESTIMATES, written 2026-11-15 from general knowledge of each provider's small-model price range,
-// not from a price list. Correct them from the measured table (plan Phase 2 step 8) and each provider's
-// billing page before trusting any figure:
-//   Anthropic   https://www.anthropic.com/pricing
-//   OpenAI      https://openai.com/api/pricing
-//   Gemini      https://ai.google.dev/pricing
-//   Perplexity  https://docs.perplexity.ai (its responses also report the real cost, which is used when present)
+// Figures as of 2026-11-15:
+//   OpenAI      from the model's page on platform.openai.com
+//   Gemini      from third-party price trackers (not Google's own page): check https://ai.google.dev/pricing
+//   Anthropic   left at a conservative estimate: check https://www.anthropic.com/pricing
+//   Perplexity  its responses report each call's real cost, which is used when present (about 400 micro-dollars
+//               for a 150-word answer); the table figure is only the fallback. https://docs.perplexity.ai
 //
 // input and output: US dollars per million tokens. request: US dollars per call (0 when there is none).
 export const PRICES = {
@@ -17,7 +16,7 @@ export const PRICES = {
     'gpt-5.4-nano': { input: 0.20, output: 1.25, request: 0 },
   },
   gemini: {
-    'gemini-3.5-flash-lite': { input: 0.10, output: 0.40, request: 0 },
+    'gemini-3.5-flash-lite': { input: 0.30, output: 2.50, request: 0 },
   },
   perplexity: {
     'perplexity/sonar': { input: 1.00, output: 1.00, request: 0.005 },
@@ -27,9 +26,21 @@ export const PRICES = {
 // A model that is not in the table is priced high on purpose, so a cost cap trips early rather than late.
 export const DEFAULT_PRICE = { input: 5.00, output: 25.00, request: 0.01 };
 
+// Providers answer with dated ids (for example "gpt-5.4-nano-2026-03-17" for "gpt-5.4-nano"), so the exact id
+// is tried first and then the longest table key the id is a dated form of: the key plus "-YYYY-MM-DD" or
+// "-YYYYMMDD" and nothing else. A sibling model ("perplexity/sonar-pro") is not a dated form and gets the default.
+const DATE_SUFFIX = /^-(?:\d{4}-\d{2}-\d{2}|\d{8})$/;
+
 export function priceFor(engine, model) {
   const table = Object.hasOwn(PRICES, engine) ? PRICES[engine] : null;
-  return table && Object.hasOwn(table, model) ? table[model] : DEFAULT_PRICE;
+  if (!table) return DEFAULT_PRICE;
+  const id = String(model ?? '');
+  if (Object.hasOwn(table, id)) return table[id];
+  let best = '';
+  for (const key of Object.keys(table)) {
+    if (id.startsWith(key) && key.length > best.length && DATE_SUFFIX.test(id.slice(key.length))) best = key;
+  }
+  return best ? table[best] : DEFAULT_PRICE;
 }
 
 // usage: { inputTokens, outputTokens, costMicros? }. A cost the provider reported itself (costMicros) wins;

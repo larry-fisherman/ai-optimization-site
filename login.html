@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in — Legible</title>
+  <meta name="description" content="Sign in to your Legible dashboard with a one-time link sent to the email on your account.">
+  <!-- Customer sign-in page: noindex, no canonical, not in the sitemap (NOINDEX_PAGES in tests/test_site.py). The form is run by js/app/login.js. -->
+  <meta name="robots" content="noindex">
+  <meta name="theme-color" content="#071A2E">
+  <link rel="icon" href="favicon.ico" sizes="32x32">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
+  <!-- Sets the `js` class before first paint; see js/boot.js. -->
+  <script src="js/boot.js"></script>
+  <link rel="preload" href="fonts/Geist-Variable.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="css/tokens.css">
+  <link rel="stylesheet" href="css/main.css">
+  <script type="module" src="js/main.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <!-- BEGIN shared:header -->
+  <header class="site-header">
+    <div class="wrap site-header__inner">
+      <a class="wordmark" href="./#top" aria-label="Legible Technologies, home"><svg class="wordmark__mark" viewBox="0 0 112 128" aria-hidden="true" focusable="false"><defs><linearGradient id="lg-mark-h" x1="0" y1="0" x2="0" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0"/><stop offset=".55"/><stop offset="1"/></linearGradient></defs><path fill="url(#lg-mark-h)" d="M0 31C0 25.6 2.4 21.6 7 18.6L32.6 1.5C35 -.1 38 1.2 38 4.2V112C38 120.8 30.8 128 22 128H9C4 128 0 124 0 119Z"/><path fill="url(#lg-mark-h)" d="M39.6 128C36.5 128 34.6 124.9 36.2 122.3L52.8 94C54.2 91.5 55.8 90 58.7 90H108.6C111.1 90 112.5 92.7 111.1 94.7L93.4 124.6C92 127 90.6 128 87.6 128Z"/></svg><span class="wordmark__text">Legible</span> <span class="wordmark__sub">Technologies</span></a>
+      <nav class="site-nav" aria-label="Primary">
+        <button class="site-nav__toggle" type="button" aria-expanded="false" aria-controls="site-nav-list">Menu</button>
+        <ul class="site-nav__list" id="site-nav-list">
+          <li><a href="/industries">Industries</a></li>
+          <li><a href="/packages">Pricing</a></li>
+          <li><a href="/resources">Resources</a></li>
+          <li><a href="/about">About</a></li>
+          <li><a href="/contact">Contact</a></li>
+          <li class="site-nav__cta-item"><a href="/ai-visibility-audit#preview">Free AI check</a></li>
+        </ul>
+      </nav>
+      <a class="button button--pill button--sm site-header__cta" href="/ai-visibility-audit#preview" data-track="CTA Click" data-track-label="Header: Free AI check">Free AI check</a>
+    </div>
+  </header>
+  <!-- END shared:header -->
+
+  <main id="main" class="page" tabindex="-1" data-app="login">
+    <section class="page-hero has-bloom" aria-labelledby="page-title">
+      <div class="wrap page-hero__inner">
+        <h1 class="page-hero__title" id="page-title">Sign in</h1>
+        <p class="lede page-hero__lede">For Legible customers. Enter the email on your account and we will send you a sign-in link.</p>
+      </div>
+    </section>
+    <section class="section">
+      <div class="wrap">
+        <div class="page__body">
+          <p>There is no password. The link works once and expires shortly after it is sent, so use the newest email.</p>
+          <form class="audit-form__live" id="sign-in" method="post" data-login-form>
+            <div class="audit-form__field">
+              <label for="lf-email">Your email</label>
+              <input id="lf-email" name="email" type="email" autocomplete="email" required maxlength="254">
+            </div>
+            <div class="cf-turnstile" data-sitekey="0x4AAAAAAF8HABnpek6Z3rcS" data-theme="dark"></div>
+            <div class="audit-form__actions">
+              <button class="button button--pill" type="submit">Email me a sign-in link</button>
+              <p class="audit-form__status" role="status" aria-live="polite" data-form-status></p>
+            </div>
+          </form>
+          <p class="audit-form__fallback">Signing in needs JavaScript. If you cannot turn it on, email <a href="mailto:contact@legibletechnologies.com">contact@legibletechnologies.com</a> and we will help.</p>
+          <p>Not a customer yet? See <a href="/packages">pricing</a>. Trouble signing in: <a href="mailto:contact@legibletechnologies.com">contact@legibletechnologies.com</a>.</p>
+          <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- BEGIN shared:footer -->
+  <footer class="site-footer">
+    <div class="wrap site-footer__inner">
+      <div class="site-footer__brand">
+        <a class="wordmark" href="./#top" aria-label="Legible Technologies, home"><svg class="wordmark__mark" viewBox="0 0 112 128" aria-hidden="true" focusable="false"><defs><linearGradient id="lg-mark-f" x1="0" y1="0" x2="0" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0"/><stop offset=".55"/><stop offset="1"/></linearGradient></defs><path fill="url(#lg-mark-f)" d="M0 31C0 25.6 2.4 21.6 7 18.6L32.6 1.5C35 -.1 38 1.2 38 4.2V112C38 120.8 30.8 128 22 128H9C4 128 0 124 0 119Z"/><path fill="url(#lg-mark-f)" d="M39.6 128C36.5 128 34.6 124.9 36.2 122.3L52.8 94C54.2 91.5 55.8 90 58.7 90H108.6C111.1 90 112.5 92.7 111.1 94.7L93.4 124.6C92 127 90.6 128 87.6 128Z"/></svg><span class="wordmark__text">Legible</span> <span class="wordmark__sub">Technologies</span></a>
+      </div>
+      <ul class="site-footer__links">
+        <li><a href="mailto:contact@legibletechnologies.com">contact@legibletechnologies.com</a></li>
+        <li><a href="/ai-visibility-audit#preview">Free AI check</a></li>
+        <li><a href="/packages">Pricing</a></li>
+        <li><a href="/industries">Industries</a></li>
+        <li><a href="/resources">Resources</a></li>
+        <li><a href="/packages#faq">FAQ</a></li>
+        <li><a href="/privacy">Privacy</a></li>
+        <li><a href="/terms">Terms and refunds</a></li>
+        <li><a href="https://billing.stripe.com/p/login/8x2aEW9sYaf0cYd6Q3gQE00" rel="noopener">Manage subscription</a></li>
+        <li><a href="llms.txt">/llms.txt</a></li>
+        <li><a href="#main">Back to top <span aria-hidden="true">↑</span></a></li>
+      </ul>
+      <p class="site-footer__legal">© <span data-year>2026</span> Legible Technologies</p>
+      <p class="site-footer__legal site-footer__note">If something on this site is hard to use, email contact@legibletechnologies.com.</p>
+    </div>
+  </footer>
+  <!-- END shared:footer -->
+</body>
+</html>

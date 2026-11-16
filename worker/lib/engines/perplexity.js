@@ -2,12 +2,12 @@
 // always searches the web; its citations and search results are ignored and only the answer text is kept.
 // The model id needs its prefix ("perplexity/sonar"): the bare "sonar" is refused with 400.
 import { BLIND_SYSTEM } from '../anthropic.js';
-import { postJson, finishAnswer, tokenUsage, responsesText, configuredValue, MAX_OUTPUT_TOKENS } from './http.js';
+import { postJson, finishAnswer, tokenUsage, responsesText, configuredValue, pricedModel, MAX_OUTPUT_TOKENS } from './http.js';
 
 const ENGINE = 'perplexity';
 export const PERPLEXITY_URL = 'https://api.perplexity.ai/v1/responses';
 
-// Returns { answer, usage, model }, or null when the key or PERPLEXITY_MODEL is empty.
+// Returns { answer, usage, model, pricedAs } (model: the id the provider answered with; pricedAs: the id to cost it by), or null when the key or PERPLEXITY_MODEL is empty.
 // usage.costMicros is the cost Perplexity reports for the call (usage.cost.total_cost, US dollars), when it does.
 export async function ask(env, prompt, fetchFn = fetch, { timeoutMs } = {}) {
   const key = configuredValue(env.PERPLEXITY_API_KEY);
@@ -30,5 +30,6 @@ export async function ask(env, prompt, fetchFn = fetch, { timeoutMs } = {}) {
     answer: finishAnswer(ENGINE, responsesText(data)),
     usage,
     model: typeof data.model === 'string' && data.model ? data.model : model,
+    pricedAs: pricedModel(model, data.model),
   };
 }

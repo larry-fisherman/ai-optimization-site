@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createD1, migrationFiles } from './_d1.mjs';
 import {
-  PLAN_LIMITS, limitsFor, enginesFor, canRun, canRead, countPrompts, overLimit, parseLimits,
+  PLAN_LIMITS, limitsFor, enginesFor, canRun, canRead, countPrompts, overLimit, parseLimits, costCapUsd,
 } from '../lib/plans.js';
 import { requireAdmin, handleAdminAccounts, handleAdminAccount } from '../lib/admin.js';
 import worker from '../index.js';
@@ -116,6 +116,20 @@ test('limitsFor honours limits_json and ignores a broken one', () => {
   assert.equal(limitsFor(null), null);
   assert.deepEqual(parseLimits({ prompts: 60 }), { prompts: 60 });
   for (const bad of [null, [], 'x', { prompts: 0 }, { prompts: 1.5 }, { prompts: '60' }, { extra: 1 }]) assert.equal(parseLimits(bad), null, JSON.stringify(bad));
+  // costCapUsd: an account's own monthly spend cap, any number of at least 0. It is not one of the four limits.
+  assert.deepEqual(parseLimits({ costCapUsd: 250 }), { costCapUsd: 250 });
+  assert.deepEqual(parseLimits({ costCapUsd: 0, prompts: 60 }), { costCapUsd: 0, prompts: 60 });
+  assert.deepEqual(parseLimits({ costCapUsd: 12.5 }), { costCapUsd: 12.5 });
+  for (const bad of [-1, '250', null, NaN, Infinity]) assert.equal(parseLimits({ costCapUsd: bad }), null, String(bad));
+  assert.deepEqual(limitsFor({ tier: 'starter', limits_json: '{"costCapUsd":250}' }), PLAN_LIMITS.starter);
+  const caps = { COST_CAP_USD_STARTER: '15', COST_CAP_USD_PRO: '110' };
+  assert.equal(costCapUsd(caps, { tier: 'starter' }), 15);
+  assert.equal(costCapUsd(caps, { tier: 'starter', limits_json: '{"costCapUsd":250}' }), 250);
+  assert.equal(costCapUsd(caps, { tier: 'starter', limits_json: '{"costCapUsd":0}' }), 0);
+  assert.equal(costCapUsd(caps, { tier: 'enterprise', limits_json: '{"prompts":500,"engines":4,"brands":20,"competitors":10}' }), 110, 'Enterprise falls back to the Pro cap');
+  assert.equal(costCapUsd(caps, { tier: 'enterprise', limits_json: '{"prompts":500,"engines":4,"brands":20,"competitors":10,"costCapUsd":400}' }), 400);
+  assert.equal(costCapUsd(caps, { tier: 'growth' }), 0, 'an unset tier cap counts as 0');
+  assert.equal(costCapUsd(caps, { tier: 'starter', limits_json: 'not json' }), 15);
 });
 
 test('the prompt limit counts prompts across all of the account’s brands', () => {
@@ -176,9 +190,12 @@ test('parseCompetitor and parseDomain', () => {
   assert.deepEqual(parseCompetitor({ name: '' }), { ok: false, reason: 'invalid_competitor_name' });
   assert.deepEqual(parseCompetitor({ name: 'x'.repeat(81) }), { ok: false, reason: 'invalid_competitor_name' });
   assert.deepEqual(parseCompetitor({ name: 'A', aliases: 'B' }), { ok: false, reason: 'invalid_competitor_aliases' });
-  // A one-letter alias would match almost any answer.
+  // A one- or two-letter alias would match almost any answer: the minimum is 3 characters.
   assert.deepEqual(parseCompetitor({ name: 'Example Books & Tax', aliases: ['E'] }), { ok: false, reason: 'invalid_competitor_aliases' });
-  assert.equal(parseCompetitor({ name: 'Example Books & Tax', aliases: ['EB'] }).ok, true);
+  assert.deepEqual(parseCompetitor({ name: 'Example Books & Tax', aliases: ['EB'] }), { ok: false, reason: 'invalid_competitor_aliases' });
+  assert.equal(parseCompetitor({ name: 'Example Books & Tax', aliases: ['EBT'] }).ok, true);
+  assert.equal(parseBrand({ name: 'Sample Ledger Co.', domain: 'sampleledger.example', aliases: ['SL'] }).reason, 'invalid_brand_aliases');
+  assert.equal(parseBrand({ name: 'Sample Ledger Co.', domain: 'sampleledger.example', aliases: ['SLC'] }).ok, true);
   assert.deepEqual(parseCompetitor({ name: 'A', aliases: Array(11).fill('B') }), { ok: false, reason: 'invalid_competitor_aliases' });
   assert.deepEqual(parseCompetitor('A'), { ok: false, reason: 'invalid_competitor' });
 

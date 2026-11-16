@@ -1,10 +1,15 @@
 # Legible welcomes search engines and AI crawlers.
-# The Worker API (/api/) and the noindex checkout thanks page are left out for every crawler.
+# The Worker API (/api/), the noindex checkout thanks page and the customer sign-in and dashboard pages
+# are left out for every crawler.
 User-agent: *
 Allow: /
 Disallow: /api/
 Disallow: /pricing-thanks
 Disallow: /pricing-thanks.html
+Disallow: /login
+Disallow: /login.html
+Disallow: /dashboard
+Disallow: /dashboard.html
 
 # AI crawlers, named so the intent is unambiguous.
 User-agent: GPTBot
@@ -20,5 +25,9 @@ Allow: /
 Disallow: /api/
 Disallow: /pricing-thanks
 Disallow: /pricing-thanks.html
+Disallow: /login
+Disallow: /login.html
+Disallow: /dashboard
+Disallow: /dashboard.html
 
 Sitemap: https://legibletechnologies.com/sitemap.xml

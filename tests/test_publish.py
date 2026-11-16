@@ -176,6 +176,35 @@ class Guardrails(unittest.TestCase):
         prod_db, stage_db = cfg['d1_databases'][0], staging['d1_databases'][0]
         self.assertNotEqual(prod_db['database_id'], stage_db['database_id'])
         self.assertNotEqual(prod_db['database_name'], stage_db['database_name'])
+        # Queues: one producer, a consumer for the run queue and one for its dead-letter queue, different names
+        # per environment, and the same two crons.
+        self.check_queues(cfg, 'legible-runs', 'legible-runs-dlq')
+        self.check_queues(staging, 'legible-runs-staging', 'legible-runs-dlq-staging')
+        self.assertEqual(cfg['triggers']['crons'], ['0 3 * * *', '0 6 * * *'])
+        self.assertEqual(staging['triggers']['crons'], cfg['triggers']['crons'])
+        self.assertEqual(cfg['vars']['TRACKING_ENABLED'], 'false')
+        self.assertEqual(staging['vars']['TRACKING_ENABLED'], 'true')
+        for env_vars in (cfg['vars'], staging['vars']):
+            for k in ('DAILY_CHECK_CAP', 'COST_CAP_USD_STARTER', 'COST_CAP_USD_GROWTH', 'COST_CAP_USD_PRO', 'DAILY_SPEND_CAP_USD',
+                      'RAW_RETENTION_DAYS', 'ROLLUP_RETENTION_DAYS', 'CANCELLED_RETENTION_DAYS'):
+                self.assertTrue(str(env_vars[k]).isdigit(), k)
+
+    def check_queues(self, cfg, queue, dlq):
+        q = cfg['queues']
+        self.assertEqual(q['producers'], [{'binding': 'RUN_QUEUE', 'queue': queue}])
+        consumers = {c['queue']: c for c in q['consumers']}
+        self.assertEqual(sorted(consumers), sorted([queue, dlq]))
+        self.assertEqual(len(q['consumers']), 2)
+        run = consumers[queue]
+        self.assertEqual(run['max_batch_size'], 1)
+        self.assertEqual(run['max_retries'], 3)
+        self.assertEqual(run['max_concurrency'], 2)
+        self.assertEqual(run['dead_letter_queue'], dlq)
+        self.assertEqual(consumers[dlq]['max_batch_size'], 1)
+        # A thrown error must not be redelivered at once (a short D1 outage would use up every delivery).
+        for c in q['consumers']:
+            self.assertEqual(c['retry_delay'], 60, c['queue'])
+        self.assertNotIn('dead_letter_queue', consumers[dlq])
 
     def check_worker_env(self, cfg, name, db_name):
         self.assertEqual(cfg['name'], name)

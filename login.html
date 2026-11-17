@@ -52,6 +52,14 @@
       <div class="wrap">
         <div class="page__body">
           <p>There is no password. The link works once and expires shortly after it is sent, so use the newest email.</p>
+          <div data-login-finish hidden>
+            <h2 class="page__h2">Finish signing in</h2>
+            <p>You opened a sign-in link. Press the button to sign in on this device.</p>
+            <div class="page__actions">
+              <button class="button button--pill" type="button" data-login-finish-button>Finish signing in</button>
+              <p class="audit-form__status" role="status" aria-live="polite" data-login-finish-status></p>
+            </div>
+          </div>
           <form class="audit-form__live" id="sign-in" method="post" data-login-form>
             <div class="audit-form__field">
               <label for="lf-email">Your email</label>

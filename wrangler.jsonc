@@ -68,7 +68,10 @@
 		// Retention in days: raw answers, daily counts, and everything once an account has been inactive this long.
 		"RAW_RETENTION_DAYS": "90",
 		"ROLLUP_RETENTION_DAYS": "730",
-		"CANCELLED_RETENTION_DAYS": "30"
+		"CANCELLED_RETENTION_DAYS": "30",
+		// Customer sign-in: how long a session lasts (days) and how long an emailed sign-in link works (minutes).
+		"SESSION_TTL_DAYS": "30",
+		"LOGIN_LINK_TTL_MIN": "15"
 	},
 	// Wrangler environments do not inherit assets, bindings, triggers or vars,
 	// so the staging block repeats them with its own Worker name and database.
@@ -140,7 +143,10 @@
 				// Retention in days: raw answers, daily counts, and everything once an account has been inactive this long.
 				"RAW_RETENTION_DAYS": "90",
 				"ROLLUP_RETENTION_DAYS": "730",
-				"CANCELLED_RETENTION_DAYS": "30"
+				"CANCELLED_RETENTION_DAYS": "30",
+				// Customer sign-in: how long a session lasts (days) and how long an emailed sign-in link works (minutes).
+				"SESSION_TTL_DAYS": "30",
+				"LOGIN_LINK_TTL_MIN": "15"
 			}
 		}
 	}

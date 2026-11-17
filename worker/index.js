@@ -6,6 +6,7 @@ import { handleAdminAccounts, handleAdminAccount, handleAdminProbe, handleAdminT
 import { enqueueDaily, handleQueue, sendDigest, CRON_CLEANUP, CRON_DAILY } from './lib/pipeline.js';
 import { cleanupTracking } from './lib/retention.js';
 import { handleAuthRequest, handleAuthVerify, handleAuthLogout, handleAuthMe, requireSession } from './lib/auth.js';
+import { handleOverview, handlePrompts } from './lib/dashboard.js';
 
 export { jsonResponse };
 
@@ -36,6 +37,9 @@ export const routes = {
   '/api/auth/verify': { methods: ['POST'], handler: (request, env, ctx) => handleAuthVerify(request, env, ctx) },
   '/api/auth/logout': { methods: ['POST'], handler: (request, env, ctx) => handleAuthLogout(request, env, ctx) },
   '/api/auth/me': { methods: ['GET'], auth: true, handler: (request, env, ctx, account) => handleAuthMe(request, env, ctx, { account }) },
+  // The customer dashboard's read API (worker/lib/dashboard.js): signed-in customers only, scoped to their account.
+  '/api/dashboard/overview': { methods: ['GET'], auth: true, handler: (request, env, ctx, account) => handleOverview(request, env, ctx, account) },
+  '/api/dashboard/prompts': { methods: ['GET'], auth: true, handler: (request, env, ctx, account) => handlePrompts(request, env, ctx, account) },
 };
 // The endpoints registered in the Stripe dashboard use this spelling.
 routes['/api/stripe/webhook'] = routes['/api/stripe-webhook'];

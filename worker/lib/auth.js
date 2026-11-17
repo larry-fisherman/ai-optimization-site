@@ -204,7 +204,8 @@ export async function deliverLoginLink(env, deps, emailKey, origin) {
 // 200 { ok: true } whether or not the address has an account: the lookup, the token and the email all happen
 // in waitUntil, after the answer is fixed, so neither the body nor the time taken says which it was.
 // 503 auth_unconfigured, 403 forbidden, 413 too_large, 400 invalid_json | invalid_email | turnstile_failed,
-// 429 rate_limited (per IP, then per address; both are counted before the lookup, for any address).
+// 429 rate_limited per IP only. Both limits are counted before the lookup, for any address; over the per-address
+// limit the answer is the generic 200 and nothing is looked up, stored or sent.
 // D1 calls: 2 before the answer (the two limits), then 1 lookup and, for an account, 1 insert.
 export async function handleAuthRequest(request, env, ctx, deps = {}) {
   deps = { fetch: deps.fetch || fetch, now: deps.now || Date.now() };
@@ -223,15 +224,20 @@ export async function handleAuthRequest(request, env, ctx, deps = {}) {
 
   // Only hashes go into rate_limits. The address limit uses the rate-limit form of the address ("+tag" and
   // Gmail dots dropped), so variants of one mailbox share a limit; the account lookup uses the exact address.
+  // Over the per-IP limit the caller is told (429). Over the per-address limit the answer is the same generic
+  // 200 as always and nothing is sent: someone else asking for links to a customer's address cannot make the
+  // customer's own request answer differently, and the customer gets no more than five emails an hour.
+  let addressOver;
   try {
     const ipHash = await hashIp(ip, secret);
     if (!(await withinLimit(env.DB, `login-ip:${ipHash}`, LOGIN_IP_LIMIT, deps.now))) return refuse('rate_limited', 429);
     const emailHash = await hmacHex(secret, `login-email:${email.normalised}`);
-    if (!(await withinLimit(env.DB, `login-email:${emailHash}`, LOGIN_EMAIL_LIMIT, deps.now))) return refuse('rate_limited', 429);
+    addressOver = !(await withinLimit(env.DB, `login-email:${emailHash}`, LOGIN_EMAIL_LIMIT, deps.now));
   } catch (e) {
     console.error('login_limit_failed', errorCode(e));
     return jsonResponse({ ok: false, error: 'server_error' }, 500);
   }
+  if (addressOver) return jsonResponse({ ok: true }, 200);
 
   const work = deliverLoginLink(env, deps, accountEmailKey(email.email), new URL(request.url).origin);
   if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(work);
@@ -242,8 +248,12 @@ export async function handleAuthRequest(request, env, ctx, deps = {}) {
 // POST /api/auth/verify { token }
 // 200 { ok: true } with the session cookie. 400 invalid_link for every way a link can fail (malformed,
 // unknown, expired, already used, or an account that can no longer read), so the answer does not say which.
-// Single use under concurrency: one UPDATE ... WHERE used_at IS NULL AND expires_at > ? RETURNING decides the
-// winner; a second request with the same token updates no row. D1 calls: 2 (the claim, the session insert).
+// Single use under concurrency: the session insert and the claim run in one db.batch, which D1 runs as one
+// transaction with no other statement in between. The insert comes first and only for a token that is unused,
+// unexpired and belongs to a readable account; the claim (UPDATE ... WHERE used_at IS NULL AND expires_at > ?)
+// then spends it. A second request with the same token finds it spent, so it inserts nothing and claims nothing;
+// and if the insert fails, the whole batch rolls back and the link is not spent. A link for an account that
+// can no longer read is still spent (no session, 400), as before. D1 calls: 1 (the batch).
 export async function handleAuthVerify(request, env, ctx, deps = {}) {
   const now = deps.now || Date.now();
   if (!sessionSecret(env)) return refuse('auth_unconfigured', 503);
@@ -253,17 +263,18 @@ export async function handleAuthVerify(request, env, ctx, deps = {}) {
   const token = read.body.token;
   if (typeof token !== 'string' || !TOKEN_SHAPE.test(token)) return refuse('invalid_link', 400);
   try {
-    const claimed = await env.DB.prepare(
-      'UPDATE login_tokens SET used_at = ? WHERE token_hash = ? AND used_at IS NULL AND expires_at > ? RETURNING account_id'
-    ).bind(now, await hashToken(env, token), now).first();
-    if (!claimed) return refuse('invalid_link', 400);
-
+    const tokenHash = await hashToken(env, token);
     const sessionId = randomToken();
     const ttlMs = sessionTtlDays(env) * DAY_MS;
-    const session = await env.DB.prepare(
-      `INSERT INTO sessions (id_hash, account_id, created_at, expires_at) SELECT ?, id, ?, ? FROM accounts WHERE id = ? AND status IN (${READ_STATUSES.map(() => '?').join(', ')}) RETURNING account_id`
-    ).bind(await hashToken(env, sessionId), now, now + ttlMs, claimed.account_id, ...READ_STATUSES).first();
-    if (!session) return refuse('invalid_link', 400);
+    const [inserted] = await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO sessions (id_hash, account_id, created_at, expires_at) SELECT ?, a.id, ?, ? FROM login_tokens t JOIN accounts a ON a.id = t.account_id WHERE t.token_hash = ? AND t.used_at IS NULL AND t.expires_at > ? AND a.status IN (${READ_STATUSES.map(() => '?').join(', ')}) RETURNING account_id`
+      ).bind(await hashToken(env, sessionId), now, now + ttlMs, tokenHash, now, ...READ_STATUSES),
+      env.DB.prepare(
+        'UPDATE login_tokens SET used_at = ? WHERE token_hash = ? AND used_at IS NULL AND expires_at > ? RETURNING account_id'
+      ).bind(now, tokenHash, now),
+    ]);
+    if (!(inserted && inserted.results && inserted.results.length)) return refuse('invalid_link', 400);
     return jsonResponse({ ok: true }, 200, { 'Set-Cookie': sessionCookie(sessionId, Math.floor(ttlMs / 1000)) });
   } catch (e) {
     console.error('login_verify_failed', errorCode(e));

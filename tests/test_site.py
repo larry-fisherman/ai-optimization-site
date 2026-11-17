@@ -707,6 +707,99 @@ class Dashboard(unittest.TestCase):
                 self.assertEqual(re.findall(r'<main\b[^>]*\sdata-app="([^"]+)"', src), [app])
 
 
+    def app_sources(self):
+        files = sorted(glob.glob(os.path.join(ROOT, 'js', 'app', '*.js')))
+        self.assertTrue(files)
+        return [(os.path.relpath(f, ROOT), read(os.path.relpath(f, ROOT))) for f in files]
+
+    @staticmethod
+    def code_only(src):
+        # The source with its comments removed: /* ... */ blocks, whole-line // comments and trailing // comments
+        # (a // that starts the line or follows whitespace; the // inside 'https://...' follows a colon and stays).
+        # The checks below are about what the code does, and the comments describe the #t= link and api() in prose.
+        src = re.sub(r'/\*.*?\*/', '', src, flags=re.S)
+        return '\n'.join(re.sub(r'(?:^|\s)//.*$', '', line) for line in src.splitlines())
+
+    def test_app_code_never_inserts_html_or_evaluates_text(self):
+        banned = ('innerHTML', 'insertAdjacentHTML', 'outerHTML', 'document.write', 'eval(', 'new Function', "setAttribute('style'",
+                  'setAttribute("style"')
+        for name, src in self.app_sources():
+            for word in banned:
+                with self.subTest(file=name, word=word):
+                    self.assertNotIn(word, src)
+
+    def test_sign_in_token_lives_only_in_the_holder(self):
+        login, token = self.code_only(read('js/app/login.js')), read('js/app/token.js')
+        # login.js gets the token from the holder and never reads the address itself (its comments may describe
+        # the #t= link; its code may not touch it).
+        self.assertIn("import { linkArrived, takeLinkToken } from './token.js';", login)
+        for word in ('location.hash', 'location.href', '#t=', 'document.URL', 'URLSearchParams', 'new URL('):
+            with self.subTest(word=word):
+                self.assertNotIn(word, login)
+        # Outside the holder, no app file's code reads the address or the #t= fragment at all.
+        for name, src in self.app_sources():
+            if name.endswith('token.js'):
+                continue
+            for word in ('location.hash', 'location.href', 'location.search', '#t=', 'document.URL'):
+                with self.subTest(file=name, word=word):
+                    self.assertNotIn(word, self.code_only(src))
+        # No app file puts anything in storage, a cookie or a DOM attribute.
+        for name, src in self.app_sources():
+            for word in ('localStorage', 'sessionStorage', 'indexedDB', 'document.cookie', 'setAttribute(', '.dataset.', 'pushState'):
+                if word == '.dataset.' and name.endswith('boot.js'):
+                    self.assertEqual(src.count('.dataset.'), src.count('root.dataset.app'), name)  # reading data-app only
+                    continue
+                with self.subTest(file=name, word=word):
+                    self.assertNotIn(word, src)
+        # Every request goes to a fixed path written as a plain string: no URL is ever built from a value.
+        # (Comments are left out: boot.js's comment "api() sends the browser to /login" is prose, not a call.)
+        for name, src in self.app_sources():
+            if name.endswith('api.js'):
+                continue
+            src = self.code_only(src)
+            calls = re.findall(r'\bapi\(([^,)]*)', src)
+            self.assertTrue(calls or name.endswith('token.js'), name)
+            for first in calls:
+                with self.subTest(file=name, call=first):
+                    self.assertRegex(first.strip(), r"^'/api/[a-z/-]+'$")
+            self.assertNotIn('fetch(', src, name)
+            for nav in re.findall(r'location\.(?:assign|replace)\(([^)]*)\)', src):
+                self.assertRegex(nav, r"^'/[a-z]+'$", name)
+        self.assertEqual(re.findall(r'fetch\(([^,)]*)', read('js/app/api.js')), ['path'])
+        # The token is posted in a JSON body, on a click, and only to the verify endpoint.
+        self.assertEqual(len(re.findall(r'\btoken\b(?=\s*})', login)), 1)
+        self.assertIn("api('/api/auth/verify', { method: 'POST', body: { token } })", login)
+        click = login.index("finishBtn.addEventListener('click'")
+        self.assertGreater(login.index("api('/api/auth/verify'"), click)
+        self.assertEqual(login.count("api('/api/auth/verify'"), 1)
+        # After a 200 from verify the page checks the session took before it leaves.
+        self.assertGreater(login.index("api('/api/auth/me', { stayOn401: true })"), login.index("api('/api/auth/verify'"))
+        self.assertGreater(login.index("window.location.replace('/dashboard')"), login.index("api('/api/auth/me'"))
+        # The holder removes the fragment with replaceState and only on the sign-in page.
+        self.assertIn("history.replaceState(null, '', window.location.pathname + window.location.search);", token)
+        self.assertIn("""document.querySelector('[data-app="login"]')""", token)
+        self.assertLess(token.index('history.replaceState'), token.index('held.token ='))
+
+    def test_main_clears_the_fragment_before_analytics_or_any_dynamic_import(self):
+        main = read('js/main.js')
+        first_import = re.search(r"^import .*$", main, re.M).group(0)
+        self.assertEqual(first_import, "import { captureLinkToken } from './app/token.js';")
+        code = '\n'.join(l for l in main.splitlines() if not l.lstrip().startswith('//'))
+        clear = code.index('captureLinkToken();')
+        self.assertLess(clear, code.index('import('))
+        self.assertLess(clear, code.index('analytics'))
+        for line in code[:clear].splitlines():
+            self.assertTrue(not line.strip() or line.startswith('import '), line)
+
+    def test_finish_block_is_hidden_until_a_link_arrives(self):
+        src = read('login.html')
+        self.assertIn('<div data-login-finish hidden>', src)
+        block_ = re.search(r'<div data-login-finish hidden>.*?\n          </div>', src, re.S).group(0)
+        self.assertIn('<h2 class="page__h2">Finish signing in</h2>', block_)
+        self.assertIn('<button class="button button--pill" type="button" data-login-finish-button>Finish signing in</button>', block_)
+        self.assertNotIn('<form', block_)
+
+
 class Research(unittest.TestCase):
     def test_research_block(self):
         src = read('index.html')

@@ -400,19 +400,31 @@ test('request: rate limits per IP and per address, for any address, with only ha
   assert.deepEqual(await res.json(), { ok: false, error: 'rate_limited', message: 'Too many sign-in requests. Please try again in an hour.' });
   assert.equal((await requestLink(env, net, 'nobody-more@brand.test', { ip: '198.51.100.8' })).status, 200, 'another IP is not affected');
 
-  // Per address: the 6th request for one mailbox is refused from any IP, and "+tag" or Gmail dots do not get round it.
+  // Per address: after 5 requests in the hour for one mailbox, from any IP, nothing more is sent, and "+tag" or
+  // Gmail dots do not get round it. The answer stays the generic 200, byte for byte (headers included), so
+  // someone asking for links to a customer's address cannot change what the customer's own request sees.
+  const shape = async r => ({ status: r.status, headers: [...r.headers.entries()].sort(), body: await r.text() });
   const variants = ['owner@gmail.com', 'OWNER@gmail.com', 'o.wner@gmail.com', 'owner+a@gmail.com', 'owner@googlemail.com'];
   assert.equal(variants.length, LOGIN_EMAIL_LIMIT);
-  for (const [i, email] of variants.entries()) assert.equal((await requestLink(env, net, email, { ip: `192.0.2.${i + 1}` })).status, 200, email);
+  let normal;
+  for (const [i, email] of variants.entries()) normal = await shape(await requestLink(env, net, email, { ip: `192.0.2.${i + 1}` }));
+  assert.equal(normal.status, 200);
   const mailsBefore = net.mail.length;
-  res = await requestLink(env, net, 'owner@gmail.com', { ip: '192.0.2.99' });
-  assert.equal(res.status, 429);
-  assert.equal(net.mail.length, mailsBefore, 'a refused request sends nothing');
+  const tokensBefore = await count(env.DB, 'login_tokens');
+  const ctx = waiter();
+  res = await handleAuthRequest(post('/api/auth/request', { email: 'owner@gmail.com', turnstileToken: 'ok' }, { headers: { 'CF-Connecting-IP': '192.0.2.99' } }), env, ctx, { fetch: net.fetch, now: NOW });
+  assert.deepEqual(await shape(res), normal, 'over the address limit: the same answer as a normal request');
+  assert.equal(ctx.waits.length, 0, 'no background work is started');
+  await ctx.done();
+  assert.equal(net.mail.length, mailsBefore, 'no email');
+  assert.equal(await count(env.DB, 'login_tokens'), tokensBefore, 'no token');
   // An address with no account is limited the same way, so the limit says nothing about accounts.
   for (let i = 0; i < LOGIN_EMAIL_LIMIT; i++) assert.equal((await requestLink(env, net, 'ghost@brand.test', { ip: `192.0.2.${i + 101}` })).status, 200);
-  assert.equal((await requestLink(env, net, 'ghost@brand.test', { ip: '192.0.2.200' })).status, 429);
-  // The next hour starts again.
+  assert.deepEqual(await shape(await requestLink(env, net, 'ghost@brand.test', { ip: '192.0.2.200' })), normal);
+  // The next hour starts again: the account's address gets its email.
+  const nextHour = net.mail.length;
   assert.equal((await requestLink(env, net, 'owner@gmail.com', { ip: '192.0.2.99', now: NOW + 60 * MIN })).status, 200);
+  assert.equal(net.mail.length, nextHour + 1);
 
   const keys = (await rows(env.DB, 'SELECT key FROM rate_limits')).map(r => r.key);
   assert.ok(keys.length > 0);
@@ -454,7 +466,7 @@ test('nothing logged holds a token, a session id or an address', async () => {
 
 // --- POST /api/auth/verify, POST /api/auth/logout, GET /api/auth/me (step 4) ---
 
-test('verify: a fresh link signs in once, sets the cookie and stores only the session’s hash; 2 D1 calls', async () => {
+test('verify: a fresh link signs in once, sets the cookie and stores only the session’s hash; 1 D1 call', async () => {
   const env = makeEnv();
   const net = makeNet();
   const id = await addAccount(env.DB);
@@ -463,7 +475,7 @@ test('verify: a fresh link signs in once, sets the cookie and stores only the se
 
   const counted = countD1(env.DB);
   const res = await handleAuthVerify(post('/api/auth/verify', { token }), { ...env, DB: counted }, {}, { now: NOW + MIN });
-  assert.equal(counted.counter.calls, 2);
+  assert.equal(counted.counter.calls, 1, 'the session insert and the claim in one db.batch');
   assert.equal(res.status, 200);
   assert.deepEqual(await res.json(), { ok: true });
   assert.equal(res.headers.get('cache-control'), 'no-store');
@@ -506,7 +518,7 @@ test('verify: expired, tampered, unknown and malformed tokens all answer the sam
   assert.equal((await verify(env, token, NOW + 15 * MIN - 1)).status, 200);
 });
 
-test('verify: single use under concurrency, decided by one UPDATE', async () => {
+test('verify: single use under concurrency, decided inside one batch', async () => {
   const env = makeEnv();
   const id = await addAccount(env.DB);
   const token = await createLoginToken(env, id, 15, NOW);
@@ -521,6 +533,30 @@ test('verify: single use under concurrency, decided by one UPDATE', async () => 
   const run = () => env.DB.prepare('UPDATE login_tokens SET used_at = ? WHERE token_hash = ? AND used_at IS NULL AND expires_at > ? RETURNING account_id').bind(NOW, hash, NOW).first();
   assert.deepEqual(await run(), { account_id: id });
   assert.equal(await run(), null);
+});
+
+test('verify: a failed session insert rolls the claim back, so the link still works', async () => {
+  const env = makeEnv();
+  const id = await addAccount(env.DB);
+  const token = await createLoginToken(env, id, 15, NOW);
+  // The sessions table refuses the next insert, as a D1 error part way through the batch would.
+  env.DB.sqlite.exec("CREATE TRIGGER refuse_session BEFORE INSERT ON sessions BEGIN SELECT RAISE(ABORT, 'D1_ERROR: refused'); END");
+  const realError = console.error;
+  const logged = [];
+  console.error = (...args) => logged.push(args.join(' '));
+  let res;
+  try {
+    res = await verify(env, token);
+  } finally {
+    console.error = realError;
+  }
+  assert.equal(res.status, 500);
+  assert.deepEqual(logged, ['login_verify_failed D1_ERROR']);
+  assert.equal(await env.DB.prepare('SELECT used_at FROM login_tokens').first('used_at'), null, 'the claim was rolled back');
+  assert.equal(await count(env.DB, 'sessions'), 0);
+  env.DB.sqlite.exec('DROP TRIGGER refuse_session');
+  assert.equal((await verify(env, token, NOW + MIN)).status, 200, 'the same link then signs in');
+  assert.equal(await env.DB.prepare('SELECT used_at FROM login_tokens').first('used_at'), NOW + MIN);
 });
 
 test('verify: 503 without the secret, 403 without the site’s Origin, and no session for an account that can no longer read', async () => {

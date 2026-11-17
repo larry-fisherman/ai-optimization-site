@@ -1,0 +1,368 @@
+// The dashboard read API (worker/lib/dashboard.js) through the real router: sessions, account scoping on every
+// id parameter, the response shapes, plan engine order and the D1 call budget. In-memory SQLite with the real
+// migrations; fake secrets only.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createD1 } from './_d1.mjs';
+import { countD1 } from './_queue.mjs';
+import worker from '../index.js';
+import { createLoginToken, handleAuthVerify } from '../lib/auth.js';
+import { scope, TOP_OTHER_NAMES, MAX_WINDOW_DAYS } from '../lib/dashboard.js';
+
+const SITE = 'https://site.test';
+const FROM = '2026-11-01';
+const TO = '2026-11-30';
+const ENV = {
+  ENGINES_STARTER: 'anthropic,openai,gemini',
+  ENGINES_GROWTH: 'anthropic,openai,perplexity,gemini',
+  ENGINES_PRO: 'anthropic,openai,perplexity,gemini',
+  SESSION_SECRET: 'fake-session-secret', SESSION_TTL_DAYS: '30',
+};
+const ENGINE_LIST = {
+  starter: [
+    { id: 'anthropic', label: 'Claude', shortLabel: 'Claude' },
+    { id: 'openai', label: 'ChatGPT (via API)', shortLabel: 'ChatGPT' },
+    { id: 'gemini', label: 'Gemini', shortLabel: 'Gemini' },
+  ],
+};
+ENGINE_LIST.growth = [ENGINE_LIST.starter[0], ENGINE_LIST.starter[1], { id: 'perplexity', label: 'Perplexity', shortLabel: 'Perplexity' }, ENGINE_LIST.starter[2]];
+
+const run = (db, sql, ...args) => db.prepare(sql).bind(...args).run();
+const one = (db, sql, ...args) => db.prepare(sql).bind(...args).first();
+
+async function addAccount(db, { email, tier = 'starter', status = 'active', setupAt = 1 }) {
+  return (await one(db, 'INSERT INTO accounts (customer_id, email, normalised_email, tier, status, setup_at, created_at, updated_at) VALUES (NULL, ?, ?, ?, ?, ?, 1, 1) RETURNING id',
+    email, email, tier, status, setupAt)).id;
+}
+async function addBrand(db, accountId, name, { active = 1 } = {}) {
+  return (await one(db, "INSERT INTO brands (account_id, name, domain, aliases_json, active, created_at) VALUES (?, ?, ?, '[]', ?, 1) RETURNING id",
+    accountId, name, `${name.toLowerCase().replace(/\W+/g, '')}.example`, active)).id;
+}
+async function addPrompt(db, accountId, brandId, kind, text, active = 1) {
+  return (await one(db, 'INSERT INTO prompts (account_id, brand_id, kind, text, active, created_at) VALUES (?, ?, ?, ?, ?, 1) RETURNING id', accountId, brandId, kind, text, active)).id;
+}
+// One check row with its mentions and rollup, as the pipeline stores them.
+async function addCheck(db, { account, brand, prompt, kind, engine, day, status = 'ok', error = null, answer = 'An answer.', positive = 0, names = [], at }) {
+  const category = kind === 'category';
+  const ok = status === 'ok';
+  const id = (await one(db, `INSERT INTO checks (account_id, brand_id, prompt_id, engine, run_date, model, status, error, answer, named, recognised, latency_ms, cost_micros, created_at)
+    VALUES (?, ?, ?, ?, ?, 'model-x', ?, ?, ?, ?, ?, 10, 5, ?) RETURNING id`,
+  account, brand, prompt, engine, day, status, error, ok ? answer : null, ok && category ? positive : null, ok && !category ? positive : null,
+  at ?? Date.parse(`${day}T06:00:00Z`))).id;
+  for (const [name, tracked] of names) await run(db, 'INSERT INTO mentions (check_id, brand_id, run_date, name, tracked) VALUES (?, ?, ?, ?, ?)', id, brand, day, name, tracked ? 1 : 0);
+  await run(db, `INSERT INTO daily_rollups (brand_id, engine, day, category_checks, named, brand_checks, recognised, failed, skipped) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(brand_id, engine, day) DO UPDATE SET category_checks = category_checks + excluded.category_checks, named = named + excluded.named,
+    brand_checks = brand_checks + excluded.brand_checks, recognised = recognised + excluded.recognised, failed = failed + excluded.failed, skipped = skipped + excluded.skipped`,
+  brand, engine, day, ok && category ? 1 : 0, ok && category ? positive : 0, ok && !category ? 1 : 0, ok && !category ? positive : 0,
+  status === 'failed' ? 1 : 0, status === 'skipped' ? 1 : 0);
+  return id;
+}
+async function signIn(env, accountId) {
+  const now = Date.now();
+  const res = await handleAuthVerify(new Request(`${SITE}/api/auth/verify`, {
+    method: 'POST', headers: { Origin: SITE, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token: await createLoginToken(env, accountId, 15, now) }),
+  }), env, {}, { now });
+  assert.equal(res.status, 200);
+  return res.headers.get('Set-Cookie').split(';')[0];
+}
+const get = (env, path, cookie, method = 'GET') => worker.fetch(new Request(SITE + path, {
+  method, headers: { ...(cookie ? { Cookie: cookie } : {}), ...(method === 'POST' ? { Origin: SITE } : {}) },
+}), env, {});
+// A request through the router with every D1 call counted (the session lookup included).
+async function counted(env, path, cookie) {
+  const db = countD1(env.DB);
+  const res = await get({ ...env, DB: db }, path, cookie);
+  return { res, calls: db.counter.calls, body: await res.json() };
+}
+
+// Two accounts. A (Starter) has two brands, B (Growth) one. Checks on three days for A's first brand.
+async function world() {
+  const env = { ...ENV, DB: createD1() };
+  const db = env.DB;
+  const a = await addAccount(db, { email: 'a@brand.test' });
+  const brandA = await addBrand(db, a, 'Sample Ledger Co');
+  const brandA2 = await addBrand(db, a, 'Second Ledger');
+  const oldBrand = await addBrand(db, a, 'Old Ledger', { active: 0 });
+  const p1 = await addPrompt(db, a, brandA, 'category', 'Which bookkeepers would you recommend in Anytown?');
+  const p2 = await addPrompt(db, a, brandA, 'brand', 'What do you know about Sample Ledger Co?');
+  const off = await addPrompt(db, a, brandA, 'category', 'An old question', 0);
+  const p3 = await addPrompt(db, a, brandA2, 'category', 'Who does payroll in Anytown?');
+  await run(db, "INSERT INTO competitors (brand_id, name, aliases_json, created_at) VALUES (?, 'Example Books', '[]', 1)", brandA);
+  const b = await addAccount(db, { email: 'b@brand.test', tier: 'growth' });
+  const brandB = await addBrand(db, b, 'Other Firm');
+  const pB = await addPrompt(db, b, brandB, 'category', 'Secret question of account B');
+  const ids = { a, b, brandA, brandA2, oldBrand, brandB, p1, p2, p3, off, pB };
+
+  const base = { account: a, brand: brandA };
+  // 2026-11-10: p1 named by Claude (with two other names), not by ChatGPT; Gemini failed. p2 recognised by Claude.
+  ids.c1 = await addCheck(db, { ...base, prompt: p1, kind: 'category', engine: 'anthropic', day: '2026-11-10', positive: 1, names: [['Example Books', true], ['Harbour Lane', false]] });
+  await addCheck(db, { ...base, prompt: p1, kind: 'category', engine: 'openai', day: '2026-11-10', positive: 0, names: [['Harbour Lane', false]] });
+  await addCheck(db, { ...base, prompt: p1, kind: 'category', engine: 'gemini', day: '2026-11-10', status: 'failed', error: 'gemini_500' });
+  await addCheck(db, { ...base, prompt: p2, kind: 'brand', engine: 'anthropic', day: '2026-11-10', positive: 1 });
+  // 2026-11-11: p1 on Claude skipped by the cost cap; Gemini skipped as unconfigured.
+  await addCheck(db, { ...base, prompt: p1, kind: 'category', engine: 'anthropic', day: '2026-11-11', status: 'skipped', error: 'cost_cap' });
+  await addCheck(db, { ...base, prompt: p1, kind: 'category', engine: 'gemini', day: '2026-11-11', status: 'skipped', error: 'unconfigured' });
+  // 2026-11-12: p1 not named by Claude (a long answer), named by Gemini.
+  await addCheck(db, { ...base, prompt: p1, kind: 'category', engine: 'anthropic', day: '2026-11-12', positive: 0, answer: 'x'.repeat(5000), at: Date.UTC(2026, 10, 12, 6, 7, 8) });
+  await addCheck(db, { ...base, prompt: p1, kind: 'category', engine: 'gemini', day: '2026-11-12', positive: 1, names: [['Harbour Lane', false]], at: Date.UTC(2026, 10, 12, 6, 5, 0) });
+  // Account B's data, which A must never see.
+  await addCheck(db, { account: b, brand: brandB, prompt: pB, kind: 'category', engine: 'perplexity', day: '2026-11-10', positive: 1, answer: 'Account B secret answer', names: [['B Only Name', false]] });
+  return { env, ids };
+}
+
+test('scope: defaults to the 30 days ending today, caps the window at 24 months, refuses malformed values', () => {
+  const now = Date.UTC(2026, 10, 16, 12);
+  const at = qs => scope(new Request(`${SITE}/api/dashboard/overview${qs}`), {}, now);
+  assert.deepEqual(at(''), { brandId: null, from: '2026-10-18', to: '2026-11-16' });
+  assert.deepEqual(at('?to=2026-11-30&brand=7'), { brandId: 7, from: '2026-11-01', to: '2026-11-30' });
+  assert.deepEqual(at('?from=2020-01-01&to=2026-11-16'), { brandId: null, from: '2024-11-16', to: '2026-11-16' });
+  assert.equal(MAX_WINDOW_DAYS, 731);
+  for (const [qs, error] of [['?brand=0', 'invalid_brand'], ['?brand=1e3', 'invalid_brand'], ['?brand=-1', 'invalid_brand'], ['?brand=', 'invalid_brand'],
+    ['?from=2026-02-30', 'invalid_day'], ['?to=yesterday', 'invalid_day'], ['?from=2026-11-20&to=2026-11-10', 'invalid_range']]) {
+    assert.equal(at(qs).response.status, 400, qs);
+  }
+});
+
+test('both endpoints: 401 without a session, 405 on POST, and no CORS header', async () => {
+  const { env, ids } = await world();
+  const cookie = await signIn(env, ids.a);
+  for (const path of ['/api/dashboard/overview', '/api/dashboard/prompts']) {
+    const anon = await get(env, path);
+    assert.equal(anon.status, 401, path);
+    assert.deepEqual(await anon.json(), { error: 'unauthorized' });
+    const forged = await get(env, path, '__Host-legible_session=' + 'A'.repeat(43));
+    assert.equal(forged.status, 401);
+    const post = await get(env, path, cookie, 'POST');
+    assert.equal(post.status, 405, path);
+    assert.equal(post.headers.get('Allow'), 'GET');
+    const ok = await get(env, path, cookie);
+    assert.equal(ok.status, 200);
+    assert.equal(ok.headers.get('cache-control'), 'no-store');
+    assert.equal(ok.headers.get('Access-Control-Allow-Origin'), null);
+  }
+});
+
+test('overview: the shape, engines in plan order, counts from daily_rollups, other names, last check and cost cap; 3 D1 calls', async () => {
+  const { env, ids } = await world();
+  const cookie = await signIn(env, ids.a);
+  const { res, calls, body } = await counted(env, `/api/dashboard/overview?from=${FROM}&to=${TO}`, cookie);
+  assert.equal(res.status, 200);
+  assert.equal(calls, 3, 'the session, the account batch, the brand batch');
+  const zero = { categoryChecks: 0, named: 0, brandChecks: 0, recognised: 0, failed: 0, skipped: 0 };
+  assert.deepEqual(body, {
+    account: { email: 'a@brand.test', tier: 'starter', status: 'active' },
+    setup: true,
+    readOnly: false,
+    costCapped: true,
+    lastCheckAt: '2026-11-12T06:07:08.000Z',
+    window: { from: FROM, to: TO },
+    brand: ids.brandA,
+    engines: ENGINE_LIST.starter,
+    limits: { promptsUsed: 3, promptsAllowed: 50, brandsUsed: 2, brandsAllowed: 1 },
+    brands: [
+      { id: ids.brandA, name: 'Sample Ledger Co', domain: 'sampleledgerco.example', competitors: ['Example Books'], prompts: [
+        { id: ids.p1, kind: 'category', text: 'Which bookkeepers would you recommend in Anytown?' },
+        { id: ids.p2, kind: 'brand', text: 'What do you know about Sample Ledger Co?' },
+      ] },
+      { id: ids.brandA2, name: 'Second Ledger', domain: 'secondledger.example', competitors: [], prompts: [{ id: ids.p3, kind: 'category', text: 'Who does payroll in Anytown?' }] },
+    ],
+    daily: [
+      { day: '2026-11-10', engine: 'anthropic', ...zero, categoryChecks: 1, named: 1, brandChecks: 1, recognised: 1 },
+      { day: '2026-11-10', engine: 'openai', ...zero, categoryChecks: 1 },
+      { day: '2026-11-10', engine: 'gemini', ...zero, failed: 1 },
+      { day: '2026-11-11', engine: 'anthropic', ...zero, skipped: 1 },
+      { day: '2026-11-11', engine: 'gemini', ...zero, skipped: 1 },
+      { day: '2026-11-12', engine: 'anthropic', ...zero, categoryChecks: 1 },
+      { day: '2026-11-12', engine: 'gemini', ...zero, categoryChecks: 1, named: 1 },
+    ],
+    totals: [
+      { engine: 'anthropic', ...zero, categoryChecks: 2, named: 1, brandChecks: 1, recognised: 1, skipped: 1 },
+      { engine: 'openai', ...zero, categoryChecks: 1 },
+      { engine: 'gemini', ...zero, categoryChecks: 1, named: 1, failed: 1, skipped: 1 },
+    ],
+    otherNames: [{ name: 'Harbour Lane', count: 3, tracked: false }, { name: 'Example Books', count: 1, tracked: true }],
+  });
+  assert.ok(!JSON.stringify(body).includes('Account B') && !JSON.stringify(body).includes('B Only Name'), 'nothing of account B');
+
+  // A window without the cost-cap day: costCapped is false (the unconfigured skip on the 11th is not a cost cap).
+  const later = (await counted(env, `/api/dashboard/overview?from=2026-11-12&to=${TO}`, cookie)).body;
+  assert.equal(later.costCapped, false);
+  assert.deepEqual(later.otherNames, [{ name: 'Harbour Lane', count: 1, tracked: false }]);
+  await run(env.DB, "UPDATE checks SET error = 'unconfigured' WHERE error = 'cost_cap'");
+  assert.equal((await counted(env, `/api/dashboard/overview?from=${FROM}&to=${TO}`, cookie)).body.costCapped, false);
+
+  // The second brand: no checks yet.
+  const second = (await counted(env, `/api/dashboard/overview?brand=${ids.brandA2}&from=${FROM}&to=${TO}`, cookie)).body;
+  assert.equal(second.brand, ids.brandA2);
+  assert.deepEqual([second.daily, second.otherNames, second.lastCheckAt, second.costCapped], [[], [], null, false]);
+  assert.deepEqual(second.totals.map(t => t.engine), ['anthropic', 'openai', 'gemini']);
+});
+
+test('overview: the 15 most frequent other names, counted in SQL', async () => {
+  const { env, ids } = await world();
+  for (let i = 0; i < 20; i++) {
+    const names = Array.from({ length: i + 1 }, (_, k) => [`Firm ${String(k).padStart(2, '0')}`, false]);
+    await addCheck(env.DB, { account: ids.a, brand: ids.brandA, prompt: ids.p1, kind: 'category', engine: 'openai', day: `2026-11-${String(i + 13).padStart(2, '0')}`, names });
+  }
+  const body = (await counted(env, `/api/dashboard/overview?from=${FROM}&to=${TO}`, await signIn(env, ids.a))).body;
+  assert.equal(body.otherNames.length, TOP_OTHER_NAMES);
+  assert.deepEqual(body.otherNames.slice(0, 3), [{ name: 'Firm 00', count: 20, tracked: false }, { name: 'Firm 01', count: 19, tracked: false }, { name: 'Firm 02', count: 18, tracked: false }]);
+  assert.deepEqual(body.otherNames.at(-1), { name: 'Firm 14', count: 6, tracked: false });
+});
+
+test('overview: an account not set up yet, with no brands: setup false, empty lists, 2 D1 calls', async () => {
+  const env = { ...ENV, DB: createD1() };
+  const id = await addAccount(env.DB, { email: 'new@brand.test', tier: 'growth', setupAt: null });
+  const { res, calls, body } = await counted(env, '/api/dashboard/overview', await signIn(env, id));
+  assert.equal(res.status, 200);
+  assert.equal(calls, 2);
+  assert.equal(body.setup, false);
+  assert.equal(body.brand, null);
+  assert.deepEqual(body.engines, ENGINE_LIST.growth);
+  assert.deepEqual(body.limits, { promptsUsed: 0, promptsAllowed: 125, brandsUsed: 0, brandsAllowed: 3 });
+  assert.deepEqual([body.brands, body.daily, body.totals, body.otherNames, body.lastCheckAt, body.costCapped], [[], [], [], [], null, false]);
+});
+
+test('a read-only account (canceled) still reads, with readOnly true; an incomplete one cannot', async () => {
+  const { env, ids } = await world();
+  const cookie = await signIn(env, ids.a);
+  await run(env.DB, "UPDATE accounts SET status = 'canceled', inactive_since = 5 WHERE id = ?", ids.a);
+  const over = await counted(env, `/api/dashboard/overview?from=${FROM}&to=${TO}`, cookie);
+  assert.equal(over.res.status, 200);
+  assert.equal(over.body.readOnly, true);
+  assert.equal(over.body.account.status, 'canceled');
+  assert.equal(over.body.totals[0].categoryChecks, 2);
+  assert.equal((await counted(env, `/api/dashboard/prompts?from=${FROM}&to=${TO}`, cookie)).res.status, 200);
+  assert.equal((await counted(env, `/api/dashboard/prompts?prompt=${ids.p1}&day=2026-11-10`, cookie)).res.status, 200);
+  await run(env.DB, "UPDATE accounts SET status = 'incomplete_expired' WHERE id = ?", ids.a);
+  assert.equal((await get(env, '/api/dashboard/overview', cookie)).status, 401);
+});
+
+test('prompts: one row per prompt and engine in plan order, counted in SQL; 3 D1 calls', async () => {
+  const { env, ids } = await world();
+  const cookie = await signIn(env, ids.a);
+  const { res, calls, body } = await counted(env, `/api/dashboard/prompts?from=${FROM}&to=${TO}`, cookie);
+  assert.equal(res.status, 200);
+  assert.equal(calls, 3);
+  const none = { checked: 0, positive: 0, failed: 0, skipped: 0, latest: null };
+  assert.deepEqual(body, {
+    window: { from: FROM, to: TO },
+    brand: ids.brandA,
+    engines: ENGINE_LIST.starter,
+    prompts: [
+      { id: ids.p1, kind: 'category', text: 'Which bookkeepers would you recommend in Anytown?' },
+      { id: ids.p2, kind: 'brand', text: 'What do you know about Sample Ledger Co?' },
+    ],
+    rows: [
+      { promptId: ids.p1, engine: 'anthropic', checked: 2, positive: 1, failed: 0, skipped: 1, latest: { day: '2026-11-12', positive: false } },
+      { promptId: ids.p1, engine: 'openai', ...none, checked: 1, latest: { day: '2026-11-10', positive: false } },
+      { promptId: ids.p1, engine: 'gemini', ...none, checked: 1, positive: 1, failed: 1, skipped: 1, latest: { day: '2026-11-12', positive: true } },
+      { promptId: ids.p2, engine: 'anthropic', ...none, checked: 1, positive: 1, latest: { day: '2026-11-10', positive: true } },
+      { promptId: ids.p2, engine: 'openai', ...none },
+      { promptId: ids.p2, engine: 'gemini', ...none },
+    ],
+  });
+  // A narrower window counts only its days.
+  const one = (await counted(env, `/api/dashboard/prompts?from=2026-11-12&to=2026-11-12`, cookie)).body;
+  assert.deepEqual(one.rows[0], { promptId: ids.p1, engine: 'anthropic', checked: 1, positive: 0, failed: 0, skipped: 0, latest: { day: '2026-11-12', positive: false } });
+  // The second brand.
+  const second = (await counted(env, `/api/dashboard/prompts?brand=${ids.brandA2}`, cookie)).body;
+  assert.deepEqual(second.rows.map(r => [r.promptId, r.engine, r.checked]), [[ids.p3, 'anthropic', 0], [ids.p3, 'openai', 0], [ids.p3, 'gemini', 0]]);
+});
+
+test('prompts drill-down: a day’s answers and other names per engine, plan order, plain strings cut to 4,000; 2 D1 calls', async () => {
+  const { env, ids } = await world();
+  const cookie = await signIn(env, ids.a);
+  const { res, calls, body } = await counted(env, `/api/dashboard/prompts?prompt=${ids.p1}&day=2026-11-10`, cookie);
+  assert.equal(res.status, 200);
+  assert.equal(calls, 2);
+  assert.deepEqual(body, {
+    prompt: { id: ids.p1, brand: ids.brandA, kind: 'category', text: 'Which bookkeepers would you recommend in Anytown?' },
+    day: '2026-11-10',
+    engines: ENGINE_LIST.starter,
+    answers: [
+      { engine: 'anthropic', status: 'ok', error: null, answer: 'An answer.', named: true, recognised: null, model: 'model-x',
+        otherNames: [{ name: 'Example Books', tracked: true }, { name: 'Harbour Lane', tracked: false }] },
+      { engine: 'openai', status: 'ok', error: null, answer: 'An answer.', named: false, recognised: null, model: 'model-x', otherNames: [{ name: 'Harbour Lane', tracked: false }] },
+      { engine: 'gemini', status: 'failed', error: 'gemini_500', answer: null, named: null, recognised: null, model: 'model-x', otherNames: [] },
+    ],
+  });
+  const long = (await counted(env, `/api/dashboard/prompts?prompt=${ids.p1}&day=2026-11-12`, cookie)).body;
+  assert.equal(long.answers[0].answer, 'x'.repeat(4000));
+  assert.equal(typeof long.answers[0].answer, 'string');
+  // A day with no checks: one empty entry per engine.
+  const empty = (await counted(env, `/api/dashboard/prompts?prompt=${ids.p2}&day=2026-11-20`, cookie)).body;
+  assert.deepEqual(empty.answers.map(a => [a.engine, a.status, a.answer]), [['anthropic', null, null], ['openai', null, null], ['gemini', null, null]]);
+  // The brand prompt's recognised result. A deactivated prompt of the account is still the account's.
+  const brandPrompt = (await counted(env, `/api/dashboard/prompts?prompt=${ids.p2}&day=2026-11-10`, cookie)).body;
+  assert.deepEqual([brandPrompt.answers[0].named, brandPrompt.answers[0].recognised], [null, true]);
+  assert.equal((await get(env, `/api/dashboard/prompts?prompt=${ids.off}&day=2026-11-10`, cookie)).status, 200);
+  // Malformed values.
+  for (const qs of ['?prompt=x&day=2026-11-10', `?prompt=${ids.p1}`, `?day=2026-11-10`, `?prompt=${ids.p1}&day=2026-11-31`]) {
+    assert.equal((await get(env, `/api/dashboard/prompts${qs}`, cookie)).status, 400, qs);
+  }
+});
+
+test('cross-account: every id parameter of another account answers 404 and reveals nothing; no account id is read from the client', async () => {
+  const { env, ids } = await world();
+  const cookieA = await signIn(env, ids.a);
+  const cookieB = await signIn(env, ids.b);
+  const notFound = async (path, cookie) => {
+    const res = await get(env, path, cookie);
+    assert.equal(res.status, 404, path);
+    assert.deepEqual(await res.json(), { error: 'not_found' });
+  };
+  // A reads with B's brand and B's prompt, and B with A's.
+  await notFound(`/api/dashboard/overview?brand=${ids.brandB}`, cookieA);
+  await notFound(`/api/dashboard/prompts?brand=${ids.brandB}`, cookieA);
+  await notFound(`/api/dashboard/prompts?prompt=${ids.pB}&day=2026-11-10`, cookieA);
+  await notFound(`/api/dashboard/overview?brand=${ids.brandA}`, cookieB);
+  await notFound(`/api/dashboard/prompts?brand=${ids.brandA}`, cookieB);
+  await notFound(`/api/dashboard/prompts?prompt=${ids.p1}&day=2026-11-10`, cookieB);
+  // A brand id that does not exist, and A's own deactivated brand, answer the same.
+  await notFound('/api/dashboard/overview?brand=999', cookieA);
+  await notFound(`/api/dashboard/prompts?brand=${ids.oldBrand}`, cookieA);
+  // A's own prompt with a brand that is not the prompt's: 404 too.
+  await notFound(`/api/dashboard/prompts?prompt=${ids.p1}&day=2026-11-10&brand=${ids.brandA2}`, cookieA);
+  await notFound(`/api/dashboard/prompts?prompt=${ids.p1}&day=2026-11-10&brand=${ids.brandB}`, cookieA);
+  assert.equal((await get(env, `/api/dashboard/prompts?prompt=${ids.p1}&day=2026-11-10&brand=${ids.brandA}`, cookieA)).status, 200);
+
+  // An account id in the query string is ignored: each session reads its own account.
+  for (const param of ['account', 'accountId', 'account_id']) {
+    const asA = await (await get(env, `/api/dashboard/overview?${param}=${ids.b}`, cookieA)).json();
+    assert.equal(asA.account.email, 'a@brand.test');
+    assert.equal(asA.brand, ids.brandA);
+    const asB = await (await get(env, `/api/dashboard/prompts?${param}=${ids.a}`, cookieB)).json();
+    assert.equal(asB.brand, ids.brandB);
+    assert.deepEqual(asB.prompts.map(p => p.id), [ids.pB]);
+  }
+  // B's own reads hold only B's data, with B's plan engines (Growth: Perplexity third).
+  const b = await (await get(env, `/api/dashboard/overview?from=${FROM}&to=${TO}`, cookieB)).json();
+  assert.deepEqual(b.engines, ENGINE_LIST.growth);
+  assert.deepEqual(b.brands.map(x => x.id), [ids.brandB]);
+  assert.deepEqual(b.otherNames, [{ name: 'B Only Name', count: 1, tracked: false }]);
+  assert.ok(!JSON.stringify(b).includes('Sample Ledger') && !JSON.stringify(b).includes('Harbour Lane'));
+  const day = await (await get(env, `/api/dashboard/prompts?prompt=${ids.pB}&day=2026-11-10`, cookieB)).json();
+  assert.deepEqual(day.answers.map(x => x.engine), ['anthropic', 'openai', 'perplexity', 'gemini']);
+  assert.equal(day.answers[2].answer, 'Account B secret answer');
+});
+
+test('a D1 failure answers JSON 500 with the code logged and nothing else', async () => {
+  const { env, ids } = await world();
+  const cookie = await signIn(env, ids.a);
+  const logged = [];
+  const realError = console.error;
+  console.error = (...args) => logged.push(args.join(' '));
+  try {
+    const broken = { ...env, DB: { ...env.DB, batch: () => Promise.reject(new Error('D1_ERROR: a@brand.test')), prepare: env.DB.prepare } };
+    for (const path of ['/api/dashboard/overview', `/api/dashboard/prompts?prompt=${ids.p1}&day=2026-11-10`]) {
+      const res = await get(broken, path, cookie);
+      assert.equal(res.status, 500);
+      assert.deepEqual(await res.json(), { error: 'server_error' });
+    }
+  } finally {
+    console.error = realError;
+  }
+  assert.deepEqual(logged, ['dashboard_overview_failed D1_ERROR', 'dashboard_prompt_day_failed D1_ERROR']);
+});

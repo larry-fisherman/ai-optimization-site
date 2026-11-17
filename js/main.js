@@ -1,4 +1,6 @@
 // Entry: each feature starts in isolation; one that throws falls back to no-JS.
+// token.js is imported first: on the sign-in page it removes a #t= sign-in token from the address at once.
+import { captureLinkToken } from './app/token.js';
 import { initLens } from './lens.js';
 import { initReveal, revealAll } from './reveal.js';
 import { initNav } from './nav.js';
@@ -7,6 +9,9 @@ import { initContact } from './contact.js';
 import { initAudit } from './audit.js';
 import { initHeroMedia } from './hero-media.js';
 import { initCheckout } from './checkout.js';
+
+// Before anything else runs (analytics and every dynamic import come later): no sign-in token in the address.
+captureLinkToken();
 
 const html = document.documentElement;
 const mq = matchMedia('(prefers-reduced-motion: reduce)');

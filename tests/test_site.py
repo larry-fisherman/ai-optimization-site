@@ -714,19 +714,109 @@ class Dashboard(unittest.TestCase):
 
     @staticmethod
     def code_only(src):
-        # The source with its comments removed: /* ... */ blocks, whole-line // comments and trailing // comments
-        # (a // that starts the line or follows whitespace; the // inside 'https://...' follows a colon and stays).
-        # The checks below are about what the code does, and the comments describe the #t= link and api() in prose.
-        src = re.sub(r'/\*.*?\*/', '', src, flags=re.S)
-        return '\n'.join(re.sub(r'(?:^|\s)//.*$', '', line) for line in src.splitlines())
+        # The source with its comments removed, and nothing else. The checks below are about what the code does,
+        # and the comments describe the #t= link and api() in prose. String-aware: a // or /* inside a '...', "..."
+        # or `...` string (template expressions included) or inside a regex literal is code and stays, so a string
+        # such as ' //' cannot hide the rest of its line from these checks. Line breaks are kept.
+        out, i, n = [], 0, len(src)
+        prev = ''  # the last significant character of code, to tell a regex literal from a division
+        while i < n:
+            c, nxt = src[i], src[i + 1] if i + 1 < n else ''
+            if c == '/' and nxt == '/':
+                while i < n and src[i] != '\n':
+                    i += 1
+                continue
+            if c == '/' and nxt == '*':
+                end = src.find('*/', i + 2)
+                end = n if end < 0 else end + 2
+                out.append('\n' * src.count('\n', i, end))
+                i = end
+                continue
+            if c in '\'"`':
+                j = i + 1
+                while j < n and src[j] != c:
+                    j += 2 if src[j] == '\\' else 1
+                out.append(src[i:j + 1])
+                i, prev = j + 1, c
+                continue
+            if c == '/' and (prev == '' or prev in '(,=:[!&|?{};+-*%<>~^'):
+                j, in_class = i + 1, False
+                while j < n and src[j] != '\n':
+                    if src[j] == '\\':
+                        j += 2
+                        continue
+                    if src[j] == '[':
+                        in_class = True
+                    elif src[j] == ']':
+                        in_class = False
+                    elif src[j] == '/' and not in_class:
+                        break
+                    j += 1
+                out.append(src[i:j + 1])
+                i, prev = j + 1, '/'
+                continue
+            out.append(c)
+            if not c.isspace():
+                prev = c
+            i += 1
+        return ''.join(out)
+
+    def test_code_only_keeps_strings_and_regexes(self):
+        # The comment stripper the checks rely on: comments go, strings and regex literals stay whole.
+        src = "const s = ' //'; el.setAttribute('onclick', x); // gone\nconst r = /\\/\\//; /* gone */ a('https://x')"
+        code = self.code_only(src)
+        self.assertIn("setAttribute('onclick', x)", code)
+        self.assertIn("' //'", code)
+        self.assertIn("a('https://x')", code)
+        self.assertNotIn('gone', code)
 
     def test_app_code_never_inserts_html_or_evaluates_text(self):
         banned = ('innerHTML', 'insertAdjacentHTML', 'outerHTML', 'document.write', 'eval(', 'new Function', "setAttribute('style'",
-                  'setAttribute("style"')
+                  'setAttribute("style"', '.style.', '.style =', 'cssText')
         for name, src in self.app_sources():
             for word in banned:
                 with self.subTest(file=name, word=word):
                     self.assertNotIn(word, src)
+
+    def test_app_pages_load_only_their_own_scripts(self):
+        # js/boot.js and js/main.js on both pages, plus Turnstile on the sign-in page; the dashboard code is loaded
+        # by main.js with a dynamic import, never by a script tag, and no page carries inline script.
+        expected = {'login.html': ['js/boot.js', 'js/main.js', 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'],
+                    'dashboard.html': ['js/boot.js', 'js/main.js']}
+        for p, srcs in expected.items():
+            src = read(p)
+            with self.subTest(page=p):
+                self.assertEqual(re.findall(r'<script\b[^>]*\ssrc="([^"]+)"', src), srcs)
+                self.assertEqual(len(re.findall(r'<script\b', src)), len(srcs))
+
+    def test_dashboard_css(self):
+        # Tokens only: no colour is defined outside css/tokens.css. Linked only from the two app pages.
+        css = read('css/dashboard.css')
+        self.assertNotRegex(css, r'#[0-9A-Fa-f]{3,8}\b')
+        self.assertNotRegex(css, r'(?i)\b(?:rgb|rgba|hsl|hsla)\(')
+        self.assertNotIn('@import', css)
+        for p in pages():
+            linked = '<link rel="stylesheet" href="css/dashboard.css">' in read(p)
+            with self.subTest(page=p):
+                self.assertEqual(linked, p in self.APP_PAGES)
+
+    def test_dashboard_page_copy(self):
+        # The fixed notes are static copy, so the Claims tests scan them: the D1a footnote under the grid, the
+        # note at the foot with the methodology link, the contact line for changes, the portal link from the footer.
+        src = read('dashboard.html')
+        self.assertIn('ChatGPT results come from OpenAI’s API, which can answer differently from the ChatGPT app.', src)
+        foot = re.search(r'<div class="dash__foot">(.*?)</div>', src, re.S).group(1)
+        self.assertIn('without live web search', foot)
+        self.assertIn('simple text checks', foot)
+        self.assertIn('href="/methodology#plans"', foot)
+        self.assertIn('email Legible at <a href="mailto:contact@legibletechnologies.com">', src)
+        # The cost-cap banner blames no one: the cap may be the account's monthly one or Legible's shared daily one.
+        self.assertIn('Some checks in this period were paused by a spending limit on our side. Your results for those checks are missing; Legible has been notified and will be in touch.', src)
+        self.assertIn('role="alert" data-app-error hidden', src)
+        self.assertEqual(src.count('role="status" aria-live="polite" data-section-state'), 3)
+        footer_portal = re.search(r'href="(https://billing\.stripe\.com/[^"]+)"', block(read('index.html'), 'footer')).group(1)
+        self.assertIn('<a class="button button--pill button--sm" href="%s" rel="noopener" data-app-portal>Manage subscription</a>' % footer_portal, src)
+        self.assertEqual(len(re.findall(r'<h1[\s>]', src)), 1)
 
     def test_sign_in_token_lives_only_in_the_holder(self):
         login, token = self.code_only(read('js/app/login.js')), read('js/app/token.js')
@@ -736,36 +826,108 @@ class Dashboard(unittest.TestCase):
         for word in ('location.hash', 'location.href', '#t=', 'document.URL', 'URLSearchParams', 'new URL('):
             with self.subTest(word=word):
                 self.assertNotIn(word, login)
-        # Outside the holder, no app file's code reads the address or the #t= fragment at all.
+        # Outside the holder, no app file's code reads the sign-in fragment or the whole address. This keeps the #t=
+        # token out of every file but token.js: the only part of the address another file may read is the query
+        # string, in views.js only (the dashboard's brand and range; see test_dashboard_address_holds_only_brand_and_range).
         for name, src in self.app_sources():
             if name.endswith('token.js'):
                 continue
-            for word in ('location.hash', 'location.href', 'location.search', '#t=', 'document.URL'):
+            code = self.code_only(src)
+            for word in ('location.hash', 'location.href', '#t=', 'document.URL'):
                 with self.subTest(file=name, word=word):
-                    self.assertNotIn(word, self.code_only(src))
-        # No app file puts anything in storage, a cookie or a DOM attribute.
+                    self.assertNotIn(word, code)
+            if not name.endswith('views.js'):
+                with self.subTest(file=name, word='location.search'):
+                    self.assertNotIn('location.search', code)
+        # No app file puts anything in storage or a cookie, or adds a history entry: the token cannot be kept
+        # anywhere that outlives the page.
         for name, src in self.app_sources():
-            for word in ('localStorage', 'sessionStorage', 'indexedDB', 'document.cookie', 'setAttribute(', '.dataset.', 'pushState'):
+            for word in ('localStorage', 'sessionStorage', 'indexedDB', 'document.cookie', '.dataset.', 'pushState'):
                 if word == '.dataset.' and name.endswith('boot.js'):
                     self.assertEqual(src.count('.dataset.'), src.count('root.dataset.app'), name)  # reading data-app only
                     continue
                 with self.subTest(file=name, word=word):
                     self.assertNotIn(word, src)
-        # Every request goes to a fixed path written as a plain string: no URL is ever built from a value.
-        # (Comments are left out: boot.js's comment "api() sends the browser to /login" is prose, not a call.)
+        # Attributes: only the chart (chart.js) and the dashboard views (views.js) set them, each by a literal name,
+        # and never one that styles the page, runs code or loads or links anything (style, on..., href, src,
+        # action, formaction, srcdoc). Links are set through the .href property, checked below.
+        unsafe = lambda attr: attr.lower() in ('style', 'src', 'action', 'formaction', 'srcdoc') or attr.lower().startswith('on') \
+            or attr.lower().endswith('href')
+        for name, src in self.app_sources():
+            code = self.code_only(src)
+            calls = re.findall(r'setAttribute(?:NS)?\(', code)
+            if not (name.endswith('chart.js') or name.endswith('views.js')):
+                with self.subTest(file=name, word='setAttribute'):
+                    self.assertEqual(calls, [])
+                continue
+            names = re.findall(r"setAttribute\(\s*'([^']*)'\s*,", code) + re.findall(r"setAttributeNS\(\s*[^,]+,\s*'([^']*)'\s*,", code)
+            with self.subTest(file=name, word='setAttribute names are literals'):
+                self.assertEqual(len(names), len(calls))
+            for attr in names:
+                with self.subTest(file=name, attribute=attr):
+                    self.assertFalse(unsafe(attr), attr)
+        # Links set from code go only to a fixed same-site path or the Stripe portal constant, and nothing sets a src.
+        footer_portal = re.search(r'href="(https://billing\.stripe\.com/[^"]+)"', block(read('index.html'), 'footer')).group(1)
+        for name, src in self.app_sources():
+            code = self.code_only(src)
+            with self.subTest(file=name, word='.src ='):
+                self.assertNotRegex(code, r'\.src\s*=[^=]')
+            # The other properties that load, link or run something are never written from code: not as a property,
+            # not with a bracket ('href' included), and no Object.assign onto anything (it could set them in bulk).
+            for pattern in (r'\.(?:srcdoc|action|formAction)\s*=[^=]',
+                            r"""\[\s*['"`](?:href|src|srcdoc|action|formAction)['"`]\s*\]\s*=[^=]""",
+                            r'Object\.assign\('):
+                with self.subTest(file=name, pattern=pattern):
+                    self.assertNotRegex(code, pattern)
+            for target in re.findall(r'\.href\s*=(?!=)\s*([^;\n]+)', code):
+                with self.subTest(file=name, href=target):
+                    self.assertRegex(target.strip(), r"^(?:'/[a-z0-9/#-]*'|STRIPE_PORTAL_URL)$")
+            for value in re.findall(r"STRIPE_PORTAL_URL\s*=\s*'([^']*)'", code):
+                self.assertEqual(value, footer_portal, name)
+        # The token never reaches an attribute or a URL: only login.js takes values from token.js, and in no app
+        # file but the holder does a variable named token, or a token.js export, appear in an attribute, a link, a
+        # history entry, a query string or a navigation.
+        for name, src in self.app_sources():
+            if name.endswith('token.js'):
+                continue
+            code = self.code_only(src)
+            if not name.endswith('login.js'):
+                with self.subTest(file=name, word='token.js import'):
+                    self.assertNotIn('token.js', code)
+            sinks = (re.findall(r'setAttribute(?:NS)?\(([^)]*)\)', code) + re.findall(r'\.href\s*=(?!=)\s*([^;\n]+)', code)
+                     + re.findall(r'replaceState\(([^)]*)\)', code) + re.findall(r'URLSearchParams\(([^)]*)\)', code)
+                     + re.findall(r'\.(?:set|append)\(([^)]*)\)', code) + re.findall(r'location\.(?:assign|replace)\(([^)]*)\)', code)
+                     + re.findall(r'query:\s*(\{[^}]*\}|[^,}]+)', code))
+            for sink in sinks:
+                with self.subTest(file=name, sink=sink):
+                    self.assertNotRegex(sink, r'\btoken\b|takeLinkToken|linkArrived|captureLinkToken|\bheld\b')
+        # Every request goes to a fixed path written as a plain string; values travel only in api()'s `query`
+        # option (encoded by api.js with URLSearchParams) or a JSON body, so no value can change which endpoint
+        # is called. fetch is called only from api.js. (Comments are left out: they describe calls in prose.)
+        no_api = ('token.js', 'chart.js', 'boot.js')  # the holder, the pure chart and the page starter make no requests
         for name, src in self.app_sources():
             if name.endswith('api.js'):
                 continue
             src = self.code_only(src)
             calls = re.findall(r'\bapi\(([^,)]*)', src)
-            self.assertTrue(calls or name.endswith('token.js'), name)
+            if name.endswith(no_api):
+                self.assertEqual(calls, [], name)
+            else:
+                self.assertTrue(calls, name)
             for first in calls:
                 with self.subTest(file=name, call=first):
                     self.assertRegex(first.strip(), r"^'/api/[a-z/-]+'$")
+            for query in re.findall(r'query:\s*([^\s])', src):
+                self.assertEqual(query, '{', name)  # an object literal, so the sink check above sees its values
             self.assertNotIn('fetch(', src, name)
             for nav in re.findall(r'location\.(?:assign|replace)\(([^)]*)\)', src):
                 self.assertRegex(nav, r"^'/[a-z]+'$", name)
-        self.assertEqual(re.findall(r'fetch\(([^,)]*)', read('js/app/api.js')), ['path'])
+        api_code = self.code_only(read('js/app/api.js'))
+        self.assertEqual(re.findall(r'fetch\(([^,)]*)', api_code), ['path'])
+        self.assertIn("'?' + new URLSearchParams(", api_code)
+        views = self.code_only(read('js/app/views.js'))
+        for path in ('/api/dashboard/overview', '/api/dashboard/prompts', '/api/auth/logout'):
+            self.assertIn("api('%s'" % path, views)
         # The token is posted in a JSON body, on a click, and only to the verify endpoint.
         self.assertEqual(len(re.findall(r'\btoken\b(?=\s*})', login)), 1)
         self.assertIn("api('/api/auth/verify', { method: 'POST', body: { token } })", login)
@@ -780,6 +942,38 @@ class Dashboard(unittest.TestCase):
         self.assertIn("""document.querySelector('[data-app="login"]')""", token)
         self.assertLess(token.index('history.replaceState'), token.index('held.token ='))
 
+    def test_dashboard_address_holds_only_brand_and_range(self):
+        # The dashboard keeps its view in the query string so a reload keeps it. Only two keys, brand and range,
+        # are ever read or written there; the address is read once, through URLSearchParams, and written only with
+        # history.replaceState (no new history entry, no navigation, no page reload carrying a query).
+        views = self.code_only(read('js/app/views.js'))
+        self.assertEqual(views.count('location.search'), 1)
+        self.assertEqual(views.count('new URLSearchParams(window.location.search)'), 1)
+        # The parsed address goes straight into stateFromParams, which reads exactly brand and range from it.
+        self.assertIn('stateFromParams(new URLSearchParams(window.location.search))', views)
+        body = re.search(r'export function stateFromParams\(params\) \{\n(.*?)\n\}', views, re.S).group(1)
+        self.assertEqual(re.findall(r'\bparams\b[^\s;]*', body), ["params.get('brand')", "params.get('range')"])
+        # The query string is never copied in bulk: no spread of a URLSearchParams and no Object.fromEntries in any
+        # app file, so no key other than brand and range can be passed on (to the API or anywhere else).
+        for name, src in self.app_sources():
+            code = self.code_only(src)
+            with self.subTest(file=name):
+                self.assertNotIn('Object.fromEntries', code)
+                self.assertNotRegex(code, r'\.\.\.\s*(?:new\s+URLSearchParams|params\b|query\b)')
+        keys = re.findall(r"\.(?:get|set|has|delete|append)\(\s*'([^']*)'", views)
+        self.assertTrue(keys)
+        self.assertEqual(set(keys), {'brand', 'range'})
+        # every get/set/has/delete/append call in views.js names its key literally, so the list above is complete
+        self.assertEqual(re.findall(r"\.(?:get|set|has|delete|append)\(\s*(?!')\S", views), [])
+        self.assertEqual(views.count('history.replaceState('), 1)
+        # the path is normalised to one leading slash (stateUrl), so the URL can never be read as another origin
+        self.assertIn("history.replaceState(null, '', stateUrl(window.location.pathname, stateQuery(state)));", views)
+        for name, src in self.app_sources():
+            if name.endswith(('token.js', 'views.js')):
+                continue
+            with self.subTest(file=name):
+                self.assertNotIn('replaceState', self.code_only(src))
+
     def test_main_clears_the_fragment_before_analytics_or_any_dynamic_import(self):
         main = read('js/main.js')
         first_import = re.search(r"^import .*$", main, re.M).group(0)
@@ -790,6 +984,17 @@ class Dashboard(unittest.TestCase):
         self.assertLess(clear, code.index('analytics'))
         for line in code[:clear].splitlines():
             self.assertTrue(not line.strip() or line.startswith('import '), line)
+
+    def test_turnstile_renders_explicitly_on_login_only_after_the_token_is_captured(self):
+        page = read('login.html')
+        self.assertIn('<script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit" async defer data-turnstile-script></script>', page)
+        self.assertEqual(page.count('challenges.cloudflare.com'), 1)
+        login = self.code_only(read('js/app/login.js'))
+        self.assertIn('window.turnstile.render(widget,', login)
+        # login.js is loaded only through boot.js, which main.js imports after captureLinkToken() has run.
+        self.assertNotIn('login.js', read('js/main.js'))
+        # The free preview keeps its implicit widget.
+        self.assertIn('<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>', read('ai-visibility-audit.html'))
 
     def test_finish_block_is_hidden_until_a_link_arrives(self):
         src = read('login.html')

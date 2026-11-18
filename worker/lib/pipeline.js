@@ -4,6 +4,8 @@
 // Queue messages (JSON bodies):
 //   { kind: 'fanout', brandId, day, after }     after: the last prompt id already paged (0 to start)
 //   { kind: 'check', promptId, engine, day }    day: the UTC run date, YYYY-MM-DD
+//   { kind: 'report', brandId, month }          one brand's monthly summary (worker/lib/monthly.js), month YYYY-MM
+//   { kind: 'report-notice', month }            the owner's list of that month's drafts (monthly.js)
 // Either may carry `retry: true` (an owner's `trigger daily --retry`): such a check replaces an existing
 // `failed` or `skipped` row for its prompt, engine and day. An `ok` row is never replaced.
 //
@@ -15,6 +17,7 @@ import { estimateCostMicros } from './engines/pricing.js';
 import { isMentionedAny, isRecognised, extractNames } from './findings.js';
 import { sendEmail } from './resend.js';
 import { escapeHtml } from './report.js';
+import { handleReportMessage, handleReportNotice, handleReportDeadLetter } from './monthly.js';
 
 export const CRON_CLEANUP = '0 3 * * *';
 export const CRON_DAILY = '0 6 * * *';
@@ -306,11 +309,12 @@ export async function handleCheck(env, body, message, deps = {}) {
 }
 
 // A message that ran out of deliveries. A check gets a `failed` row with error `dead_letter` unless it already
-// has a row; anything else (a fan-out page, say) is only logged by kind, and its missing checks show in the
-// digest's "stored versus planned" line.
+// has a row; a monthly report gets a `failed` report row unless its month already has one; anything else (a
+// fan-out page, say) is only logged by kind, and its missing checks show in the digest's "stored versus planned" line.
 export async function handleDeadLetter(env, body, deps = {}) {
   const now = deps.now || Date.now();
   const kind = body && typeof body.kind === 'string' ? body.kind.slice(0, 20) : 'unknown';
+  if (kind === 'report') return handleReportDeadLetter(env, body, deps);
   if (kind !== 'check') {
     console.error('dead_letter', kind);
     return 'logged';
@@ -342,6 +346,8 @@ export async function handleQueue(batch, env, ctx, deps = {}) {
       if (dead) result = await handleDeadLetter(env, body, deps);
       else if (body.kind === 'fanout') await handleFanout(env, body);
       else if (body.kind === 'check') result = await handleCheck(env, body, message, deps);
+      else if (body.kind === 'report') result = await handleReportMessage(env, body, deps);
+      else if (body.kind === 'report-notice') result = await handleReportNotice(env, body, deps);
       else console.error('queue_unknown_kind');
       if (result !== 'retry') message.ack();
     } catch (e) {

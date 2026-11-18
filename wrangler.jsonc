@@ -71,7 +71,10 @@
 		"CANCELLED_RETENTION_DAYS": "30",
 		// Customer sign-in: how long a session lasts (days) and how long an emailed sign-in link works (minutes).
 		"SESSION_TTL_DAYS": "30",
-		"LOGIN_LINK_TTL_MIN": "15"
+		"LOGIN_LINK_TTL_MIN": "15",
+		// OWNER: choose (O17). Monthly reports: "owner_first" stores drafts and emails the owner the list to review and
+		// release (tools/admin.mjs report-send); "auto" emails each customer as soon as their report is built.
+		"REPORT_SEND_MODE": "owner_first"
 	},
 	// Wrangler environments do not inherit assets, bindings, triggers or vars,
 	// so the staging block repeats them with its own Worker name and database.
@@ -146,7 +149,10 @@
 				"CANCELLED_RETENTION_DAYS": "30",
 				// Customer sign-in: how long a session lasts (days) and how long an emailed sign-in link works (minutes).
 				"SESSION_TTL_DAYS": "30",
-				"LOGIN_LINK_TTL_MIN": "15"
+				"LOGIN_LINK_TTL_MIN": "15",
+				// OWNER: choose (O17). Monthly reports: "owner_first" stores drafts and emails the owner the list to review and
+				// release (tools/admin.mjs report-send); "auto" emails each customer as soon as their report is built.
+				"REPORT_SEND_MODE": "owner_first"
 			}
 		}
 	}

@@ -38,6 +38,7 @@ const env = {
   OWNER_NOTIFY_EMAIL: 'owner@legible.test', RESEND_API_KEY: 'fake-resend-key',
   SESSION_SECRET: 'fake-session-secret', TURNSTILE_SECRET: 'fake-turnstile-secret',
   SESSION_TTL_DAYS: '30', LOGIN_LINK_TTL_MIN: '15',
+  STRIPE_WEBHOOK_SECRET: 'whsec_fake',
   RUN_QUEUE: fakeQueue(),
 };
 // The database, with a switch that makes every batch (every write of a check) fail like a D1 outage.
@@ -57,6 +58,10 @@ const ANSWERS = {
   openai: prompt => (prompt === BRAND_PROMPT
     ? "I don't have reliable information about a business called Sample Ledger Co."
     : '- Demo Street Bookkeepers: a firm on Demo Street\n- Quayside Tax Help: sole traders and small firms'),
+  // Only the Growth customer of the Stripe test (Phase 5) is asked on Perplexity: it names that customer's brand.
+  perplexity: prompt => (prompt === BRAND_PROMPT
+    ? 'Northside Books is a bookkeeping firm in Anytown.'
+    : '1. **Northside Books** - bookkeeping for small firms\n2. **Quayside Tax Help** - tax returns'),
   gemini: (prompt, index) => {
     if (prompt === BRAND_PROMPT) return 'Sample Ledger Co. (sampleledger.example) offers bookkeeping for small businesses.';
     return index < 2 ? 'People in Anytown often suggest Sample Ledger for this.' : 'You could ask the Sample Ledgers Association for a referral.';
@@ -478,4 +483,234 @@ test('sign-in: a session stops reading when its account becomes incomplete, and 
   assert.equal(await n('SELECT COUNT(*) AS n FROM sessions'), 0);
   clock.now = at('2026-12-26', 4);
   assert.equal((await visit('/api/auth/me', { cookie })).status, 401);
+});
+
+// --- Account creation from Stripe and the dashboard read API (Phase 5) ---
+
+const NEW_EMAIL = 'newco@example.com';
+// A Stripe event signed with the webhook secret, posted through the router at the clock's time.
+async function stripeEvent(id, type, object) {
+  const t = Math.floor(clock.now / 1000);
+  const payload = JSON.stringify({ id, type, created: t, data: { object } });
+  const waits = [];
+  const res = await worker.fetch(new Request(`${SITE}/api/stripe/webhook`, {
+    method: 'POST', headers: { 'Stripe-Signature': `t=${t},v1=${await hmacHex('whsec_fake', `${t}.${payload}`)}`, 'Content-Type': 'application/json' }, body: payload,
+  }), env, { waitUntil: p => waits.push(p) });
+  await Promise.all(waits);
+  return res;
+}
+const read = async (path, cookie) => {
+  const res = await visit(path, { cookie });
+  return { status: res.status, body: await res.json() };
+};
+const GROWTH_ENGINES = [
+  { id: 'anthropic', label: 'Claude', shortLabel: 'Claude' },
+  { id: 'openai', label: 'ChatGPT (via API)', shortLabel: 'ChatGPT' },
+  { id: 'perplexity', label: 'Perplexity', shortLabel: 'Perplexity' },
+  { id: 'gemini', label: 'Gemini', shortLabel: 'Gemini' },
+];
+
+test('Stripe to dashboard: checkout creates the account, the welcome link signs in, setup, a daily run, isolated reads, cancellation', async () => {
+  clock.now = at('2026-12-27', 5);
+  const mailsBefore = net.mail.length;
+
+  // 1. A signed checkout.session.completed creates the account and sends the welcome and the owner's notice.
+  let res = await stripeEvent('evt_e2e_checkout', 'checkout.session.completed', { customer: 'cus_e2e', metadata: { tier: 'growth' }, customer_details: { email: NEW_EMAIL } });
+  assert.equal(res.status, 200);
+  const account = await env.DB.prepare('SELECT id, tier, status, setup_at, inactive_since FROM accounts WHERE customer_id = ?').bind('cus_e2e').first();
+  assert.deepEqual({ ...account, id: undefined }, { id: undefined, tier: 'growth', status: 'active', setup_at: null, inactive_since: null });
+  const mails = net.mail.slice(mailsBefore);
+  assert.equal(mails.length, 2);
+  const welcome = mails.find(m => m.to[0] === NEW_EMAIL);
+  assert.equal(welcome.subject, 'Welcome to Legible: your dashboard sign-in');
+  const notice = mails.find(m => m.to[0] === 'owner@legible.test');
+  assert.equal(notice.subject, 'New customer: set up account');
+  assert.ok(notice.text.includes(`Account id: ${account.id}`));
+  assert.ok(notice.text.includes(`node tools/admin.mjs setup <file.json>, with "accountId": ${account.id} in the file.`));
+
+  // 2. The welcome link (on the webhook request's own origin) signs in once; the dashboard says setup is pending.
+  clock.now += 60 * 1000;
+  res = await visit('/api/auth/verify', { method: 'POST', body: { token: linkToken(welcome) } });
+  assert.equal(res.status, 200);
+  const cookie = res.headers.get('Set-Cookie').split(';')[0];
+  let over = await read('/api/dashboard/overview', cookie);
+  assert.equal(over.status, 200);
+  assert.deepEqual([over.body.setup, over.body.brand, over.body.brands, over.body.readOnly], [false, null, [], false]);
+  assert.deepEqual(over.body.engines, GROWTH_ENGINES);
+  assert.deepEqual(over.body.limits, { promptsUsed: 0, promptsAllowed: 125, brandsUsed: 0, brandsAllowed: 3 });
+
+  // 3. The owner sets the account up by its id.
+  const setup = await admin('/api/admin/accounts', {
+    accountId: account.id,
+    brands: [{ name: 'Northside Books', domain: 'northsidebooks.example', prompts: SEED.brands[0].prompts, competitors: [{ name: 'Quayside Tax Help' }] }],
+  });
+  assert.equal(setup.status, 200);
+  const configured = await setup.json();
+  assert.equal(configured.created, false);
+  assert.deepEqual(configured.account.engines, ['anthropic', 'openai', 'perplexity', 'gemini']);
+  const brandId = configured.brands[0].id;
+
+  // 4. The 06:00 run checks both accounts: 15 for the seed, 20 for the new Growth account.
+  const callsBefore = net.calls.length;
+  await daily('2026-12-27');
+  const run = await drain(worker, env, env.RUN_QUEUE);
+  assert.equal(run.deliveries, 2 + 35);
+  assert.equal(net.calls.length - callsBefore, 35);
+  assert.equal(await n("SELECT COUNT(*) AS n FROM checks WHERE run_date = '2026-12-27' AND account_id = ? AND status = 'ok'", account.id), 20);
+
+  // 5. Overview and prompts hold this account's data, engines in plan order.
+  clock.now = at('2026-12-27', 7);
+  over = await read('/api/dashboard/overview?from=2026-12-27&to=2026-12-27', cookie);
+  assert.equal(over.status, 200);
+  assert.equal(over.body.setup, true);
+  assert.equal(over.body.brand, brandId);
+  assert.deepEqual(over.body.daily.map(d => d.engine), ['anthropic', 'openai', 'perplexity', 'gemini']);
+  assert.deepEqual(over.body.totals.map(t => [t.engine, t.categoryChecks, t.brandChecks]), [['anthropic', 4, 1], ['openai', 4, 1], ['perplexity', 4, 1], ['gemini', 4, 1]]);
+  assert.deepEqual(over.body.totals.find(t => t.engine === 'perplexity').named, 4);
+  assert.ok(over.body.otherNames.some(o => o.name === 'Quayside Tax Help' && o.tracked));
+  assert.ok(over.body.lastCheckAt.startsWith('2026-12-27T06:'));
+  assert.equal(over.body.limits.promptsUsed, 5);
+  const prompts = await read('/api/dashboard/prompts?from=2026-12-27&to=2026-12-27', cookie);
+  assert.equal(prompts.status, 200);
+  assert.equal(prompts.body.rows.length, 20);
+  assert.deepEqual(prompts.body.rows.slice(0, 4).map(r => r.engine), ['anthropic', 'openai', 'perplexity', 'gemini']);
+  assert.ok(prompts.body.rows.every(r => r.checked === 1 && r.latest.day === '2026-12-27'));
+  const firstPrompt = prompts.body.prompts[0].id;
+  const day = await read(`/api/dashboard/prompts?prompt=${firstPrompt}&day=2026-12-27`, cookie);
+  assert.deepEqual(day.body.answers.map(a => [a.engine, a.status]), [['anthropic', 'ok'], ['openai', 'ok'], ['perplexity', 'ok'], ['gemini', 'ok']]);
+  assert.ok(day.body.answers[2].answer.includes('Northside Books'));
+  assert.equal(day.body.answers[2].named, true);
+
+  // 6. Another account's session (the seed's) cannot read any of it, and this one cannot read the seed's.
+  await visit('/api/auth/request', { method: 'POST', body: { email: SEED.email, turnstileToken: 'ok' } });
+  res = await visit('/api/auth/verify', { method: 'POST', body: { token: linkToken(net.mail[net.mail.length - 1]) } });
+  const seedCookie = res.headers.get('Set-Cookie').split(';')[0];
+  for (const path of [`/api/dashboard/overview?brand=${brandId}`, `/api/dashboard/prompts?brand=${brandId}`, `/api/dashboard/prompts?prompt=${firstPrompt}&day=2026-12-27`]) {
+    assert.equal((await read(path, seedCookie)).status, 404, path);
+  }
+  const seedOver = await read('/api/dashboard/overview?from=2026-12-27&to=2026-12-27', seedCookie);
+  assert.equal(seedOver.body.account.email, SEED.email);
+  assert.notEqual(seedOver.body.brand, brandId);
+  assert.ok(!JSON.stringify(seedOver.body).includes('Northside'));
+  const seedBrand = seedOver.body.brand;
+  assert.equal((await read(`/api/dashboard/overview?brand=${seedBrand}`, cookie)).status, 404);
+
+  // 7. customer.subscription.deleted: read-only with inactive_since set, and the dashboard still reads.
+  clock.now = at('2026-12-28', 10);
+  res = await stripeEvent('evt_e2e_deleted', 'customer.subscription.deleted', { customer: 'cus_e2e', status: 'canceled', metadata: { tier: 'growth' } });
+  assert.equal(res.status, 200);
+  const cancelled = await env.DB.prepare('SELECT status, inactive_since FROM accounts WHERE id = ?').bind(account.id).first();
+  assert.deepEqual(cancelled, { status: 'canceled', inactive_since: at('2026-12-28', 10) });
+  over = await read('/api/dashboard/overview?from=2026-12-27&to=2026-12-27', cookie);
+  assert.equal(over.status, 200);
+  assert.equal(over.body.readOnly, true);
+  assert.equal(over.body.totals.length, 4);
+  // No checks are planned for it any more.
+  await daily('2026-12-28');
+  await drain(worker, env, env.RUN_QUEUE);
+  assert.equal(await n("SELECT COUNT(*) AS n FROM checks WHERE run_date = '2026-12-28' AND account_id = ?", account.id), 0);
+});
+
+// --- Team notes and the monthly summary (Phase 7) ---
+
+const NOTES = JSON.parse(readFileSync(new URL('../../tools/notes.example.json', import.meta.url), 'utf8'));
+const signInAs = async email => {
+  await visit('/api/auth/request', { method: 'POST', body: { email, turnstileToken: 'ok' } });
+  const res = await visit('/api/auth/verify', { method: 'POST', body: { token: linkToken(net.mail[net.mail.length - 1]) } });
+  assert.equal(res.status, 200);
+  return res.headers.get('Set-Cookie').split(';')[0];
+};
+
+test('monthly: a month of checks, the 03:00 cron on the 2nd, a draft, the team’s notes, one release, and the dashboard', async () => {
+  // A month of daily runs for the seed account (the Growth customer above was cancelled and runs no more).
+  for (let d = 1; d <= 31; d++) {
+    const day = `2027-01-${String(d).padStart(2, '0')}`;
+    await daily(day);
+    await drain(worker, env, env.RUN_QUEUE);
+  }
+  assert.equal(await n("SELECT COUNT(*) AS n FROM checks WHERE run_date LIKE '2027-01-%' AND status = 'ok'"), 31 * 15);
+
+  // 03:00 on 2 February: cleanup, retention (which purges the Growth account cancelled more than 30 days ago,
+  // child-first), the digest, and the monthly step, which only enqueues.
+  const mailsBefore = net.mail.length;
+  await cron('0 3 * * *', '2027-02-02', 3);
+  assert.deepEqual(env.RUN_QUEUE.sent, [{ kind: 'report', brandId: 1, month: '2027-01' }, { kind: 'report-notice', month: '2027-01' }]);
+  assert.equal(await n("SELECT COUNT(*) AS n FROM accounts WHERE customer_id = 'cus_e2e'"), 0);
+  assert.equal(net.mail.slice(mailsBefore).filter(m => m.to[0] === SEED.email).length, 0);
+
+  // The queue builds the draft and then emails the owner one list; the customer gets nothing yet.
+  const callsBefore = net.calls.length;
+  await drain(worker, env, env.RUN_QUEUE);
+  assert.equal(net.calls.length, callsBefore, 'no engine or model call anywhere in the report');
+  const [draft] = await all("SELECT id, account_id, brand_id, month, status, sent_at FROM reports WHERE month = '2027-01'");
+  assert.deepEqual({ ...draft, id: undefined }, { id: undefined, account_id: 1, brand_id: 1, month: '2027-01', status: 'draft', sent_at: null });
+  const owner = net.mail.slice(mailsBefore).filter(m => m.subject === 'Legible monthly reports ready to review: January 2027');
+  assert.equal(owner.length, 1);
+  assert.deepEqual(owner[0].to, ['owner@legible.test']);
+  assert.ok(owner[0].text.includes(`- Report ${draft.id}: Sample Ledger Co. (brand 1), ${SEED.email}, January 2027`));
+  assert.ok(owner[0].text.includes('node tools/admin.mjs report-send <id>'));
+  assert.equal(net.mail.slice(mailsBefore).filter(m => m.to[0] === SEED.email).length, 0);
+
+  // The team enters its notes for January from the example file; the dashboard shows them.
+  clock.now = at('2027-02-02', 10);
+  let res = await admin('/api/admin/notes', { ...NOTES, month: '2027-01' });
+  assert.equal(res.status, 200);
+  const cookie = await signInAs(SEED.email);
+  const over = await read('/api/dashboard/overview', cookie);
+  assert.equal(over.body.notes.month, '2027-01');
+  assert.deepEqual(over.body.notes.readability, NOTES.readability);
+  assert.deepEqual(over.body.notes.recommendations, NOTES.recommendations);
+  assert.deepEqual(over.body.notes.descriptions.map(d => [d.engine, d.status]), [['anthropic', 'correct'], ['gemini', 'outdated']]);
+
+  // The owner previews, then releases it: rebuilt with the notes and emailed to the customer once.
+  res = await admin('/api/admin/reports', { action: 'preview', id: draft.id });
+  assert.ok((await res.json()).text.includes('SITE READABILITY FINDINGS'));
+  const beforeSend = net.mail.length;
+  res = await admin('/api/admin/reports', { action: 'send', id: draft.id });
+  assert.equal(res.status, 200);
+  const sent = net.mail.slice(beforeSend);
+  assert.equal(sent.length, 1);
+  assert.deepEqual(sent[0].to, [SEED.email]);
+  assert.equal(sent[0].subject, 'Your Legible monthly summary: January 2027, Sample Ledger Co.');
+  for (const line of [
+    'This summary covers Sample Ledger Co. for January 2027: checks ran on 31 days, from 1 Jan 2027 to 31 Jan 2027 (UTC).',
+    'Claude named Sample Ledger Co. in 124 of 124 checks of questions about your field, and recognised it in 31 of 31 checks of questions about the brand itself.',
+    'ChatGPT (via API) named Sample Ledger Co. in 0 of 124 checks of questions about your field, and recognised it in 0 of 31 checks of questions about the brand itself.',
+    'Gemini named Sample Ledger Co. in 62 of 124 checks of questions about your field, and recognised it in 31 of 31 checks of questions about the brand itself.',
+    '  Claude: Recognised (31 of 31 days); Legible team review: described correctly',
+    '  Gemini: Recognised (31 of 31 days); Legible team review: described with outdated details',
+    '- Example Books & Tax (a competitor you listed): in 124 answers',
+    `1. ${NOTES.recommendations[0]}`,
+  ]) assert.ok(sent[0].text.includes(line), line);
+  assert.doesNotMatch(sent[0].text + sent[0].html + sent[0].subject, /\d\s*%|percent|\$|verified|lucas|founder/i);
+  // A second release and a replayed queue message both send nothing.
+  res = await admin('/api/admin/reports', { action: 'send', id: draft.id });
+  assert.equal(res.status, 409);
+  env.RUN_QUEUE.sent.push({ kind: 'report', brandId: 1, month: '2027-01' });
+  await drain(worker, env, env.RUN_QUEUE);
+  assert.equal(net.mail.length, beforeSend + 1);
+  assert.equal(await n("SELECT COUNT(*) AS n FROM reports WHERE month = '2027-01'"), 1);
+
+  // The dashboard lists it for this account, with the text as sent; another account sees none of it.
+  const mine = await read('/api/dashboard/reports', cookie);
+  assert.equal(mine.status, 200);
+  assert.deepEqual(mine.body.reports.map(r => [r.id, r.month, r.brand.name]), [[draft.id, '2027-01', 'Sample Ledger Co.']]);
+  assert.equal(mine.body.reports[0].text, sent[0].text);
+  assert.equal((await admin('/api/admin/accounts', { email: 'other@example.com', tier: 'starter', brands: [] })).status, 200);
+  const theirs = await read('/api/dashboard/reports', await signInAs('other@example.com'));
+  assert.deepEqual(theirs, { status: 200, body: { reports: [] } });
+
+  // auto mode: the December report (the seed's checks of 27 and 28 December) goes to the customer at once,
+  // and the owner gets no list because nothing is waiting.
+  env.REPORT_SEND_MODE = 'auto';
+  const beforeAuto = net.mail.length;
+  res = await admin('/api/admin/trigger', { job: 'monthly', month: '2026-12' });
+  assert.deepEqual(await res.json(), { ok: true, job: 'monthly', month: '2026-12', brands: 1, notice: true });
+  await drain(worker, env, env.RUN_QUEUE);
+  env.REPORT_SEND_MODE = 'owner_first';
+  const auto = net.mail.slice(beforeAuto);
+  assert.deepEqual(auto.map(m => [m.to[0], m.subject]), [[SEED.email, 'Your Legible monthly summary: December 2026, Sample Ledger Co.']]);
+  assert.ok(auto[0].text.includes('checks ran on 2 days, from 27 Dec 2026 to 28 Dec 2026 (UTC).'));
+  assert.deepEqual(await all("SELECT status FROM reports WHERE month = '2026-12'"), [{ status: 'sent' }]);
+  assert.deepEqual((await read('/api/dashboard/reports', cookie)).body.reports.map(r => r.month), ['2027-01', '2026-12']);
 });

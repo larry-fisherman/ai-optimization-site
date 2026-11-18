@@ -20,7 +20,22 @@ export function initLogin(root) {
   const finishBtn = root.querySelector('[data-login-finish-button]');
   const finishStatus = root.querySelector('[data-login-finish-status]');
   const say = text => { status.textContent = text; };
-  const resetWidget = () => { try { window.turnstile?.reset(); } catch { /* widget not ready */ } };
+  // Turnstile loads with render=explicit, so it draws no widget on its own. It is drawn here, which runs only
+  // after js/app/token.js has taken any #t= token out of the address (js/main.js imports token.js first and
+  // loads this module later).
+  const widget = form.querySelector('.cf-turnstile');
+  let widgetId;
+  const renderWidget = () => {
+    if (widgetId !== undefined || !window.turnstile || !widget) return;
+    try {
+      widgetId = window.turnstile.render(widget, { sitekey: widget.getAttribute('data-sitekey'), theme: widget.getAttribute('data-theme') || 'auto' });
+    } catch (err) {
+      console.error(err);
+    }
+  };
+  if (window.turnstile) renderWidget();
+  else document.querySelector('script[data-turnstile-script]')?.addEventListener('load', renderWidget);
+  const resetWidget = () => { try { if (widgetId !== undefined) window.turnstile.reset(widgetId); } catch { /* widget not ready */ } };
 
   if (linkArrived()) {
     const linkToken = takeLinkToken();

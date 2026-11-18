@@ -1,12 +1,13 @@
 // Legible Worker: serves /api/* only. The site itself is static (see wrangler.jsonc).
 import { jsonResponse } from './lib/http.js';
 import { handleAudit } from './lib/audit.js';
-import { handleCheckout, handleStripeWebhook } from './lib/checkout.js';
-import { handleAdminAccounts, handleAdminAccount, handleAdminProbe, handleAdminTrigger } from './lib/admin.js';
+import { handleCheckout, handleStripeWebhook, handleAdminBackfill } from './lib/checkout.js';
+import { handleAdminAccounts, handleAdminAccount, handleAdminProbe, handleAdminTrigger, handleAdminNotes, handleAdminReports } from './lib/admin.js';
+import { enqueueMonthly } from './lib/monthly.js';
 import { enqueueDaily, handleQueue, sendDigest, CRON_CLEANUP, CRON_DAILY } from './lib/pipeline.js';
 import { cleanupTracking } from './lib/retention.js';
 import { handleAuthRequest, handleAuthVerify, handleAuthLogout, handleAuthMe, requireSession } from './lib/auth.js';
-import { handleOverview, handlePrompts } from './lib/dashboard.js';
+import { handleOverview, handlePrompts, handleReports } from './lib/dashboard.js';
 
 export { jsonResponse };
 
@@ -31,7 +32,10 @@ export const routes = {
   '/api/admin/accounts': { methods: ['POST'], skipOrigin: true, handler: (request, env, ctx) => handleAdminAccounts(request, env, ctx) },
   '/api/admin/account': { methods: ['POST'], skipOrigin: true, handler: (request, env, ctx) => handleAdminAccount(request, env, ctx) },
   '/api/admin/probe': { methods: ['POST'], skipOrigin: true, handler: (request, env, ctx) => handleAdminProbe(request, env, ctx) },
+  '/api/admin/backfill-accounts': { methods: ['POST'], skipOrigin: true, handler: (request, env, ctx) => handleAdminBackfill(request, env, ctx) },
   '/api/admin/trigger': { methods: ['POST'], skipOrigin: true, handler: (request, env, ctx) => handleAdminTrigger(request, env, ctx, { cleanup }) },
+  '/api/admin/notes': { methods: ['POST'], skipOrigin: true, handler: (request, env, ctx) => handleAdminNotes(request, env, ctx) },
+  '/api/admin/reports': { methods: ['POST'], skipOrigin: true, handler: (request, env, ctx) => handleAdminReports(request, env, ctx) },
   // Customer sign-in (worker/lib/auth.js). The three POSTs are Origin-checked like every other POST.
   '/api/auth/request': { methods: ['POST'], handler: (request, env, ctx) => handleAuthRequest(request, env, ctx) },
   '/api/auth/verify': { methods: ['POST'], handler: (request, env, ctx) => handleAuthVerify(request, env, ctx) },
@@ -40,6 +44,7 @@ export const routes = {
   // The customer dashboard's read API (worker/lib/dashboard.js): signed-in customers only, scoped to their account.
   '/api/dashboard/overview': { methods: ['GET'], auth: true, handler: (request, env, ctx, account) => handleOverview(request, env, ctx, account) },
   '/api/dashboard/prompts': { methods: ['GET'], auth: true, handler: (request, env, ctx, account) => handlePrompts(request, env, ctx, account) },
+  '/api/dashboard/reports': { methods: ['GET'], auth: true, handler: (request, env, ctx, account) => handleReports(request, env, ctx, account) },
 };
 // The endpoints registered in the Stripe dashboard use this spelling.
 routes['/api/stripe/webhook'] = routes['/api/stripe-webhook'];
@@ -73,7 +78,9 @@ export async function cleanup(env, now = Date.now()) {
 // that is not a function or a handler object, so no string constant may be exported here.
 
 // What each cron does. 06:00 UTC enqueues the day's checks. 03:00 UTC runs the audit cleanup, then the tracking
-// retention, then the owner's digest (not sent while tracking is off and the day has no checks); one of them failing does not stop the next. Returns the steps that ran.
+// retention, then the owner's digest (not sent while tracking is off and the day has no checks), and on the 2nd of
+// the month (UTC) enqueues the monthly reports for the month before (one D1 query; the queue builds them); one of
+// them failing does not stop the next. Returns the steps that ran.
 export async function runScheduled(cron, env, now = Date.now(), deps = {}) {
   const ran = [];
   const step = async (name, fn) => {
@@ -90,6 +97,7 @@ export async function runScheduled(cron, env, now = Date.now(), deps = {}) {
     await step('cleanup', () => cleanup(env, now));
     await step('cleanupTracking', () => cleanupTracking(env, now));
     await step('digest', () => sendDigest(env, now, deps.fetch || fetch, undefined, { quietWhenOff: true }));
+    if (new Date(now).getUTCDate() === 2) await step('monthly', () => enqueueMonthly(env, now));
   } else {
     console.error('scheduled_unknown_cron');
   }

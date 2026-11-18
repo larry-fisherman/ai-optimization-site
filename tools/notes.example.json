@@ -1,0 +1,18 @@
+{
+  "brandId": 1,
+  "month": "2026-11",
+  "readability": [
+    "The homepage does not say in plain text that Sample Ledger Co. offers bookkeeping, for whom, or where.",
+    "The services list on sampleledger.example is an image, so its text cannot be read as text.",
+    "No Organization or LocalBusiness structured data on the homepage."
+  ],
+  "recommendations": [
+    "Rewrite the homepage opening to state the service, the customer and the area in one sentence.",
+    "Publish a services page in plain text that answers the questions customers ask.",
+    "Add LocalBusiness structured data with the same name, address and services as the page."
+  ],
+  "descriptions": [
+    { "engine": "anthropic", "status": "correct", "text": "Describes Sample Ledger Co. as a bookkeeping firm for small businesses in Anytown." },
+    { "engine": "gemini", "status": "outdated", "text": "Lists payroll, which the business stopped offering this year." }
+  ]
+}

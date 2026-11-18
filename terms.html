@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Terms and refunds — Legible</title>
-  <meta name="description" content="Legible’s subscription terms in plain words: monthly billing, plan prices, cancelling in the Stripe customer portal, and refunds prorated by usage.">
+  <meta name="description" content="Legible’s subscription terms in plain words: monthly billing, plan prices, your dashboard account and the daily checks, cancelling in the Stripe customer portal, and refunds prorated by usage.">
   <link rel="canonical" href="https://legibletechnologies.com/terms">
   <meta name="theme-color" content="#071A2E">
   <link rel="icon" href="favicon.ico" sizes="32x32">
@@ -14,14 +14,14 @@
   <meta property="og:site_name" content="Legible">
   <meta property="og:url" content="https://legibletechnologies.com/terms">
   <meta property="og:title" content="Terms and refunds — Legible">
-  <meta property="og:description" content="Legible’s subscription terms in plain words: monthly billing, plan prices, cancelling in the Stripe customer portal, and refunds prorated by usage.">
+  <meta property="og:description" content="Legible’s subscription terms in plain words: monthly billing, plan prices, your dashboard account and the daily checks, cancelling in the Stripe customer portal, and refunds prorated by usage.">
   <meta property="og:image" content="https://legibletechnologies.com/assets/og-image.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="Legible. Your website has a new reader. Make sure it understands you.">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Terms and refunds — Legible">
-  <meta name="twitter:description" content="Legible’s subscription terms in plain words: monthly billing, plan prices, cancelling in the Stripe customer portal, and refunds prorated by usage.">
+  <meta name="twitter:description" content="Legible’s subscription terms in plain words: monthly billing, plan prices, your dashboard account and the daily checks, cancelling in the Stripe customer portal, and refunds prorated by usage.">
   <meta name="twitter:image" content="https://legibletechnologies.com/assets/og-image.png">
   <!-- Sets the `js` class before first paint; see js/boot.js. -->
   <script src="js/boot.js"></script>
@@ -51,7 +51,7 @@
     },
     {
       "@type": "WebPage",
-      "dateModified": "2026-11-13",
+      "dateModified": "2026-11-17",
       "@id": "https://legibletechnologies.com/terms#webpage",
       "url": "https://legibletechnologies.com/terms",
       "name": "Terms and refunds — Legible",
@@ -111,7 +111,7 @@
       <div class="wrap page-hero__inner">
         <!-- Draft for owner approval. Not legal advice; have it reviewed before launch. -->
         <h1 class="page-hero__title" id="page-title">Terms and refunds</h1>
-        <p class="lede page-hero__lede">How our paid plans are billed, how to cancel, and how refunds work, in plain words.</p>
+        <p class="lede page-hero__lede">How our paid plans are billed, what the daily checks include, how to cancel, and how refunds work, in plain words.</p>
       </div>
     </section>
     <section class="section">
@@ -121,12 +121,20 @@
           <h2 class="page__h2">Who we are</h2>
           <p>These terms cover the paid plans sold by Legible Technologies (trading as Legible) on our <a href="/packages">pricing page</a>.</p>
           <p>Questions about billing, cancellation or refunds: <a href="mailto:contact@legibletechnologies.com">contact@legibletechnologies.com</a></p>
-          <p>Last updated: 13 November 2026</p>
+          <p>Last updated: 17 November 2026</p>
 
           <h2 class="page__h2" id="billing">Plans and billing</h2>
           <p>Starter, Growth and Pro are monthly subscriptions. Each one renews every month until you cancel.</p>
           <p>Each plan is charged when you subscribe and then every month until you cancel: Starter $69, Growth $149 and Pro $349, plus applicable tax. Prices on the pricing page are shown excluding VAT and other sales taxes; the tax is worked out at checkout from your billing address, and you can add a tax ID there.</p>
           <p>Payments are handled by Stripe. We never see or store your card number. See the <a href="/privacy">privacy notice</a> for the billing details we keep.</p>
+
+          <h2 class="page__h2" id="service">Your account and the daily checks</h2>
+          <p>When you subscribe, we create a customer account for the email address you used at checkout and email you a link to sign in. You sign in to your dashboard with a one-time link sent to that address; there is no password, so anyone who can read that inbox can sign in.</p>
+          <p>We set up your brands, prompts and competitors (up to 10 per brand) with you. You do not edit them yourself; to change them, email us. Checks start once your account is set up.</p>
+          <p>A plan’s prompt limit is a total shared across all the brands on that plan, not a limit per brand: Starter checks up to 50 prompts for 1 brand, Growth up to 125 across up to 3 brands, and Pro up to 300 across up to 10 brands.</p>
+          <p>“Checked daily” means each prompt is sent once a day (by UTC date) to each AI engine your plan includes, through that engine’s API. An engine may be unavailable on a given day, and a spending limit may pause checks, so some checks may not run on some days. We do not promise that every check runs every day.</p>
+          <p>Results are observations, not guarantees. Each result is what one engine answered on one day through its API, judged by a simple text check, and it can differ from what the same assistant’s app shows a person. The <a href="/methodology#plans">methodology page</a> explains how the checks work and their limits.</p>
+          <p>When your subscription stops being active (cancelled, unpaid or paused), the checks stop, and you can still sign in and read your dashboard. Thirty days later we delete the account and the data kept for it, as set out in the <a href="/privacy">privacy notice</a>.</p>
 
           <h2 class="page__h2" id="cancel">Cancelling</h2>
           <p>You can cancel at any time in the Stripe customer portal: <a href="https://billing.stripe.com/p/login/8x2aEW9sYaf0cYd6Q3gQE00" rel="noopener">Manage or cancel your subscription</a>. Cancelling stops the next renewal. Your plan stays active until the end of the month you have already paid for, and you are not charged again after that.</p>

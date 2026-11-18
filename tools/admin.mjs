@@ -8,6 +8,7 @@
 //
 //   node tools/admin.mjs setup <file.json>   # create or update an account from a setup file (see tools/seed.example.json)
 //   node tools/admin.mjs show <email>        # print that account's current setup
+//   node tools/admin.mjs notes <file.json>   # replace one brand's team notes for one month (see tools/notes.example.json)
 //   node tools/admin.mjs show --account-id <id>     # the same, by account id (when an address has several accounts)
 //   node tools/admin.mjs show --customer-id <id>    # the same, by Stripe customer id
 //   node tools/admin.mjs probe <engine> "<prompt>"  # ask one engine once (anthropic, openai, perplexity, gemini); stores nothing
@@ -16,6 +17,14 @@
 //   node tools/admin.mjs trigger daily [YYYY-MM-DD] --retry   # the same, and re-run that day's failed and skipped checks
 //   node tools/admin.mjs trigger cleanup              # run the 03:00 cleanup and retention now
 //   node tools/admin.mjs trigger digest [YYYY-MM-DD]  # send the owner's digest for that day (yesterday unless given; not a future day)
+//   node tools/admin.mjs trigger monthly [YYYY-MM]    # enqueue the monthly reports for a past month (the month before unless given)
+//   node tools/admin.mjs report-list [YYYY-MM]        # the monthly reports (all months, or one) with their ids and status
+//   node tools/admin.mjs report-preview <id>          # the report rebuilt now with the current notes; sends nothing
+//   node tools/admin.mjs report-send <id>             # rebuild it with the current notes and email the customer, once
+//   node tools/admin.mjs backfill [--welcome]         # create accounts for Stripe subscriptions that have none (20 a call);
+//                                                     # --welcome also emails each new runnable account its welcome;
+//                                                     # it needs an https LEGIBLE_BASE_URL that is not localhost,
+//                                                     # because the links in those emails point at that site
 //
 // Prints the server's JSON and exits 0 on a 2xx answer, 1 otherwise. Never prints the token.
 import { readFileSync } from 'node:fs';
@@ -25,12 +34,18 @@ const USAGE = [
   'Usage:',
   '  node tools/admin.mjs setup <file.json>',
   '  node tools/admin.mjs show <email>',
+  '  node tools/admin.mjs notes <file.json>',
   '  node tools/admin.mjs show --account-id <id>',
   '  node tools/admin.mjs show --customer-id <id>',
   '  node tools/admin.mjs probe <engine> "<prompt>"',
   '  node tools/admin.mjs trigger daily [YYYY-MM-DD] [--retry]',
   '  node tools/admin.mjs trigger cleanup',
   '  node tools/admin.mjs trigger digest [YYYY-MM-DD]',
+  '  node tools/admin.mjs trigger monthly [YYYY-MM]',
+  '  node tools/admin.mjs report-list [YYYY-MM]',
+  '  node tools/admin.mjs report-preview <id>',
+  '  node tools/admin.mjs report-send <id>',
+  '  node tools/admin.mjs backfill [--welcome]',
   'Environment: ADMIN_API_TOKEN, LEGIBLE_BASE_URL (e.g. https://legibletechnologies.com)',
 ].join('\n');
 
@@ -48,8 +63,13 @@ const byFlag = command === 'show' && (arg === '--account-id' || arg === '--custo
 const retryFlag = command === 'trigger' && rest.includes('--retry');
 const triggerArgs = rest.filter(a => a !== '--retry');
 const extraOk = command === 'trigger' ? triggerArgs.length <= 1 && rest.length - triggerArgs.length <= 1 : rest.length === (byFlag || command === 'probe' ? 1 : 0);
-if (!['setup', 'show', 'probe', 'trigger'].includes(command) || !arg || !extraOk) die(USAGE);
+const backfillOk = command === 'backfill' && (arg === undefined || arg === '--welcome') && rest.length === 0;
+const reportCommand = ['report-list', 'report-preview', 'report-send'].includes(command);
+const reportOk = reportCommand && rest.length === 0 && (command === 'report-list' ? arg === undefined || /^\d{4}-\d{2}$/.test(arg) : /^[1-9]\d*$/.test(arg || ''));
+if (reportCommand && !reportOk) die(command === 'report-list' ? 'report-list takes an optional month, YYYY-MM.' : `${command} takes a report id (a whole number; see report-list).`);
+if (!backfillOk && !reportOk && (!['setup', 'notes', 'show', 'probe', 'trigger'].includes(command) || !arg || !extraOk)) die(USAGE);
 if (arg === '--account-id' && !/^[1-9]\d*$/.test(rest[0])) die('--account-id takes a whole number.');
+if (command === 'trigger' && arg === 'monthly' && retryFlag) die('--retry is for trigger daily only.');
 
 const token = process.env.ADMIN_API_TOKEN || '';
 if (!token) die('ADMIN_API_TOKEN is not set in the environment.');
@@ -66,7 +86,7 @@ if (base.protocol !== 'https:' && !(base.protocol === 'http:' && local)) {
 
 let path;
 let body;
-if (command === 'setup') {
+if (command === 'setup' || command === 'notes') {
   let raw;
   try {
     raw = readFileSync(arg, 'utf8');
@@ -78,13 +98,23 @@ if (command === 'setup') {
   } catch (e) {
     die(`${arg} is not valid JSON: ${e.message}`);
   }
-  path = '/api/admin/accounts';
+  path = command === 'notes' ? '/api/admin/notes' : '/api/admin/accounts';
+} else if (command === 'backfill') {
+  if (arg === '--welcome' && (base.protocol !== 'https:' || local)) {
+    die('backfill --welcome emails customers sign-in links on LEGIBLE_BASE_URL, so it must be the real https site, not localhost. Run backfill without --welcome locally.');
+  }
+  body = arg === '--welcome' ? { welcome: true } : {};
+  path = '/api/admin/backfill-accounts';
 } else if (command === 'probe') {
   body = { engine: arg, prompt: rest[0] };
   path = '/api/admin/probe';
+} else if (reportCommand) {
+  if (command === 'report-list') body = arg === undefined ? { action: 'list' } : { action: 'list', month: arg };
+  else body = { action: command === 'report-send' ? 'send' : 'preview', id: Number(arg) };
+  path = '/api/admin/reports';
 } else if (command === 'trigger') {
   body = { job: arg };
-  if (triggerArgs.length) body.day = triggerArgs[0];
+  if (triggerArgs.length) body[arg === 'monthly' ? 'month' : 'day'] = triggerArgs[0];
   if (retryFlag) body.retry = true;
   path = '/api/admin/trigger';
 } else {

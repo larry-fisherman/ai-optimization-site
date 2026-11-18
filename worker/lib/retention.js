@@ -25,11 +25,12 @@ export function retentionDays(value, name = 'retention') {
   return null;
 }
 
-// Returns { rawChecks, rollups, usage, loginTokens, sessions, accounts, rounds } (rows deleted, accounts purged,
-// D1 calls made).
+// Returns { rawChecks, rollups, usage, reports, loginTokens, sessions, accounts, rounds } (rows deleted, accounts
+// purged, D1 calls made). Monthly reports (migrations/0006_reports.sql) older than ROLLUP_RETENTION_DAYS go in the
+// daily counts' batch; an account's reports and its brands' team notes go with the account purge.
 export async function cleanupTracking(env, now = Date.now()) {
   const db = env.DB;
-  const out = { rawChecks: 0, rollups: 0, usage: 0, loginTokens: 0, sessions: 0, accounts: 0, rounds: 0 };
+  const out = { rawChecks: 0, rollups: 0, usage: 0, reports: 0, loginTokens: 0, sessions: 0, accounts: 0, rounds: 0 };
 
   // Raw answers: the names they gave, then the checks, oldest first.
   let budget = NIGHT_CHECKS; // checks this run may still delete
@@ -61,13 +62,15 @@ export async function cleanupTracking(env, now = Date.now()) {
   const rollupDays = retentionDays(env.ROLLUP_RETENTION_DAYS, 'ROLLUP_RETENTION_DAYS');
   if (rollupDays) {
     const cutoff = dayOf(now - rollupDays * DAY_MS);
-    const [rollups, usage, tokens, sessions] = await db.batch([
+    const [rollups, usage, reports, tokens, sessions] = await db.batch([
       db.prepare('DELETE FROM daily_rollups WHERE day < ?').bind(cutoff),
       db.prepare('DELETE FROM usage_daily WHERE day < ?').bind(cutoff),
+      db.prepare('DELETE FROM reports WHERE created_at < ?').bind(now - rollupDays * DAY_MS),
       ...expired,
     ]);
     out.rollups = rollups.meta.changes;
     out.usage = usage.meta.changes;
+    out.reports = reports.meta.changes;
     out.loginTokens = tokens.meta.changes;
     out.sessions = sessions.meta.changes;
   } else {
@@ -80,8 +83,8 @@ export async function cleanupTracking(env, now = Date.now()) {
   // Everything for accounts that have not been runnable for longer than the period (accounts.inactive_since)
   // and whose status is not runnable now: the delete cannot be undone, so a stale inactive_since on an active
   // account is never enough. Each round removes up to RAW_CHUNK of the account's checks with their mentions;
-  // the smaller tables, the account's sessions and sign-in links and the account row go in the round that
-  // finds no checks left.
+  // the smaller tables (team notes and monthly reports included), the account's sessions and sign-in links and
+  // the account row go in the round that finds no checks left.
   const goneDays = retentionDays(env.CANCELLED_RETENTION_DAYS, 'CANCELLED_RETENTION_DAYS');
   if (goneDays && budget > 0) {
     const cutoff = now - goneDays * DAY_MS;
@@ -104,6 +107,8 @@ export async function cleanupTracking(env, now = Date.now()) {
           db.prepare(`DELETE FROM daily_rollups WHERE brand_id IN (${brands}) AND ${empty}`).bind(id, id),
           db.prepare(`DELETE FROM usage_daily WHERE account_id = ? AND ${empty}`).bind(id, id),
           db.prepare(`DELETE FROM competitors WHERE brand_id IN (${brands}) AND ${empty}`).bind(id, id),
+          db.prepare(`DELETE FROM team_notes WHERE brand_id IN (${brands}) AND ${empty}`).bind(id, id),
+          db.prepare(`DELETE FROM reports WHERE (account_id = ? OR brand_id IN (${brands})) AND ${empty}`).bind(id, id, id),
           db.prepare(`DELETE FROM prompts WHERE account_id = ? AND ${empty}`).bind(id, id),
           db.prepare(`DELETE FROM brands WHERE account_id = ? AND ${empty}`).bind(id, id),
           db.prepare(`DELETE FROM sessions WHERE account_id = ? AND ${empty}`).bind(id, id),

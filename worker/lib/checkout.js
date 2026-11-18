@@ -4,8 +4,12 @@ import { jsonResponse } from './http.js';
 import { sendEmail } from './resend.js';
 import { escapeHtml } from './report.js';
 import {
-  isTier, tierConfig, checkoutParams, stripePost, verifyStripeSignature, CHECKOUT_URL_PREFIX,
+  TIERS, isTier, tierConfig, checkoutParams, stripePost, verifyStripeSignature, CHECKOUT_URL_PREFIX,
 } from './stripe.js';
+import { ACCOUNT_STATUSES, RUN_STATUSES, canRun } from './plans.js';
+import { accountEmailKey } from './validate.js';
+import { createLoginToken, sessionSecret, LOGIN_PATH } from './auth.js';
+import { requireAdmin } from './admin.js';
 
 const MAX_CHECKOUT_BODY = 1024;
 const MAX_WEBHOOK_BODY = 512 * 1024;
@@ -92,6 +96,125 @@ export const UPSERT_SQL = 'INSERT INTO subscriptions (customer_id, tier, status,
   'email = COALESCE(excluded.email, subscriptions.email), updated_at = excluded.updated_at ' +
   'WHERE excluded.updated_at >= subscriptions.updated_at';
 
+// --- Customer accounts from Stripe ---
+
+export const WELCOME_SUBJECT = 'Welcome to Legible: your dashboard sign-in';
+export const WELCOME_LINK_MINUTES = 24 * 60;
+export const NEW_CUSTOMER_SUBJECT = 'New customer: set up account';
+const errorCode = e => String((e && e.message) || 'error').split(':')[0].slice(0, 60);
+const planName = tier => (Object.hasOwn(TIERS, tier) ? TIERS[tier].name : String(tier || ''));
+const marks = list => list.map(() => '?').join(', ');
+const STATUS_MARKS = marks(ACCOUNT_STATUSES);
+const RUN_MARKS = marks(RUN_STATUSES);
+const TIER_LIST = Object.keys(TIERS);
+const TIER_MARKS = marks(TIER_LIST);
+
+// The welcome email. Draft wording for the owner to approve. Every value is escaped in the HTML part.
+export function renderWelcomeEmail(link, loginPage, tier) {
+  const thanks = `Thank you for subscribing to the Legible ${planName(tier)} plan.`;
+  const intro = 'Once your setup is done, your dashboard will show how AI assistants answer the questions we check for you each day. Use this link to sign in:';
+  const once = 'The link works once and is valid for 24 hours. After that, sign in on this page with the email address you used at checkout, and we will email you a new link:';
+  const setup = 'Before the daily checks start, we will set up your brands and the questions to check with you. Until then your dashboard shows that setup is in progress.';
+  const foot = 'Legible Technologies. Questions: contact@legibletechnologies.com';
+  const text = [thanks, '', intro, '', link, '', once, loginPage, '', setup, '', foot].join('\n');
+  const html = [
+    '<div style="font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:1.5;color:#111;max-width:600px">',
+    `<p>${escapeHtml(thanks)}</p>`,
+    `<p>${escapeHtml(intro)}</p>`,
+    `<p><a href="${escapeHtml(link)}">Sign in to your Legible dashboard</a></p>`,
+    `<p>Or copy this address into your browser:<br>${escapeHtml(link)}</p>`,
+    `<p>${escapeHtml(once)}<br><a href="${escapeHtml(loginPage)}">${escapeHtml(loginPage)}</a></p>`,
+    `<p>${escapeHtml(setup)}</p>`,
+    `<p style="color:#555;font-size:13px">${escapeHtml(foot)}</p>`,
+    '</div>',
+  ].join('\n');
+  return { subject: WELCOME_SUBJECT, html, text };
+}
+
+// Emails the account a welcome with a 24-hour sign-in link on `origin`. Returns 'sent', or a short reason it
+// was not; never throws.
+export async function sendWelcome(env, account, origin, now, fetchFn) {
+  if (!sessionSecret(env)) return 'not sent: sign-in is not configured (SESSION_SECRET)';
+  try {
+    const token = await createLoginToken(env, account.id, WELCOME_LINK_MINUTES, now);
+    const mail = renderWelcomeEmail(`${origin}${LOGIN_PATH}#t=${token}`, `${origin}${LOGIN_PATH}`, account.tier);
+    await sendEmail(env, { to: account.email, subject: mail.subject, html: mail.html, text: mail.text }, fetchFn);
+    return 'sent';
+  } catch (e) {
+    console.error('welcome_failed', errorCode(e));
+    return `not sent: ${errorCode(e)}`;
+  }
+}
+
+// The owner's lines for a new account.
+export function newCustomerLines(account, welcome) {
+  return [
+    NEW_CUSTOMER_SUBJECT,
+    `Account id: ${account.id}`,
+    `Email: ${clip(account.email, 254)}`,
+    `Tier: ${account.tier}`,
+    `Welcome email: ${welcome}`,
+    `Set up their brands, prompts and competitors: node tools/admin.mjs setup <file.json>, with "accountId": ${account.id} in the file.`,
+  ];
+}
+
+// The account's status and tier always come from the subscriptions row as stored (the upsert's event-time
+// guard has already decided which event wins), read inside the same statement that writes the account, so two
+// deliveries finishing in any order leave the account equal to the stored row. inactive_since follows the rule
+// of inactiveSince() in admin.js: cleared while the status can run, otherwise kept, or set to now.
+// A stored status that is not an account status (invoice.payment_failed's "payment_failed") changes nothing.
+const SUB = 'SELECT {col} FROM subscriptions WHERE customer_id = ?';
+const MIRROR_ACCOUNT = `UPDATE accounts SET
+    status = (${SUB.replace('{col}', 'status')}),
+    tier = COALESCE((${SUB.replace('{col}', 'tier')} AND tier IN (${TIER_MARKS})), tier),
+    inactive_since = CASE WHEN (${SUB.replace('{col}', 'status')}) IN (${RUN_MARKS}) THEN NULL ELSE COALESCE(inactive_since, ?) END,
+    updated_at = ?
+  WHERE customer_id = ? AND (${SUB.replace('{col}', 'status')}) IN (${STATUS_MARKS})
+  RETURNING id, status, tier`;
+export const mirrorStatement = (db, customer, now) => db.prepare(MIRROR_ACCOUNT)
+  .bind(customer, customer, ...TIER_LIST, customer, ...RUN_STATUSES, now, now, customer, customer, ...ACCOUNT_STATUSES);
+
+// Creates the account for a stored subscriptions row (its status and tier, read in the statement), unless the
+// customer already has one or the row has no known tier or account status. `email` is the row's email; its
+// key is accountEmailKey(), the same function the sign-in lookup uses. RETURNING gives the new account, or
+// nothing when it was not created (so a welcome goes once per new account).
+const CREATE_ACCOUNT = `INSERT INTO accounts (customer_id, email, normalised_email, tier, status, limits_json, setup_at, inactive_since, created_at, updated_at)
+  SELECT s.customer_id, ?, ?, s.tier, s.status, NULL, NULL, CASE WHEN s.status IN (${RUN_MARKS}) THEN NULL ELSE ? END, ?, ?
+  FROM subscriptions s WHERE s.customer_id = ? AND s.tier IN (${TIER_MARKS}) AND s.status IN (${STATUS_MARKS})
+  ON CONFLICT(customer_id) DO NOTHING RETURNING id, email, tier, status`;
+export const createStatement = (db, customer, email, now) => db.prepare(CREATE_ACCOUNT)
+  .bind(email, accountEmailKey(email), ...RUN_STATUSES, now, now, now, customer, ...TIER_LIST, ...ACCOUNT_STATUSES);
+
+// Mirrors the stored subscription row onto the customer's account, before the webhook answers. The account is
+// found by Stripe customer id only, never by email. For checkout.session.completed a missing account is created
+// from the stored row (whatever the order the events arrived in), when the row has an email and a tier.
+// `stored` is the subscriptions row read back after the upsert. Returns { created, account?, lines }; never
+// throws, so the webhook's answer and the subscription row cannot depend on it.
+export async function mirrorAccount(env, type, stored, now) {
+  const customer = stored && stored.customer_id;
+  try {
+    const db = env.DB;
+    const mirrored = await mirrorStatement(db, customer, now).first();
+    if (mirrored) {
+      return { created: false, lines: [`Account ${mirrored.id}: status ${mirrored.status}, tier ${mirrored.tier}${canRun(mirrored.status) ? '' : ' (read-only, no checks)'}`] };
+    }
+    const exists = await db.prepare('SELECT id FROM accounts WHERE customer_id = ?').bind(customer).first();
+    if (exists) return { created: false, lines: [`Account ${exists.id}: unchanged (the stored status ${clip(stored.status, 40)} is not an account status)`] };
+    if (type !== 'checkout.session.completed') return { created: false, lines: [] };
+    if (!stored.email) return { created: false, lines: ['Account: none for this customer, and Stripe has given no email, so none was created'] };
+    if (!isTier(stored.tier)) return { created: false, lines: ['Account: not created, the checkout names no plan tier'] };
+    const account = await createStatement(db, customer, stored.email, now).first();
+    if (!account) return { created: false, lines: [`Account: not created (stored status ${clip(stored.status, 40)}, or another delivery created it)`] };
+    return { created: true, account, lines: [] };
+  } catch (e) {
+    console.error('account_mirror_failed', errorCode(e));
+    return {
+      created: false,
+      lines: [`Account step failed (${errorCode(e)}): check this customer with node tools/admin.mjs show --customer-id ${clip(customer, 80)}, or run node tools/admin.mjs backfill.`],
+    };
+  }
+}
+
 export async function handleStripeWebhook(request, env, ctx, deps = {}) {
   const fetchFn = deps.fetch || fetch;
   const now = deps.now || Date.now();
@@ -115,19 +238,102 @@ export async function handleStripeWebhook(request, env, ctx, deps = {}) {
   if (HANDLED.has(event.type)) {
     const row = subscriptionRow(event);
     if (row) {
+      // One batch: the upsert (an older event never overwrites a newer one), the event's email kept even when the
+      // event is older (it fills a NULL email and never replaces one), and the row as stored.
+      let stored;
       try {
-        await env.DB.prepare(UPSERT_SQL).bind(row.customer, row.tier, row.status, row.email, row.at).run();
+        const db = env.DB;
+        const results = await db.batch([
+          db.prepare(UPSERT_SQL).bind(row.customer, row.tier, row.status, row.email, row.at),
+          db.prepare('UPDATE subscriptions SET email = ? WHERE customer_id = ? AND email IS NULL AND ? IS NOT NULL').bind(row.email, row.customer, row.email),
+          db.prepare('SELECT customer_id, tier, status, email FROM subscriptions WHERE customer_id = ?').bind(row.customer),
+        ]);
+        stored = results[2].results[0];
       } catch (e) {
         // Forget the event so Stripe's retry is processed.
         console.error('webhook_store_failed', event.type);
         await env.DB.prepare('DELETE FROM stripe_events WHERE id = ?').bind(event.id).run().catch(() => {});
         return jsonResponse({ error: 'store_failed' }, 500);
       }
-      ctx.waitUntil(notifyOwner(env, fetchFn, `Stripe: ${event.type}`, [
-        `Event: ${event.type}`, `Customer: ${clip(row.customer, 80)}`, `Tier: ${row.tier || '(unchanged)'}`,
-        `Status: ${row.status}`, `Email: ${clip(row.email, 254) || '(not in event)'}`,
-      ]));
+      // The account follows the stored row before the answer. The welcome email and the owner's notice go after
+      // it. A failure in the account step or the welcome is logged and named in the notice, and never fails the webhook.
+      const account = await mirrorAccount(env, event.type, stored, now);
+      const origin = new URL(request.url).origin;
+      ctx.waitUntil((async () => {
+        const extra = account.lines;
+        if (account.created) {
+          const welcome = canRun(account.account.status)
+            ? await sendWelcome(env, account.account, origin, now, fetchFn)
+            : 'not sent (the stored status cannot run checks)';
+          extra.push(...newCustomerLines(account.account, welcome));
+        }
+        await notifyOwner(env, fetchFn, account.created ? NEW_CUSTOMER_SUBJECT : `Stripe: ${event.type}`, [
+          `Event: ${event.type}`, `Customer: ${clip(row.customer, 80)}`, `Tier: ${row.tier || '(unchanged)'}`,
+          `Status: ${row.status}`, `Email: ${clip(row.email, 254) || '(not in event)'}`, ...extra,
+        ]);
+      })());
     }
   }
   return jsonResponse({ received: true }, 200);
+}
+
+// --- POST /api/admin/backfill-accounts (owner only, tools/admin.mjs backfill [--welcome]) ---
+
+export const BACKFILL_MAX = 20; // accounts per call: each welcome is 1 D1 call and 1 Resend call (Workers Free: 50 subrequests)
+// subscriptions rows with no account for their customer id.
+const ORPHANS = 'FROM subscriptions s WHERE NOT EXISTS (SELECT 1 FROM accounts a WHERE a.customer_id = s.customer_id)';
+const USABLE = `${ORPHANS} AND s.email IS NOT NULL AND s.tier IN (${TIER_MARKS}) AND s.status IN (${STATUS_MARKS})`;
+
+// Welcome links carry a sign-in token, so they go out only on a real https site, never a localhost Worker.
+const httpsSite = origin => {
+  const u = new URL(origin);
+  return u.protocol === 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(u.hostname);
+};
+
+// { welcome?: boolean }. Creates an account (not set up yet) for each subscriptions row that has an email, a
+// known tier and an account status but no account, oldest first, at most BACKFILL_MAX a call, with the same
+// statement the webhook uses (email key from accountEmailKey). Rows it cannot use are listed with the reason.
+// With `welcome: true` each new account that can run checks also gets the welcome, its link on this request's
+// own origin, which must then be https and not localhost (400 welcome_needs_https). Nothing is matched by email.
+// 200 { ok, created: [{ accountId, customerId, email, tier, status, welcome }], skipped: [{ customerId, reason }], more }.
+// D1 calls: 3, plus 1 per welcome.
+export async function handleAdminBackfill(request, env, ctx, deps = {}) {
+  const denied = requireAdmin(request, env);
+  if (denied) return denied;
+  const fetchFn = deps.fetch || fetch;
+  const now = deps.now || Date.now();
+  const raw = await request.text();
+  if (raw.length > 1024) return jsonResponse({ ok: false, error: 'too_large' }, 413);
+  let body;
+  try { body = raw.trim() ? JSON.parse(raw) : {}; } catch { body = null; }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return jsonResponse({ ok: false, error: 'invalid_json' }, 400);
+  if (body.welcome !== undefined && typeof body.welcome !== 'boolean') return jsonResponse({ ok: false, error: 'invalid_welcome' }, 400);
+  const origin = new URL(request.url).origin;
+  if (body.welcome === true && !httpsSite(origin)) return jsonResponse({ ok: false, error: 'welcome_needs_https' }, 400);
+  const db = env.DB;
+  try {
+    const [skippedRows, candidates] = await db.batch([
+      db.prepare(`SELECT s.customer_id, s.tier, s.status, s.email ${ORPHANS} AND (s.email IS NULL OR s.tier IS NULL OR s.tier NOT IN (${TIER_MARKS}) OR s.status NOT IN (${STATUS_MARKS})) ORDER BY s.updated_at`)
+        .bind(...TIER_LIST, ...ACCOUNT_STATUSES),
+      db.prepare(`SELECT s.customer_id, s.email ${USABLE} ORDER BY s.updated_at LIMIT ${BACKFILL_MAX}`).bind(...TIER_LIST, ...ACCOUNT_STATUSES),
+    ]);
+    const made = candidates.results.length
+      ? await db.batch(candidates.results.map(c => createStatement(db, c.customer_id, c.email, now)))
+      : [];
+    const more = (await db.prepare(`SELECT EXISTS (SELECT 1 ${USABLE}) AS more`).bind(...TIER_LIST, ...ACCOUNT_STATUSES).first('more')) === 1;
+    const out = [];
+    for (const r of made) {
+      const a = r.results[0];
+      if (!a) continue;
+      let welcome = 'not asked';
+      if (body.welcome === true) welcome = canRun(a.status) ? await sendWelcome(env, a, origin, now, fetchFn) : 'not sent (the status cannot run)';
+      const customerId = candidates.results[made.indexOf(r)].customer_id;
+      out.push({ accountId: a.id, customerId, email: a.email, tier: a.tier, status: a.status, welcome });
+    }
+    const reason = r => (!r.email ? 'no_email' : !TIER_LIST.includes(r.tier) ? 'no_known_tier' : `status_${clip(r.status, 40)}`);
+    return jsonResponse({ ok: true, created: out, skipped: skippedRows.results.map(r => ({ customerId: r.customer_id, reason: reason(r) })), more }, 200);
+  } catch (e) {
+    console.error('admin_backfill_failed', errorCode(e));
+    return jsonResponse({ ok: false, error: 'backfill_failed' }, 500);
+  }
 }

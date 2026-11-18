@@ -16,6 +16,7 @@
   <link rel="preload" href="fonts/Geist-Variable.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="css/tokens.css">
   <link rel="stylesheet" href="css/main.css">
+  <link rel="stylesheet" href="css/dashboard.css">
   <script type="module" src="js/main.js"></script>
 </head>
 <body>
@@ -73,7 +74,7 @@
           </form>
           <p class="audit-form__fallback">Signing in needs JavaScript. If you cannot turn it on, email <a href="mailto:contact@legibletechnologies.com">contact@legibletechnologies.com</a> and we will help.</p>
           <p>Not a customer yet? See <a href="/packages">pricing</a>. Trouble signing in: <a href="mailto:contact@legibletechnologies.com">contact@legibletechnologies.com</a>.</p>
-          <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
+          <script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit" async defer data-turnstile-script></script>
         </div>
       </div>
     </section>

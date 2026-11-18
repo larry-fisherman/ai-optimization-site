@@ -16,6 +16,7 @@
   <link rel="preload" href="fonts/Geist-Variable.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="css/tokens.css">
   <link rel="stylesheet" href="css/main.css">
+  <link rel="stylesheet" href="css/dashboard.css">
   <script type="module" src="js/main.js"></script>
 </head>
 <body>
@@ -52,16 +53,131 @@
       <div class="wrap">
         <div class="page__body">
           <p class="audit-form__status" role="status" aria-live="polite" data-app-status></p>
-          <div data-app-account hidden>
-            <p>Signed in as <strong data-app-email></strong>.</p>
-            <p>Plan: <span data-app-plan></span>.</p>
-            <p data-app-setup hidden>We are setting up your account: the brands to follow and the questions to check. Your results will appear here once the first daily checks have run.</p>
-            <p data-app-ready hidden>Your account is set up. The results of your daily checks will appear on this page.</p>
-            <div class="page__actions">
-              <button class="button button--pill" type="button" data-app-signout>Sign out</button>
+          <p class="dash__state dash__state--error" role="alert" data-app-error hidden>Sorry, your dashboard didn’t load. Refresh the page or <a href="/login">sign in again</a>. If it keeps happening, email <a href="mailto:contact@legibletechnologies.com">contact@legibletechnologies.com</a>.</p>
+          <div class="dash" data-app-dash hidden>
+            <section class="dash__section" aria-labelledby="dash-account">
+              <h2 class="visually-hidden" id="dash-account">Your account</h2>
+              <div class="dash__account">
+                <p class="dash__who"><span class="dash__who-label">Signed in as</span> <strong data-app-email></strong></p>
+                <p>Plan: <span data-app-plan></span></p>
+                <div class="dash__actions">
+                  <a class="button button--pill button--sm" href="https://billing.stripe.com/p/login/8x2aEW9sYaf0cYd6Q3gQE00" rel="noopener" data-app-portal>Manage subscription</a>
+                  <button class="button button--pill button--sm" type="button" data-app-signout>Sign out</button>
+                </div>
+              </div>
+              <p class="dash__banner" data-app-setup hidden>We are setting up your account: the brands to follow and the questions to check. Your results will appear here after the first daily checks have run.</p>
+              <p class="dash__banner" data-app-readonly hidden>Daily checks are paused because your subscription is not active. The results collected so far are shown below and no new ones will be added. To restart the checks, use Manage subscription or email <a href="mailto:contact@legibletechnologies.com">contact@legibletechnologies.com</a>.</p>
+              <p class="dash__banner" data-app-capped hidden>Some checks in this period were paused by a spending limit on our side. Your results for those checks are missing; Legible has been notified and will be in touch.</p>
+            </section>
+
+            <div class="dash__controls" data-app-controls hidden>
+              <div class="dash__control" data-app-brand-control hidden>
+                <label for="dash-brand">Brand</label>
+                <select id="dash-brand" data-app-brand></select>
+              </div>
+              <div class="dash__control">
+                <label for="dash-range">Period</label>
+                <select id="dash-range" data-app-range>
+                  <option value="7d">Last 7 days</option>
+                  <option value="30d">Last 30 days</option>
+                  <option value="90d">Last 90 days</option>
+                  <option value="12m">Last 12 months</option>
+                </select>
+              </div>
             </div>
+
+            <section class="dash__section" aria-labelledby="dash-overview" data-app-overview>
+              <h2 class="page__h2" id="dash-overview">Overview</h2>
+              <p class="dash__state" role="status" aria-live="polite" data-section-state></p>
+              <div data-section-body hidden>
+                <p class="dash__note" data-app-period></p>
+                <p class="dash__note" data-app-last-check></p>
+                <div class="dash__cards" data-app-cards></div>
+                <h3 class="page__h2">Named and not named, day by day</h3>
+                <p class="dash__note">For questions about your field (category prompts): on each day, how many checks named your brand and how many did not.</p>
+                <fieldset class="dash__filter" data-app-filter>
+                  <legend class="dash__legend">Engines shown in the chart</legend>
+                </fieldset>
+                <p class="chart__key" aria-hidden="true"><span><span class="chart__swatch chart__swatch--named"></span>Named</span> <span><span class="chart__swatch chart__swatch--not-named"></span>Not named</span></p>
+                <div data-app-chart></div>
+                <details class="dash__table-toggle">
+                  <summary>Show as a table</summary>
+                  <div class="table-scroll" role="region" aria-label="Named and not named per day, as a table" tabindex="0">
+                    <table class="data-table">
+                      <caption class="visually-hidden">Category checks per day for the engines shown in the chart</caption>
+                      <thead>
+                        <tr><th scope="col">Day</th><th scope="col" class="dash__num">Named</th><th scope="col" class="dash__num">Not named</th><th scope="col" class="dash__num">Category checks</th></tr>
+                      </thead>
+                      <tbody data-app-chart-rows></tbody>
+                    </table>
+                  </div>
+                </details>
+                <h3 class="page__h2">Other names the assistants gave</h3>
+                <p class="dash__note" data-app-names-note></p>
+                <ul class="dash__names" data-app-names></ul>
+              </div>
+            </section>
+
+            <section class="dash__section" aria-labelledby="dash-readability" data-app-readability-section hidden>
+              <h2 class="page__h2" id="dash-readability">Site readability findings</h2>
+              <p class="dash__note" data-app-readability-note></p>
+              <ul class="dash__list" data-app-readability></ul>
+            </section>
+
+            <section class="dash__section" aria-labelledby="dash-recommendations" data-app-recommendations-section hidden>
+              <h2 class="page__h2" id="dash-recommendations">Prioritised recommendations</h2>
+              <p class="dash__note" data-app-recommendations-note></p>
+              <ol class="dash__list dash__list--ordered" data-app-recommendations></ol>
+            </section>
+
+            <section class="dash__section" aria-labelledby="dash-grid" data-app-grid>
+              <h2 class="page__h2" id="dash-grid">Prompts by engine</h2>
+              <p class="dash__state" role="status" aria-live="polite" data-section-state></p>
+              <div data-section-body hidden>
+                <p class="dash__note">Each cell shows the latest result and on how many of the days checked the result was positive. Choose a cell to read that day’s answers.</p>
+                <p class="dash__note" data-app-grid-window></p>
+                <div class="table-scroll" role="region" aria-label="Prompts by engine" tabindex="0">
+                  <table class="data-table">
+                    <caption class="visually-hidden">Latest result per prompt and engine</caption>
+                    <thead><tr data-app-grid-head></tr></thead>
+                    <tbody data-app-grid-rows></tbody>
+                  </table>
+                </div>
+                <p class="dash__note" data-app-grid-footnote hidden>ChatGPT results come from OpenAI’s API, which can answer differently from the ChatGPT app.</p>
+                <div class="dash__drill" data-app-drill hidden>
+                  <div class="dash__drill-head">
+                    <h3 class="page__h2" tabindex="-1" data-app-drill-title>Answers</h3>
+                    <button class="button button--pill button--sm" type="button" data-app-drill-close>Close answers</button>
+                  </div>
+                  <p class="dash__state" role="status" aria-live="polite" data-app-drill-state></p>
+                  <p class="dash__note" data-app-drill-prompt></p>
+                  <div data-app-drill-answers></div>
+                </div>
+              </div>
+            </section>
+
+            <section class="dash__section" aria-labelledby="dash-reports" data-app-reports hidden>
+              <h2 class="page__h2" id="dash-reports">Monthly reports</h2>
+              <p class="dash__state" role="status" aria-live="polite" data-app-reports-state></p>
+              <div data-app-reports-body>
+                <p class="dash__note">The monthly summaries we have emailed you, newest first.</p>
+                <div class="dash__reports" data-app-reports-list></div>
+              </div>
+            </section>
+
+            <section class="dash__section" aria-labelledby="dash-prompts" data-app-prompts>
+              <h2 class="page__h2" id="dash-prompts">Your prompts</h2>
+              <p class="dash__state" role="status" aria-live="polite" data-section-state></p>
+              <div data-section-body hidden>
+                <p class="dash__note" data-app-usage></p>
+                <div data-app-brands></div>
+              </div>
+              <p class="dash__note">These are read-only here. To change your brands, prompts or competitors, email Legible at <a href="mailto:contact@legibletechnologies.com">contact@legibletechnologies.com</a> and we will make the change.</p>
+            </section>
           </div>
-          <p data-app-error hidden>Sorry, your dashboard didn’t load. Refresh the page or <a href="/login">sign in again</a>. If it keeps happening, email <a href="mailto:contact@legibletechnologies.com">contact@legibletechnologies.com</a>.</p>
+          <div class="dash__foot">
+            <p>How these results are made: each engine is asked through its API, without live web search, so the answers can differ from what the engines’ own apps show. “Named” and “recognised” are simple text checks on each answer, not a judgement of what the answer says. <a href="/methodology#plans">How the checks work</a>.</p>
+          </div>
           <p class="audit-form__fallback">The dashboard needs JavaScript. If you cannot turn it on, email <a href="mailto:contact@legibletechnologies.com">contact@legibletechnologies.com</a> and we will send your results.</p>
         </div>
       </div>

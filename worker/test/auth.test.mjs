@@ -68,7 +68,7 @@ test('retention: expired sign-in links and sessions are deleted, live ones kept,
 
   const db = countD1(d1);
   const out = await cleanupTracking({ ...RETENTION, DB: db }, NOW);
-  assert.deepEqual(out, { rawChecks: 0, rollups: 0, usage: 0, loginTokens: 2, sessions: 1, accounts: 0, rounds: 3 });
+  assert.deepEqual(out, { rawChecks: 0, rollups: 0, usage: 0, reports: 0, loginTokens: 2, sessions: 1, accounts: 0, rounds: 3 });
   assert.equal(db.counter.calls, 3, 'raw round, daily counts with the sign-in rows, account list: the same three calls as before');
   assert.deepEqual((await rows(d1, 'SELECT token_hash FROM login_tokens ORDER BY token_hash')).map(r => r.token_hash), ['live', 'live-used']);
   assert.deepEqual((await rows(d1, 'SELECT id_hash FROM sessions')).map(r => r.id_hash), ['live']);

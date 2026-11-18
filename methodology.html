@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Methodology — Legible</title>
-  <meta name="description" content="How Legible’s free automated AI visibility preview works: the questions it asks Claude, the simple text checks it applies, its limits, and what the paid plans add.">
+  <meta name="description" content="How Legible’s free automated AI visibility preview works, its limits, and how the paid plans’ daily checks ask Claude, ChatGPT, Perplexity and Gemini through their APIs.">
   <link rel="canonical" href="https://legibletechnologies.com/methodology">
   <meta name="theme-color" content="#071A2E">
   <link rel="icon" href="favicon.ico" sizes="32x32">
@@ -14,14 +14,14 @@
   <meta property="og:site_name" content="Legible">
   <meta property="og:url" content="https://legibletechnologies.com/methodology">
   <meta property="og:title" content="Methodology — Legible">
-  <meta property="og:description" content="How Legible’s free automated AI visibility preview works: the questions it asks Claude, the simple text checks it applies, its limits, and what the paid plans add.">
+  <meta property="og:description" content="How Legible’s free automated AI visibility preview works, its limits, and how the paid plans’ daily checks ask Claude, ChatGPT, Perplexity and Gemini through their APIs.">
   <meta property="og:image" content="https://legibletechnologies.com/assets/og-image.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="Legible. Your website has a new reader. Make sure it understands you.">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Methodology — Legible">
-  <meta name="twitter:description" content="How Legible’s free automated AI visibility preview works: the questions it asks Claude, the simple text checks it applies, its limits, and what the paid plans add.">
+  <meta name="twitter:description" content="How Legible’s free automated AI visibility preview works, its limits, and how the paid plans’ daily checks ask Claude, ChatGPT, Perplexity and Gemini through their APIs.">
   <meta name="twitter:image" content="https://legibletechnologies.com/assets/og-image.png">
   <!-- Sets the `js` class before first paint; see js/boot.js. -->
   <script src="js/boot.js"></script>
@@ -60,7 +60,7 @@
       "publisher": {
         "@id": "https://legibletechnologies.com/#org"
       },
-      "dateModified": "2026-11-13"
+      "dateModified": "2026-11-17"
     },
     {
       "@type": "BreadcrumbList",
@@ -137,7 +137,18 @@
             <li>It is not a measurement. It produces no rates, scores, rankings or traffic figures, and it is not the full AI Visibility Audit.</li>
           </ul>
           <h2 class="page__h2" id="plans">What the paid plans add</h2>
-          <p>Each paid plan checks a set of prompts every day across several AI engines, up to the prompts, engines and brands published for that plan on the <a href="/packages">pricing page</a>, and adds a monthly summary, prioritised recommendations and the services the plan includes. Prompts are asked the same way each time, so answers can be compared over time, and each report explains which engines were asked and what each figure means.</p>
+          <p>Each paid plan checks a set of prompts every day across several AI engines, within the limits published for that plan on the <a href="/packages">pricing page</a>, and adds a monthly summary. This is how those checks work.</p>
+          <ul class="report__list">
+            <li><strong>Which engines.</strong> Starter asks Claude, ChatGPT and Gemini. Growth and Pro ask Claude, ChatGPT, Perplexity and Gemini. Enterprise engines are agreed with each account. Every engine is asked through its API, the interface for sending a question straight to the model. ChatGPT results come from OpenAI’s API, so we label them “ChatGPT (via API)”.</li>
+            <li><strong>API answers are not app answers.</strong> An answer from an API can differ from what the ChatGPT, Claude, Gemini or Perplexity app shows a person who asks the same question. The apps add their own instructions, personalise answers to the person’s account and history, search the web live and choose which model answers. The checks show what each model says through its API, not what any one person sees in an app.</li>
+            <li><strong>How often.</strong> One check per prompt per engine per day (UTC). An engine may be unavailable on a day, and a spending limit may pause checks; a check that did not run is not counted as “Not named”.</li>
+            <li><strong>No live web search.</strong> The checks ask each engine without live web search, so answers come from what the model already knows. The exception is Perplexity, whose API searches the web by design; we keep only its answer text and do not use the sources it returns.</li>
+            <li><strong>Simple text checks.</strong> There are two kinds of prompt. For a question about your field, “Named” means your business name, one of its agreed alternative names, or your domain appears in the answer, with names matched as whole words. For a question about your business itself, “Recognised” means the answer is not empty and contains none of the phrases such as “I don’t have information” or “not familiar”. These are keyword checks, as in the free preview, and can be wrong either way.</li>
+            <li><strong>Other names.</strong> The names each assistant listed in its answer, shown as it gave them, plus any competitor set up for your brand that appears in the answer. The assistants choose these names; Legible does not.</li>
+            <li><strong>What the Legible team adds.</strong> We set up your brands, prompts and up to 10 competitors per brand with you; you do not edit them yourself. The prompt limit is a total shared across all brands on your plan. Each month the team adds site readability findings, prioritised recommendations and a review of how each assistant described your business. Whether a description is correct or out of date is the team’s judgement, not a software check.</li>
+            <li><strong>Where you see it.</strong> Customers sign in to a dashboard with a one-time link sent by email; there is no password. It shows how often you were named and recognised on each engine with a history chart, each prompt’s answers day by day, the other names given, your prompts, the team’s findings and recommendations, and past monthly reports. After each month a summary is drafted from the stored checks, the team adds its findings and review, and it is emailed to you and kept in the dashboard.</li>
+            <li><strong>How long answers are kept.</strong> Each answer is stored, cut to 4,000 characters, for 90 days. Daily counts and monthly reports are kept for 24 months. Everything is deleted 30 days after an account stops being active. The <a href="/privacy">privacy notice</a> has the details.</li>
+          </ul>
           <h2 class="page__h2" id="claims">What we do not claim</h2>
           <p>No one outside the companies that build AI assistants can see exactly how they choose what to say, and nothing we do guarantees that an assistant will mention or cite you. We publish client results only with consent and a stated method; there are none yet (see <a href="/results">results</a>). The published research we cite is on the <a href="/research">research page</a>.</p>
           <div class="page__actions">

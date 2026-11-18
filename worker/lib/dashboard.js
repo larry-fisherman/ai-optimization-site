@@ -1,11 +1,20 @@
-// The customer dashboard's read API: GET /api/dashboard/overview and GET /api/dashboard/prompts. Both are
-// `auth: true` routes: the router resolves the session (one D1 call) and passes the signed-in account, and every
+// The customer dashboard's read API: GET /api/dashboard/overview, GET /api/dashboard/prompts and
+// GET /api/dashboard/reports. All are `auth: true` routes: the router resolves the session (one D1 call) and passes the signed-in account, and every
 // query here is scoped by that account's id. No endpoint takes an account id from the client: a `brand` or
 // `prompt` id that is not the account's answers 404, exactly as one that does not exist.
 //
-// Built for D1 Free (50 queries per invocation, rows read billed): counting is done in SQL on the existing
-// indexes, and each request makes at most 3 D1 calls including the session lookup (every read of a step goes
-// in one db.batch). Dates are UTC days, YYYY-MM-DD. Nothing is written.
+// D1 calls: at most 3 per request including the session lookup (every read of a step goes in one db.batch), well
+// inside D1 Free's 50 queries per invocation. Rows read are another matter, and are billed: counting is done in
+// SQL on the existing indexes, but the raw tables are large. Worst case per load, for a Pro brand holding all
+// 300 prompts on 4 engines:
+//   - the prompt grid reads every check of the brand in its window, capped at 31 days: 300 x 4 x 31 = 37,200 rows;
+//   - the overview's other names read every mention of the brand in the same 31-day cap (up to 20 per category
+//     check, about 8 in practice) plus each mention's check by primary key: about 600,000 rows at 8 per check,
+//     up to about 1.5 million at 20;
+//   - the overview's day and engine counts read daily_rollups over up to 24 months: at most 4 x 731 = 2,924 rows.
+// A Starter brand (50 prompts, 3 engines) is about a sixth of that. Fine on Workers Paid (D1 bills rows read per
+// million); on D1 Free (5 million rows read a day, shared with the checks) a few Pro loads could use the day's
+// allowance, so Paid is required before Pro customers. Dates are UTC days, YYYY-MM-DD. Nothing is written.
 import { jsonResponse } from './http.js';
 import { canRun, limitsFor, enginesFor } from './plans.js';
 import { engineById } from './engines/index.js';
@@ -13,6 +22,7 @@ import { dayOf, isDay } from './pipeline.js';
 
 export const DEFAULT_WINDOW_DAYS = 30;
 export const MAX_WINDOW_DAYS = 731; // 24 months: a longer range is cut to the latest 731 days
+export const RAW_WINDOW_DAYS = 31; // the prompt grid and the other names read raw rows: at most the latest 31 days
 export const TOP_OTHER_NAMES = 15;
 export const MAX_ANSWER = 4000;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -46,6 +56,12 @@ export function scope(request, account, now = Date.now()) {
   return { brandId: brand === null ? null : Number(brand), from, to };
 }
 
+// The part of a window that raw-row reads use: its latest RAW_WINDOW_DAYS days. { from, to, clipped }.
+export function rawWindow(s) {
+  const earliest = dayMinus(s.to, RAW_WINDOW_DAYS - 1);
+  return s.from < earliest ? { from: earliest, to: s.to, clipped: true } : { from: s.from, to: s.to, clipped: false };
+}
+
 // The brand a request reads: the one named in `brand` if it is one of the account's active brands, otherwise
 // 404; with no `brand`, the account's first active brand (null when it has none).
 function pickBrand(brands, brandId) {
@@ -58,8 +74,27 @@ const BRANDS_SQL = 'SELECT id, name, domain FROM brands WHERE account_id = ? AND
 
 // --- GET /api/dashboard/overview ---
 
+const NOTES_SQL = `SELECT month, kind, position, engine, status, text FROM team_notes
+  WHERE brand_id = ? AND month = (SELECT MAX(month) FROM team_notes WHERE brand_id = ?) ORDER BY kind, position`;
+
+// The overview's `notes`: { month, readability: [text], recommendations: [text], descriptions: [{ engine, status,
+// text }] } from one month's team_notes rows, descriptions in plan order and for the plan's engines only; null
+// when there is nothing to show.
+export function latestNotes(rows, engineIds) {
+  if (!rows || !rows.length) return null;
+  const of = kind => rows.filter(r => r.kind === kind).sort((a, b) => a.position - b.position);
+  const readability = of('readability').map(r => r.text);
+  const recommendations = of('recommendation').map(r => r.text);
+  const descriptions = of('description').filter(r => engineIds.includes(r.engine))
+    .sort((a, b) => engineIds.indexOf(a.engine) - engineIds.indexOf(b.engine))
+    .map(r => ({ engine: r.engine, status: r.status, text: r.text }));
+  if (!readability.length && !recommendations.length && !descriptions.length) return null;
+  return { month: rows[0].month, readability, recommendations, descriptions };
+}
+
 // D1 calls: the session lookup, one batch for the account's brands, prompts and competitors, and (when it has a
-// brand) one batch for that brand's counts, other names, last check and cost-cap skips. 3 at most.
+// brand) one batch for that brand's counts, other names, last check, cost-cap skips and the team's latest notes.
+// 3 at most.
 export async function handleOverview(request, env, ctx, account, deps = {}) {
   const now = deps.now || Date.now();
   const s = scope(request, account, now);
@@ -67,6 +102,7 @@ export async function handleOverview(request, env, ctx, account, deps = {}) {
   const db = env.DB;
   const engines = planEngines(env, account);
   const engineIds = engines.map(e => e.id);
+  const names = rawWindow(s);
   try {
     const [brandRows, promptRows, competitorRows] = await db.batch([
       db.prepare(BRANDS_SQL).bind(account.id),
@@ -83,9 +119,10 @@ export async function handleOverview(request, env, ctx, account, deps = {}) {
     let otherNames = [];
     let lastCheckAt = null;
     let costCapped = false;
+    let notes = null;
     if (brand && engineIds.length) {
       const inEngines = marks(engineIds);
-      const [d, t, m, last, capped] = await db.batch([
+      const [d, t, m, last, capped, n] = await db.batch([
         // Per day and engine, from daily_rollups (its primary key is brand_id, engine, day).
         db.prepare(`SELECT day, engine, category_checks, named, brand_checks, recognised, failed, skipped FROM daily_rollups
           WHERE brand_id = ? AND engine IN (${inEngines}) AND day >= ? AND day <= ? ORDER BY day`).bind(brand.id, ...engineIds, s.from, s.to),
@@ -93,9 +130,10 @@ export async function handleOverview(request, env, ctx, account, deps = {}) {
         db.prepare(`SELECT engine, SUM(category_checks) AS category_checks, SUM(named) AS named, SUM(brand_checks) AS brand_checks,
             SUM(recognised) AS recognised, SUM(failed) AS failed, SUM(skipped) AS skipped FROM daily_rollups
           WHERE brand_id = ? AND engine IN (${inEngines}) AND day >= ? AND day <= ? GROUP BY engine`).bind(brand.id, ...engineIds, s.from, s.to),
-        // The most frequent other names in the window (raw answers are kept for RAW_RETENTION_DAYS only).
-        db.prepare(`SELECT name, COUNT(*) AS n, MAX(tracked) AS tracked FROM mentions WHERE brand_id = ? AND run_date >= ? AND run_date <= ?
-          GROUP BY name ORDER BY n DESC, name LIMIT ${TOP_OTHER_NAMES}`).bind(brand.id, s.from, s.to),
+        // The most frequent other names given by the plan's engines, in the latest 31 days of the window.
+        db.prepare(`SELECT m.name, COUNT(*) AS n, MAX(m.tracked) AS tracked FROM mentions m JOIN checks c ON c.id = m.check_id
+          WHERE m.brand_id = ? AND m.run_date >= ? AND m.run_date <= ? AND c.engine IN (${inEngines})
+          GROUP BY m.name ORDER BY n DESC, m.name LIMIT ${TOP_OTHER_NAMES}`).bind(brand.id, names.from, names.to, ...engineIds),
         // When the brand was last checked: the latest row of its latest day.
         db.prepare(`SELECT MAX(created_at) AS at FROM checks WHERE brand_id = ? AND account_id = ?
           AND run_date = (SELECT MAX(run_date) FROM checks WHERE brand_id = ? AND account_id = ?)`).bind(brand.id, account.id, brand.id, account.id),
@@ -103,6 +141,8 @@ export async function handleOverview(request, env, ctx, account, deps = {}) {
         db.prepare(`SELECT EXISTS (SELECT 1 FROM checks WHERE brand_id = ? AND account_id = ? AND status = 'skipped' AND error = 'cost_cap'
             AND run_date IN (SELECT day FROM daily_rollups WHERE brand_id = ? AND engine IN (${inEngines}) AND day >= ? AND day <= ? AND skipped > 0)) AS capped`)
           .bind(brand.id, account.id, brand.id, ...engineIds, s.from, s.to),
+        // The team's notes for the latest month that has any (migrations/0006_reports.sql), on its (brand_id, month) index.
+        db.prepare(NOTES_SQL).bind(brand.id, brand.id),
       ]);
       const order = id => engineIds.indexOf(id);
       const counts = r => ({
@@ -119,6 +159,7 @@ export async function handleOverview(request, env, ctx, account, deps = {}) {
       const at = last.results[0] && last.results[0].at;
       lastCheckAt = at == null ? null : new Date(at).toISOString();
       costCapped = !!(capped.results[0] && capped.results[0].capped);
+      notes = latestNotes(n.results, engineIds);
     }
 
     const limits = limitsFor(account);
@@ -130,6 +171,7 @@ export async function handleOverview(request, env, ctx, account, deps = {}) {
       costCapped,
       lastCheckAt,
       window: { from: s.from, to: s.to },
+      namesWindow: names,
       brand: brand ? brand.id : null,
       engines,
       limits: {
@@ -148,6 +190,7 @@ export async function handleOverview(request, env, ctx, account, deps = {}) {
       daily,
       totals,
       otherNames,
+      notes,
     }, 200);
   } catch (e) {
     console.error('dashboard_overview_failed', errorCode(e));
@@ -176,7 +219,8 @@ export async function handlePrompts(request, env, ctx, account, deps = {}) {
     const picked = pickBrand(brands, s.brandId);
     if (picked.response) return picked.response;
     const brand = picked.brand;
-    const base = { window: { from: s.from, to: s.to }, brand: brand ? brand.id : null, engines };
+    const w = rawWindow(s);
+    const base = { window: w, brand: brand ? brand.id : null, engines };
     if (!brand) return jsonResponse({ ...base, prompts: [], rows: [] }, 200);
 
     // latest: the latest day with an ok answer and its result, as 'YYYY-MM-DD' plus '1' or '0', so one MAX finds both.
@@ -190,7 +234,7 @@ export async function handlePrompts(request, env, ctx, account, deps = {}) {
           MAX(CASE WHEN status = 'ok' THEN run_date || COALESCE(named, recognised, 0) END) AS latest
         FROM checks WHERE brand_id = ? AND account_id = ? AND run_date >= ? AND run_date <= ?
           AND engine IN (${engineIds.length ? marks(engineIds) : "''"})
-        GROUP BY prompt_id, engine`).bind(brand.id, account.id, s.from, s.to, ...engineIds),
+        GROUP BY prompt_id, engine`).bind(brand.id, account.id, w.from, w.to, ...engineIds),
     ]);
     const counted = new Map(c.results.map(r => [`${r.prompt_id}:${r.engine}`, r]));
     const rows = [];
@@ -227,7 +271,7 @@ async function promptDay(request, env, account, q) {
   const engines = planEngines(env, account);
   try {
     const [p, c, m] = await db.batch([
-      db.prepare('SELECT p.id, p.brand_id, p.kind, p.text FROM prompts p JOIN brands b ON b.id = p.brand_id WHERE p.id = ? AND p.account_id = ? AND b.account_id = ?')
+      db.prepare('SELECT p.id, p.brand_id, p.kind, p.text FROM prompts p JOIN brands b ON b.id = p.brand_id WHERE p.id = ? AND p.account_id = ? AND b.account_id = ? AND p.active = 1 AND b.active = 1')
         .bind(promptId, account.id, account.id),
       db.prepare('SELECT id, engine, status, error, answer, named, recognised, model FROM checks WHERE prompt_id = ? AND run_date = ? AND account_id = ?')
         .bind(promptId, day, account.id),
@@ -256,6 +300,35 @@ async function promptDay(request, env, account, q) {
     return jsonResponse({ prompt: { id: row.id, brand: row.brand_id, kind: row.kind, text: row.text }, day, engines, answers }, 200);
   } catch (e) {
     console.error('dashboard_prompt_day_failed', errorCode(e));
+    return fail('server_error', 500);
+  }
+}
+
+// --- GET /api/dashboard/reports ---
+
+export const REPORTS_MAX = 24;
+
+// The monthly reports emailed to this account, newest month first, as plain text (the page shows it with
+// textContent): { reports: [{ id, month, brand: { id, name }, sentAt, text }] }. Drafts and failed reports are
+// never shown. At most REPORTS_MAX (a Pro report's text can run to tens of kilobytes). D1 calls: the session
+// lookup and one query, on reports (account_id, status).
+export async function handleReports(request, env, ctx, account) {
+  try {
+    const rows = (await env.DB.prepare(`SELECT r.id, r.month, r.brand_id, b.name, r.sent_at, r.text FROM reports r
+        JOIN brands b ON b.id = r.brand_id
+      WHERE r.account_id = ? AND b.account_id = ? AND r.status = 'sent'
+      ORDER BY r.month DESC, r.sent_at DESC, r.id DESC LIMIT ${REPORTS_MAX}`).bind(account.id, account.id).all()).results;
+    return jsonResponse({
+      reports: rows.map(r => ({
+        id: r.id,
+        month: r.month,
+        brand: { id: r.brand_id, name: r.name },
+        sentAt: r.sent_at == null ? null : new Date(r.sent_at).toISOString(),
+        text: typeof r.text === 'string' ? r.text : '',
+      })),
+    }, 200);
+  } catch (e) {
+    console.error('dashboard_reports_failed', errorCode(e));
     return fail('server_error', 500);
   }
 }

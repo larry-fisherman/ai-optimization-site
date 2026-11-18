@@ -5,6 +5,8 @@ import {
 } from '../lib/stripe.js';
 import { handleCheckout, handleStripeWebhook, subscriptionRow } from '../lib/checkout.js';
 import worker from '../index.js';
+import { createD1 } from './_d1.mjs';
+import { mirrorAccount, renderWelcomeEmail, WELCOME_SUBJECT } from '../lib/checkout.js';
 
 // Fake values only: never real keys (the repo's secret scan would catch real-looking ones).
 const ENV = {
@@ -14,6 +16,7 @@ const ENV = {
   STRIPE_PRICE_GROWTH: 'price_growth_fake',
   STRIPE_PRICE_PRO: 'price_pro_fake',
   OWNER_NOTIFY_EMAIL: 'owner@legible.test', RESEND_API_KEY: 'fake-resend-key',
+  SESSION_SECRET: 'fake-session-secret', // for the welcome email's sign-in link (Phase 5)
 };
 const ORIGIN = 'https://site.test';
 const ctx = () => { const p = []; return { waitUntil: x => p.push(x), done: () => Promise.all(p) }; };
@@ -134,35 +137,12 @@ test('signature verification: valid, wrong secret, stale timestamp, malformed', 
   assert.equal(await verifyStripeSignature(payload, both, 'whsec_fake', now), true);
 });
 
-function fakeDb() {
-  const state = { events: new Map(), subs: new Map() };
-  const prepare = sql => ({
-    bind: (...a) => ({
-      run: async () => {
-        if (sql.startsWith('INSERT OR IGNORE INTO stripe_events')) {
-          if (state.events.has(a[0])) return { meta: { changes: 0 } };
-          state.events.set(a[0], a[1]);
-          return { meta: { changes: 1 } };
-        }
-        if (sql.startsWith('INSERT INTO subscriptions')) {
-          const [customer_id, tier, status, email, updated_at] = a;
-          const old = state.subs.get(customer_id);
-          if (!old) state.subs.set(customer_id, { tier, status, email, updated_at });
-          else if (updated_at >= old.updated_at) state.subs.set(customer_id, { tier: tier ?? old.tier, status, email: email ?? old.email, updated_at });
-          return { meta: { changes: 1 } };
-        }
-        if (sql.startsWith('DELETE FROM stripe_events')) { state.events.delete(a[0]); return { meta: {} }; }
-        throw new Error('unexpected sql ' + sql);
-      },
-    }),
-  });
-  return { state, prepare };
-}
-
 test('webhook: 503 without secret, 400 on bad signature, processed once, replay ignored', async () => {
   const sent = [];
   const fetchFn = async (_u, init) => { sent.push(JSON.parse(init.body)); return new Response('{}'); };
-  const db = fakeDb();
+  const db = createD1(); // Phase 5: the real migrations (the webhook now batches and writes accounts)
+  const sub = () => db.prepare("SELECT tier, status, email, updated_at FROM subscriptions WHERE customer_id = 'cus_fake'").first();
+  const events = () => db.prepare('SELECT COUNT(*) AS n FROM stripe_events').first('n');
   const env = { ...ENV, DB: db };
   const event = {
     id: 'evt_test_1', type: 'checkout.session.completed', created: 1700000000,
@@ -182,15 +162,19 @@ test('webhook: 503 without secret, 400 on bad signature, processed once, replay 
   const viaAlias = await worker.fetch(new Request(ORIGIN + '/api/stripe/webhook', { method: 'POST', headers: { 'Stripe-Signature': 't=1,v1=' + '0'.repeat(64) }, body: payload }), env, ctx());
   assert.equal(viaAlias.status, 400);
   assert.equal((await hook(await signed(payload, 'whsec_other'))).status, 400);
-  assert.equal(db.state.events.size, 0);
+  assert.equal(await events(), 0);
   const ok = await hook(await signed(payload));
   assert.equal(ok.status, 200);
-  assert.deepEqual(db.state.subs.get('cus_fake'), { tier: 'growth', status: 'active', email: 'buyer@legible.test', updated_at: 1700000000000 });
-  assert.equal(sent.length, 1);
+  assert.deepEqual(await sub(), { tier: 'growth', status: 'active', email: 'buyer@legible.test', updated_at: 1700000000000 });
+  // Phase 5: the first delivery also creates the account and sends the customer a welcome, so two emails.
+  assert.equal(sent.length, 2);
+  assert.deepEqual(sent.map(m => m.to[0]).sort(), ['buyer@legible.test', 'owner@legible.test']);
+  assert.equal(await db.prepare('SELECT COUNT(*) AS n FROM accounts').first('n'), 1);
   const again = await hook(await signed(payload));
   assert.equal(again.status, 200);
   assert.equal((await again.json()).duplicate, true);
-  assert.equal(sent.length, 1);
+  assert.equal(sent.length, 2, 'a replay sends nothing');
+  assert.equal(await db.prepare('SELECT COUNT(*) AS n FROM accounts').first('n'), 1);
 });
 
 test('subscription rows for the handled events; unknown tiers are dropped', () => {
@@ -201,4 +185,332 @@ test('subscription rows for the handled events; unknown tiers are dropped', () =
   assert.equal(subscriptionRow(ev('checkout.session.completed', { customer: 'cus_1', metadata: { tier: 'enterprise' } })).tier, null);
   assert.equal(subscriptionRow(ev('charge.refunded', { customer: 'cus_1' })), null);
   assert.equal(subscriptionRow(ev('customer.subscription.updated', {})), null);
+});
+
+// --- Customer accounts from Stripe (Phase 5), on the real migrations ---
+
+function stripeWorld(patch = {}) {
+  const net = { mail: [], resendStatus: 200 };
+  const fetchFn = async (url, init) => {
+    if (url !== 'https://api.resend.com/emails') throw new Error('unexpected request');
+    if (net.resendStatus !== 200) return new Response('{}', { status: net.resendStatus });
+    net.mail.push(JSON.parse(init.body));
+    return new Response('{"id":"email-1"}');
+  };
+  const env = { ...ENV, DB: createD1(), ...patch };
+  let seq = 0;
+  // Sends one signed event through the router at `base` and waits for the work after the answer.
+  const send = async (type, object, { created = 1700000000 + seq, base = ORIGIN, id } = {}) => {
+    seq += 1;
+    const payload = JSON.stringify({ id: id || `evt_${seq}`, type, created, data: { object } });
+    const waits = [];
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = fetchFn;
+    try {
+      const res = await worker.fetch(new Request(base + '/api/stripe/webhook', { method: 'POST', headers: { 'Stripe-Signature': await signed(payload) }, body: payload }), env, { waitUntil: p => waits.push(p) });
+      await Promise.all(waits);
+      return res;
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  };
+  const accounts = () => env.DB.prepare('SELECT id, customer_id, email, normalised_email, tier, status, setup_at, inactive_since FROM accounts ORDER BY id').all().then(r => r.results);
+  return { env, net, send, accounts };
+}
+const checkout = (customer, email, tier = 'growth') => ({ customer, metadata: { tier }, customer_details: email ? { email } : undefined });
+const owner = net => net.mail.filter(m => m.to[0] === 'owner@legible.test');
+const customer = (net, to) => net.mail.filter(m => m.to[0] === to);
+
+test('checkout.session.completed: the account is created, the customer gets a welcome with a 24-hour link, the owner is told to set it up', async () => {
+  const w = stripeWorld();
+  const before = Date.now();
+  const res = await w.send('checkout.session.completed', checkout('cus_A', 'Buyer@Legible.test'), { base: 'https://staging.site.test' });
+  assert.equal(res.status, 200);
+  const [account] = await w.accounts();
+  assert.deepEqual({ ...account, id: undefined }, { id: undefined, customer_id: 'cus_A', email: 'Buyer@Legible.test', normalised_email: 'buyer@legible.test', tier: 'growth', status: 'active', setup_at: null, inactive_since: null });
+
+  const [welcome] = customer(w.net, 'Buyer@Legible.test');
+  assert.equal(welcome.subject, 'Welcome to Legible: your dashboard sign-in');
+  assert.equal(welcome.subject, WELCOME_SUBJECT);
+  const token = welcome.text.match(/^https:\/\/staging\.site\.test\/login#t=([A-Za-z0-9_-]{43})$/m)[1];
+  assert.deepEqual(welcome.text.split('\n'), [
+    'Thank you for subscribing to the Legible Growth plan.',
+    '',
+    'Once your setup is done, your dashboard will show how AI assistants answer the questions we check for you each day. Use this link to sign in:',
+    '',
+    `https://staging.site.test/login#t=${token}`,
+    '',
+    'The link works once and is valid for 24 hours. After that, sign in on this page with the email address you used at checkout, and we will email you a new link:',
+    'https://staging.site.test/login',
+    '',
+    'Before the daily checks start, we will set up your brands and the questions to check with you. Until then your dashboard shows that setup is in progress.',
+    '',
+    'Legible Technologies. Questions: contact@legibletechnologies.com',
+  ]);
+  assert.ok(welcome.html.includes(`<a href="https://staging.site.test/login#t=${token}">`));
+  assert.ok(!/lucas|founder/i.test(welcome.subject + welcome.text + welcome.html));
+  // The link: only its hash stored, for this account, valid for 24 hours.
+  const link = await w.env.DB.prepare('SELECT token_hash, account_id, created_at, expires_at, used_at FROM login_tokens').first();
+  assert.equal(link.token_hash, await hmacHex('fake-session-secret', token));
+  assert.equal(link.account_id, account.id);
+  assert.equal(link.expires_at - link.created_at, 24 * 60 * 60 * 1000);
+  assert.ok(link.created_at >= before && link.used_at === null);
+
+  const [notice] = owner(w.net);
+  assert.equal(notice.subject, 'New customer: set up account');
+  assert.deepEqual(notice.text.split('\n'), [
+    'Event: checkout.session.completed', 'Customer: cus_A', 'Tier: growth', 'Status: active', 'Email: Buyer@Legible.test',
+    'New customer: set up account', `Account id: ${account.id}`, 'Email: Buyer@Legible.test', 'Tier: growth', 'Welcome email: sent',
+    `Set up their brands, prompts and competitors: node tools/admin.mjs setup <file.json>, with "accountId": ${account.id} in the file.`,
+  ]);
+  assert.ok(!notice.text.includes(token), 'the owner never sees the token');
+  assert.equal(w.net.mail.length, 2);
+});
+
+test('the welcome email escapes its values', () => {
+  const mail = renderWelcomeEmail('https://site.test/login#t=a"b<c>', 'https://site.test/login', 'pro');
+  assert.ok(mail.html.includes('href="https://site.test/login#t=a&quot;b&lt;c&gt;"'));
+  assert.ok(!mail.html.includes('a"b<c>'));
+  assert.ok(mail.text.startsWith('Thank you for subscribing to the Legible Pro plan.'));
+});
+
+test('a replay sends nothing and creates nothing; no email in the event: no account and no welcome, the owner is told', async () => {
+  const w = stripeWorld();
+  await w.send('checkout.session.completed', checkout('cus_A', 'buyer@legible.test'), { id: 'evt_same' });
+  assert.equal(w.net.mail.length, 2);
+  const again = await w.send('checkout.session.completed', checkout('cus_A', 'buyer@legible.test'), { id: 'evt_same' });
+  assert.equal((await again.json()).duplicate, true);
+  assert.equal(w.net.mail.length, 2);
+  assert.equal((await w.accounts()).length, 1);
+  assert.equal(await w.env.DB.prepare('SELECT COUNT(*) AS n FROM login_tokens').first('n'), 1);
+
+  const res = await w.send('checkout.session.completed', checkout('cus_B', null));
+  assert.equal(res.status, 200);
+  assert.equal((await w.accounts()).length, 1);
+  assert.equal(w.net.mail.length, 3);
+  const notice = owner(w.net).at(-1);
+  assert.equal(notice.subject, 'Stripe: checkout.session.completed');
+  assert.ok(notice.text.includes('Account: none for this customer, and Stripe has given no email, so none was created'));
+});
+
+test('subscription events mirror status and tier by customer id, set and clear inactive_since, and never match by email', async () => {
+  const w = stripeWorld();
+  await w.send('checkout.session.completed', checkout('cus_A', 'buyer@legible.test', 'starter'));
+  const id = (await w.accounts())[0].id;
+  const row = async () => (await w.accounts()).find(a => a.id === id);
+
+  await w.send('customer.subscription.updated', { customer: 'cus_A', status: 'past_due', metadata: { tier: 'pro' } });
+  assert.deepEqual([(await row()).status, (await row()).tier, (await row()).inactive_since], ['past_due', 'pro', null]);
+  const t0 = Date.now();
+  await w.send('customer.subscription.updated', { customer: 'cus_A', status: 'unpaid', metadata: {} });
+  const unpaid = await row();
+  assert.deepEqual([unpaid.status, unpaid.tier], ['unpaid', 'pro'], 'no tier in the event keeps the stored tier');
+  assert.ok(unpaid.inactive_since >= t0);
+  await w.send('customer.subscription.deleted', { customer: 'cus_A', status: 'canceled' });
+  assert.deepEqual([(await row()).status, (await row()).inactive_since], ['canceled', unpaid.inactive_since], 'kept from when it first stopped');
+  await w.send('customer.subscription.updated', { customer: 'cus_A', status: 'active', metadata: { tier: 'pro' } });
+  assert.deepEqual([(await row()).status, (await row()).inactive_since], ['active', null]);
+  assert.ok(owner(w.net).at(-1).text.includes(`Account ${id}: status active, tier pro`));
+
+  // An event older than the stored one changes neither the subscription nor the account.
+  await w.send('customer.subscription.deleted', { customer: 'cus_A' }, { created: 1600000000 });
+  assert.equal((await row()).status, 'active');
+  assert.ok(owner(w.net).at(-1).text.includes(`Account ${id}: status active, tier pro`), 'the account still equals the stored row');
+  // invoice.payment_failed stores "payment_failed", which is not an account status: the account is left as it is.
+  await w.send('invoice.payment_failed', { customer: 'cus_A', customer_email: 'buyer@legible.test' });
+  assert.equal((await row()).status, 'active');
+  assert.ok(owner(w.net).at(-1).text.includes(`Account ${id}: unchanged (the stored status payment_failed is not an account status)`));
+
+  // An account the owner made by hand for the same address, with no customer id, is never matched by email:
+  // a checkout for a new customer id creates its own account.
+  await w.env.DB.prepare("INSERT INTO accounts (customer_id, email, normalised_email, tier, status, created_at, updated_at) VALUES (NULL, 'hand@legible.test', 'hand@legible.test', 'starter', 'active', 1, 1)").run();
+  await w.send('checkout.session.completed', checkout('cus_H', 'hand@legible.test'));
+  const hand = (await w.accounts()).filter(a => a.email === 'hand@legible.test');
+  assert.deepEqual(hand.map(a => a.customer_id), [null, 'cus_H']);
+  // A subscription event for an unknown customer creates nothing (it carries no email).
+  await w.send('customer.subscription.updated', { customer: 'cus_unknown', status: 'active', metadata: { tier: 'pro' } });
+  assert.ok(!(await w.accounts()).some(a => a.customer_id === 'cus_unknown'));
+});
+
+test('a failure in the account step or the welcome never fails the webhook, the subscription row or the owner notice', async () => {
+  const logged = [];
+  const realError = console.error;
+  console.error = (...args) => logged.push(args.join(' '));
+  try {
+    // Resend refuses the welcome: the account exists, the owner is told it was not sent.
+    const w = stripeWorld();
+    w.net.resendStatus = 500;
+    let res = await w.send('checkout.session.completed', checkout('cus_A', 'buyer@legible.test'));
+    assert.equal(res.status, 200);
+    assert.equal((await w.accounts()).length, 1);
+
+    // The accounts table is unusable: the webhook still answers 200, the subscription is stored, the owner is told.
+    const sent = [];
+    const db = createD1();
+    db.sqlite.exec('DROP TABLE accounts');
+    const env = { ...ENV, DB: db };
+    const payload = JSON.stringify({ id: 'evt_x', type: 'checkout.session.completed', created: 1700000000, data: { object: checkout('cus_X', 'x@legible.test') } });
+    const c = ctx();
+    res = await handleStripeWebhook(new Request(ORIGIN + '/api/stripe-webhook', { method: 'POST', headers: { 'Stripe-Signature': await signed(payload) }, body: payload }), env, c,
+      { fetch: async (_u, init) => { sent.push(JSON.parse(init.body)); return new Response('{}'); } });
+    await c.done();
+    assert.equal(res.status, 200);
+    assert.equal(await db.prepare("SELECT status FROM subscriptions WHERE customer_id = 'cus_X'").first('status'), 'active');
+    assert.equal(sent.length, 1);
+    assert.ok(sent[0].text.includes('Account step failed (no such table): check this customer with node tools/admin.mjs show --customer-id cus_X, or run node tools/admin.mjs backfill.'));
+    // mirrorAccount itself never throws.
+    const out = await mirrorAccount({ DB: { prepare: () => { throw new Error('D1_ERROR: x@legible.test'); } } }, 'customer.subscription.deleted', { customer: 'cus_X', status: 'canceled' }, { now: 1 });
+    assert.equal(out.created, false);
+  } finally {
+    console.error = realError;
+  }
+  assert.ok(logged.includes('welcome_failed resend_500'));
+  assert.ok(logged.every(l => !l.includes('@')), 'no address logged');
+});
+
+test('POST /api/admin/backfill-accounts: accounts for subscriptions with an email and no account, welcomes only when asked', async () => {
+  const w = stripeWorld({ ADMIN_API_TOKEN: 'fake-admin-token' });
+  const db = w.env.DB;
+  const sub = (customer, tier, status, email, at) => db.prepare('INSERT INTO subscriptions (customer_id, tier, status, email, updated_at) VALUES (?, ?, ?, ?, ?)').bind(customer, tier, status, email, at).run();
+  await sub('cus_1', 'starter', 'active', 'One@Legible.test', 1);
+  await sub('cus_2', 'pro', 'canceled', 'two@legible.test', 2);
+  await sub('cus_3', 'growth', 'active', null, 3); // no email: left alone
+  await sub('cus_4', null, 'active', 'four@legible.test', 4); // no tier
+  await sub('cus_5', 'growth', 'payment_failed', 'five@legible.test', 5); // not an account status
+  await sub('cus_6', 'growth', 'active', 'six@legible.test', 6);
+  await db.prepare("INSERT INTO accounts (customer_id, email, normalised_email, tier, status, created_at, updated_at) VALUES ('cus_6', 'six@legible.test', 'six@legible.test', 'growth', 'active', 1, 1)").run();
+  const call = async (body, token = 'fake-admin-token') => {
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => { w.net.mail.push(JSON.parse(init.body)); return new Response('{}'); };
+    try {
+      return await worker.fetch(new Request('https://admin.site.test/api/admin/backfill-accounts', {
+        method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      }), w.env, {});
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  };
+  assert.equal((await call({}, 'wrong')).status, 401);
+  assert.equal((await call({ welcome: 'yes' })).status, 400);
+
+  let res = await call({});
+  assert.equal(res.status, 200);
+  const out = await res.json();
+  assert.deepEqual(out.created.map(a => [a.customerId, a.email, a.tier, a.status, a.welcome]), [
+    ['cus_1', 'One@Legible.test', 'starter', 'active', 'not asked'],
+    ['cus_2', 'two@legible.test', 'pro', 'canceled', 'not asked'],
+  ]);
+  assert.deepEqual(out.skipped, [{ customerId: 'cus_3', reason: 'no_email' }, { customerId: 'cus_4', reason: 'no_known_tier' }, { customerId: 'cus_5', reason: 'status_payment_failed' }]);
+  assert.equal(out.more, false);
+  assert.equal(w.net.mail.length, 0, 'no welcome unless asked');
+  const rows = (await w.accounts()).filter(a => ['cus_1', 'cus_2'].includes(a.customer_id));
+  assert.deepEqual(rows.map(a => [a.normalised_email, a.setup_at, a.inactive_since === null]), [['one@legible.test', null, true], ['two@legible.test', null, false]]);
+
+  // Again: nothing new. With --welcome on a fresh row: only a runnable account is emailed, on the request's origin.
+  res = await call({ welcome: true });
+  assert.deepEqual((await res.json()).created, []);
+  await sub('cus_7', 'growth', 'trialing', 'seven@legible.test', 7);
+  await sub('cus_8', 'growth', 'unpaid', 'eight@legible.test', 8);
+  const third = await (await call({ welcome: true })).json();
+  assert.deepEqual(third.created.map(a => [a.customerId, a.welcome]), [['cus_7', 'sent'], ['cus_8', 'not sent (the status cannot run)']]);
+  assert.equal(w.net.mail.length, 1);
+  assert.deepEqual(w.net.mail[0].to, ['seven@legible.test']);
+  assert.match(w.net.mail[0].text, /^https:\/\/admin\.site\.test\/login#t=[A-Za-z0-9_-]{43}$/m);
+});
+
+test('backfill: at most 20 accounts a call, and `more` says when to run it again', async () => {
+  const w = stripeWorld({ ADMIN_API_TOKEN: 'fake-admin-token' });
+  for (let i = 0; i < 23; i++) {
+    await w.env.DB.prepare("INSERT INTO subscriptions (customer_id, tier, status, email, updated_at) VALUES (?, 'starter', 'active', ?, ?)").bind(`cus_${i}`, `b${i}@legible.test`, i).run();
+  }
+  const call = () => worker.fetch(new Request('https://site.test/api/admin/backfill-accounts', { method: 'POST', headers: { Authorization: 'Bearer fake-admin-token' }, body: '' }), w.env, {});
+  const first = await (await call()).json();
+  assert.equal(first.created.length, 20);
+  assert.equal(first.more, true);
+  const second = await (await call()).json();
+  assert.equal(second.created.length, 3);
+  assert.equal(second.more, false);
+  assert.equal((await w.accounts()).length, 23);
+});
+
+test('out of order: a newer subscription update stored first, then the older checkout: one account with the stored status, one welcome, the email kept', async () => {
+  const w = stripeWorld();
+  // The update (no email) is newer and arrives first: no account yet, nothing created.
+  await w.send('customer.subscription.updated', { customer: 'cus_late', status: 'past_due', metadata: { tier: 'pro' } }, { created: 1700000100 });
+  assert.equal((await w.accounts()).length, 0);
+  // The older checkout: its upsert is ignored, but its email is kept and the account is made from the stored row.
+  const res = await w.send('checkout.session.completed', checkout('cus_late', 'late@legible.test', 'pro'), { created: 1700000000, id: 'evt_late_checkout' });
+  assert.equal(res.status, 200);
+  assert.deepEqual(await w.env.DB.prepare("SELECT tier, status, email FROM subscriptions WHERE customer_id = 'cus_late'").first(), { tier: 'pro', status: 'past_due', email: 'late@legible.test' });
+  const accounts = await w.accounts();
+  assert.equal(accounts.length, 1);
+  assert.deepEqual([accounts[0].status, accounts[0].tier, accounts[0].normalised_email, accounts[0].inactive_since], ['past_due', 'pro', 'late@legible.test', null]);
+  assert.equal(customer(w.net, 'late@legible.test').length, 1, 'one welcome');
+  assert.equal(owner(w.net).at(-1).subject, 'New customer: set up account');
+  // A replay sends nothing; a later email never replaces the stored one.
+  const before = w.net.mail.length;
+  assert.equal((await (await w.send('checkout.session.completed', checkout('cus_late', 'late@legible.test', 'pro'), { created: 1700000000, id: 'evt_late_checkout' })).json()).duplicate, true);
+  assert.equal(w.net.mail.length, before);
+  await w.send('invoice.payment_failed', { customer: 'cus_late', customer_email: 'other@legible.test' }, { created: 1600000000 });
+  assert.equal(await w.env.DB.prepare("SELECT email FROM subscriptions WHERE customer_id = 'cus_late'").first('email'), 'late@legible.test');
+
+  // An older checkout whose stored status cannot run (deleted first): the account is created read-only, with no welcome.
+  await w.send('customer.subscription.deleted', { customer: 'cus_gone', status: 'canceled', metadata: { tier: 'starter' } }, { created: 1700000100 });
+  await w.send('checkout.session.completed', checkout('cus_gone', 'gone@legible.test', 'starter'), { created: 1700000000 });
+  const gone = (await w.accounts()).find(a => a.customer_id === 'cus_gone');
+  assert.equal(gone.status, 'canceled');
+  assert.ok(gone.inactive_since > 0);
+  assert.equal(customer(w.net, 'gone@legible.test').length, 0);
+  assert.ok(owner(w.net).at(-1).text.includes('Welcome email: not sent (the stored status cannot run checks)'));
+});
+
+test('the account is written before the webhook answers, and reverse-order or concurrent deliveries end equal to the stored row', async () => {
+  const w = stripeWorld();
+  await w.send('checkout.session.completed', checkout('cus_C', 'c@legible.test', 'growth'), { created: 1700000000 });
+  // Written before the answer: no waitUntil work is needed to see it.
+  const payload = JSON.stringify({ id: 'evt_sync', type: 'customer.subscription.updated', created: 1700000010, data: { object: { customer: 'cus_C', status: 'past_due', metadata: {} } } });
+  const res = await handleStripeWebhook(new Request(ORIGIN + '/api/stripe-webhook', { method: 'POST', headers: { 'Stripe-Signature': await signed(payload) }, body: payload }), w.env, { waitUntil: () => {} }, { fetch: async () => new Response('{}') });
+  assert.equal(res.status, 200);
+  assert.equal((await w.accounts())[0].status, 'past_due');
+
+  const state = async () => {
+    const sub = await w.env.DB.prepare("SELECT status, tier FROM subscriptions WHERE customer_id = 'cus_C'").first();
+    const acc = (await w.accounts())[0];
+    return { sub, acc: { status: acc.status, tier: acc.tier } };
+  };
+  // Reverse order: the deletion (newer) first, then an older update. Both end canceled.
+  await w.send('customer.subscription.deleted', { customer: 'cus_C', status: 'canceled' }, { created: 1700000030 });
+  await w.send('customer.subscription.updated', { customer: 'cus_C', status: 'active', metadata: { tier: 'pro' } }, { created: 1700000020 });
+  let st = await state();
+  assert.deepEqual(st.sub, { status: 'canceled', tier: 'growth' });
+  assert.deepEqual(st.acc, st.sub);
+  // Concurrent: several events at once, in shuffled order; the account ends equal to the stored (newest) row.
+  await Promise.all([
+    w.send('customer.subscription.updated', { customer: 'cus_C', status: 'active', metadata: { tier: 'pro' } }, { created: 1700000050 }),
+    w.send('customer.subscription.updated', { customer: 'cus_C', status: 'past_due', metadata: { tier: 'starter' } }, { created: 1700000040 }),
+    w.send('customer.subscription.deleted', { customer: 'cus_C', status: 'canceled' }, { created: 1700000045 }),
+  ]);
+  st = await state();
+  assert.deepEqual(st.sub, { status: 'active', tier: 'pro' });
+  assert.deepEqual(st.acc, st.sub);
+  assert.equal((await w.accounts())[0].inactive_since, null);
+});
+
+test('backfill --welcome needs an https site that is not localhost', async () => {
+  const w = stripeWorld({ ADMIN_API_TOKEN: 'fake-admin-token' });
+  for (const base of ['http://localhost:8787', 'https://localhost:8787', 'http://site.test']) {
+    const res = await worker.fetch(new Request(`${base}/api/admin/backfill-accounts`, { method: 'POST', headers: { Authorization: 'Bearer fake-admin-token' }, body: '{"welcome":true}' }), w.env, {});
+    assert.equal(res.status, 400, base);
+    assert.deepEqual(await res.json(), { ok: false, error: 'welcome_needs_https' });
+  }
+  // Without welcome a local run is fine.
+  assert.equal((await worker.fetch(new Request('http://localhost:8787/api/admin/backfill-accounts', { method: 'POST', headers: { Authorization: 'Bearer fake-admin-token' }, body: '{}' }), w.env, {})).status, 200);
+});
+
+test('backfill stores the email key with accountEmailKey, so the account can sign in', async () => {
+  const w = stripeWorld({ ADMIN_API_TOKEN: 'fake-admin-token' });
+  await w.env.DB.prepare("INSERT INTO subscriptions (customer_id, tier, status, email, updated_at) VALUES ('cus_u', 'starter', 'active', ?, 1)").bind(' ÉLODIE@Legible.test\t').run();
+  const res = await worker.fetch(new Request('https://site.test/api/admin/backfill-accounts', { method: 'POST', headers: { Authorization: 'Bearer fake-admin-token' }, body: '{}' }), w.env, {});
+  assert.equal(res.status, 200);
+  assert.equal((await w.accounts())[0].normalised_email, 'élodie@legible.test');
 });

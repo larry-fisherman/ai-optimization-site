@@ -10,6 +10,9 @@ import {
 } from './plans.js';
 import { enqueueDaily, sendDigest, dayOf, isDay } from './pipeline.js';
 import { cleanupTracking } from './retention.js';
+import {
+  isMonth, monthOf, previousMonth, NOTE_STATUSES, MAX_NOTE, MAX_NOTES, enqueueMonthly, listReports, previewReport, sendReport,
+} from './monthly.js';
 
 export const MAX_ADMIN_BODY = 256 * 1024;
 
@@ -331,14 +334,16 @@ export async function handleAdminProbe(request, env, ctx, deps = {}) {
   }, 200);
 }
 
-export const TRIGGER_JOBS = Object.freeze(['daily', 'cleanup', 'digest']);
+export const TRIGGER_JOBS = Object.freeze(['daily', 'cleanup', 'digest', 'monthly']);
 
-// POST /api/admin/trigger { job: 'daily' | 'cleanup' | 'digest', day?, retry? }: runs one scheduled job now,
-// inline, and answers with a summary. `daily` only enqueues (and only when TRACKING_ENABLED is "true"); the queue
-// does the checks. `day` (YYYY-MM-DD, UTC): for `daily` the run date, today (the default) or yesterday only,
-// because the spend caps are counted per run date; for `digest` the day reported, yesterday by default and
-// never a future day; `cleanup` takes no day. `retry: true` (daily only) re-runs that day's failed and skipped
-// checks: see pipeline.js. deps.cleanup is the audit cleanup from worker/index.js.
+// POST /api/admin/trigger { job: 'daily' | 'cleanup' | 'digest' | 'monthly', day?, month?, retry? }: runs one
+// scheduled job now, inline, and answers with a summary. `daily` only enqueues (and only when TRACKING_ENABLED is
+// "true"); the queue does the checks. `day` (YYYY-MM-DD, UTC): for `daily` the run date, today (the default) or
+// yesterday only, because the spend caps are counted per run date; for `digest` the day reported, yesterday by
+// default and never a future day; `cleanup` and `monthly` take no day. `monthly` enqueues the monthly reports of
+// `month` (YYYY-MM, a past month only; the month before by default), as the 03:00 cron does on the 2nd: brands
+// that already have a draft or a sent report for it are left out. `retry: true` (daily only) re-runs that day's
+// failed and skipped checks: see pipeline.js. deps.cleanup is the audit cleanup from worker/index.js.
 export async function handleAdminTrigger(request, env, ctx, deps = {}) {
   const denied = requireAdmin(request, env);
   if (denied) return denied;
@@ -346,12 +351,13 @@ export async function handleAdminTrigger(request, env, ctx, deps = {}) {
   const now = deps.now || Date.now();
   const read = await readJson(request);
   if (read.response) return read.response;
-  const { job, day, retry } = read.body;
+  const { job, day, month, retry } = read.body;
   if (!TRIGGER_JOBS.includes(job)) return invalid('invalid_job', { allowed: TRIGGER_JOBS });
   const today = dayOf(now);
   const yesterday = dayOf(now - 24 * 60 * 60 * 1000);
+  if (month !== undefined && (job !== 'monthly' || !isMonth(month) || month >= monthOf(now))) return invalid('invalid_month');
   if (day !== undefined) {
-    if (!isDay(day) || job === 'cleanup') return invalid('invalid_day');
+    if (!isDay(day) || job === 'cleanup' || job === 'monthly') return invalid('invalid_day');
     if (job === 'daily' && day !== today && day !== yesterday) return invalid('invalid_day', { allowed: [today, yesterday] });
     if (job === 'digest' && day > today) return invalid('invalid_day');
   }
@@ -359,6 +365,10 @@ export async function handleAdminTrigger(request, env, ctx, deps = {}) {
   try {
     if (job === 'daily') {
       const out = await enqueueDaily(env, now, day || today, { retry: retry === true });
+      return jsonResponse({ ok: true, job, ...out }, 200);
+    }
+    if (job === 'monthly') {
+      const out = await enqueueMonthly(env, now, month || previousMonth(monthOf(now)));
       return jsonResponse({ ok: true, job, ...out }, 200);
     }
     if (job === 'cleanup') {
@@ -370,5 +380,112 @@ export async function handleAdminTrigger(request, env, ctx, deps = {}) {
   } catch (e) {
     console.error('admin_trigger_failed', job, errorCode(e));
     return jsonResponse({ ok: false, error: 'trigger_failed', job }, 500);
+  }
+}
+
+// --- Team notes (Phase 7) ---
+
+// One list of note texts: an array of at most MAX_NOTES strings, each 1 to MAX_NOTE characters after cleaning.
+// A missing list is empty. Returns the cleaned list, or { reason, index } for the first bad entry.
+function parseNoteList(value, name) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > MAX_NOTES) return { reason: `invalid_${name}` };
+  const out = [];
+  for (let i = 0; i < value.length; i++) {
+    const text = cleanText(value[i]);
+    if (text.length < 1 || text.length > MAX_NOTE) return { reason: `invalid_${name}`, index: i };
+    out.push(text);
+  }
+  return out;
+}
+
+// The notes of a POST /api/admin/notes body. Returns { notes } or { reason, ...where }.
+export function parseNotes(body) {
+  const readability = parseNoteList(body.readability, 'readability');
+  if (!Array.isArray(readability)) return readability;
+  const recommendations = parseNoteList(body.recommendations, 'recommendations');
+  if (!Array.isArray(recommendations)) return recommendations;
+  const descriptions = [];
+  if (body.descriptions !== undefined) {
+    if (!Array.isArray(body.descriptions) || body.descriptions.length > MAX_NOTES) return { reason: 'invalid_descriptions' };
+    for (let i = 0; i < body.descriptions.length; i++) {
+      const d = body.descriptions[i];
+      if (!d || typeof d !== 'object' || Array.isArray(d)) return { reason: 'invalid_descriptions', index: i };
+      if (!ENGINE_IDS.includes(d.engine)) return { reason: 'invalid_engine', index: i, allowed: ENGINE_IDS };
+      if (descriptions.some(x => x.engine === d.engine)) return { reason: 'duplicate_engine', index: i };
+      if (!NOTE_STATUSES.includes(d.status)) return { reason: 'invalid_status', index: i, allowed: NOTE_STATUSES };
+      const text = cleanText(d.text);
+      if (text.length < 1 || text.length > MAX_NOTE) return { reason: 'invalid_description_text', index: i };
+      descriptions.push({ engine: d.engine, status: d.status, text });
+    }
+  }
+  return { notes: { readability, recommendations, descriptions } };
+}
+
+// POST /api/admin/notes { brandId, month, readability: [text], recommendations: [text], descriptions: [{ engine, status, text }] }
+// Replaces that brand and month's notes with these (an empty or missing list clears that kind). Each text is 1 to
+// 500 characters, at most 10 per list, one description per engine; status is correct, outdated or incorrect.
+// 404 when the brand does not exist. D1 calls: 2 (the brand lookup, one batch for the delete and the inserts).
+// Answers with the notes as stored.
+export async function handleAdminNotes(request, env, ctx, deps = {}) {
+  const denied = requireAdmin(request, env);
+  if (denied) return denied;
+  const now = deps.now || Date.now();
+  const read = await readJson(request);
+  if (read.response) return read.response;
+  const body = read.body;
+  if (!Number.isInteger(body.brandId) || body.brandId < 1) return invalid('invalid_brand_id');
+  if (!isMonth(body.month)) return invalid('invalid_month');
+  const parsed = parseNotes(body);
+  if (!parsed.notes) {
+    const { reason, ...where } = parsed;
+    return invalid(reason, where);
+  }
+  const { readability, recommendations, descriptions } = parsed.notes;
+  const db = env.DB;
+  try {
+    const brand = await db.prepare('SELECT id, name FROM brands WHERE id = ?').bind(body.brandId).first();
+    if (!brand) return jsonResponse({ ok: false, error: 'brand_not_found' }, 404);
+    const insert = 'INSERT INTO team_notes (brand_id, month, kind, position, engine, status, text, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)';
+    const writes = [db.prepare('DELETE FROM team_notes WHERE brand_id = ? AND month = ?').bind(brand.id, body.month)];
+    readability.forEach((text, i) => writes.push(db.prepare(insert).bind(brand.id, body.month, 'readability', i + 1, null, null, text, now)));
+    recommendations.forEach((text, i) => writes.push(db.prepare(insert).bind(brand.id, body.month, 'recommendation', i + 1, null, null, text, now)));
+    descriptions.forEach((d, i) => writes.push(db.prepare(insert).bind(brand.id, body.month, 'description', i + 1, d.engine, d.status, d.text, now)));
+    await db.batch(writes);
+    return jsonResponse({ ok: true, brand: { id: brand.id, name: brand.name }, month: body.month, readability, recommendations, descriptions }, 200);
+  } catch (e) {
+    console.error('admin_notes_failed', errorCode(e));
+    return jsonResponse({ ok: false, error: 'notes_failed' }, 500);
+  }
+}
+
+// --- Monthly reports (Phase 7) ---
+
+export const REPORT_ACTIONS = Object.freeze(['list', 'preview', 'send']);
+
+// POST /api/admin/reports
+//   { action: 'list', month? }   the reports (all months, or one), newest month first, without their text
+//   { action: 'preview', id }    the report rebuilt now with the current notes: subject, text and html; sends nothing
+//   { action: 'send', id }       rebuilds it with the current notes and emails the customer, once (409 already_sent after)
+// A report whose account can no longer run, whose brand is switched off, or whose month's checks are gone answers
+// 409 with that reason and sends nothing. See worker/lib/monthly.js.
+export async function handleAdminReports(request, env, ctx, deps = {}) {
+  const denied = requireAdmin(request, env);
+  if (denied) return denied;
+  const now = deps.now || Date.now();
+  const read = await readJson(request);
+  if (read.response) return read.response;
+  const { action, month, id } = read.body;
+  if (!REPORT_ACTIONS.includes(action)) return invalid('invalid_action', { allowed: REPORT_ACTIONS });
+  if (action === 'list' && month !== undefined && !isMonth(month)) return invalid('invalid_month');
+  if (action !== 'list' && (!Number.isInteger(id) || id < 1)) return invalid('invalid_id');
+  try {
+    const out = action === 'list' ? await listReports(env, month)
+      : action === 'preview' ? await previewReport(env, id)
+        : await sendReport(env, id, now, deps.fetch || fetch);
+    return jsonResponse(out.body, out.status);
+  } catch (e) {
+    console.error('admin_reports_failed', action, errorCode(e));
+    return jsonResponse({ ok: false, error: 'reports_failed', action }, 500);
   }
 }

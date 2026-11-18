@@ -624,14 +624,14 @@ test('retention: raw answers go after RAW_RETENTION_DAYS and daily counts after 
   await addCheck(env, { day: '2026-11-14' });
   const db = countD1(env.DB);
   const out = await cleanupTracking({ ...env, DB: db }, NOW);
-  assert.deepEqual(out, { rawChecks: 3, rollups: 1, usage: 1, loginTokens: 0, sessions: 0, accounts: 0, rounds: 3 });
+  assert.deepEqual(out, { rawChecks: 3, rollups: 1, usage: 1, reports: 0, loginTokens: 0, sessions: 0, accounts: 0, rounds: 3 });
   assert.equal(db.counter.calls, 3);
   assert.deepEqual((await rows(env, 'SELECT run_date FROM checks ORDER BY run_date')).map(r => r.run_date), ['2026-08-17', '2026-11-14']);
   assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM mentions'), 2);
   assert.deepEqual((await rows(env, 'SELECT day FROM daily_rollups ORDER BY day')).map(r => r.day), ['2024-11-15', '2026-08-16', '2026-08-17', '2026-11-14']);
   assert.deepEqual((await rows(env, 'SELECT day FROM usage_daily ORDER BY day')).map(r => r.day), ['2024-11-15', '2026-08-16', '2026-08-17', '2026-11-14']);
   // A second run finds nothing.
-  assert.deepEqual(await cleanupTracking(env, NOW), { rawChecks: 0, rollups: 0, usage: 0, loginTokens: 0, sessions: 0, accounts: 0, rounds: 3 });
+  assert.deepEqual(await cleanupTracking(env, NOW), { rawChecks: 0, rollups: 0, usage: 0, reports: 0, loginTokens: 0, sessions: 0, accounts: 0, rounds: 3 });
 });
 
 test('retention: an empty or invalid period switches that part off', async () => {
@@ -642,7 +642,7 @@ test('retention: an empty or invalid period switches that part off', async () =>
   await addCheck(env, { day: '2020-01-01' });
   const before = await tableCounts(env);
   // One D1 call remains with every period off: the expired sign-in rows, which no retention var governs.
-  assert.deepEqual(await cleanupTracking(env, NOW), { rawChecks: 0, rollups: 0, usage: 0, loginTokens: 0, sessions: 0, accounts: 0, rounds: 1 });
+  assert.deepEqual(await cleanupTracking(env, NOW), { rawChecks: 0, rollups: 0, usage: 0, reports: 0, loginTokens: 0, sessions: 0, accounts: 0, rounds: 1 });
   assert.deepEqual(await tableCounts(env), before);
 });
 
@@ -798,12 +798,12 @@ test('trigger: owner only, routed without an Origin, bad input refused', async (
   assert.equal((await worker.fetch(triggerReq({ job: 'daily' }, 'wrong'), env, {})).status, 401);
   assert.equal((await worker.fetch(triggerReq({ job: 'daily' }), { ...env, ADMIN_API_TOKEN: '' }, {})).status, 503);
   assert.equal((await worker.fetch(new Request('https://site.test/api/admin/trigger'), env, {})).status, 405);
-  for (const [body, error] of [[{ job: 'monthly' }, 'invalid_job'], [{}, 'invalid_job'], [{ job: 'daily', day: 'today' }, 'invalid_day'], [{ job: 'digest', day: 20261115 }, 'invalid_day']]) {
+  for (const [body, error] of [[{ job: 'weekly' }, 'invalid_job'], [{}, 'invalid_job'], [{ job: 'daily', day: 'today' }, 'invalid_day'], [{ job: 'digest', day: 20261115 }, 'invalid_day']]) {
     const res = await worker.fetch(triggerReq(body), env, {});
     assert.equal(res.status, 400, error);
     const out = await res.json();
     assert.equal(out.error, error);
-    if (error === 'invalid_job') assert.deepEqual(out.allowed, ['daily', 'cleanup', 'digest']);
+    if (error === 'invalid_job') assert.deepEqual(out.allowed, ['daily', 'cleanup', 'digest', 'monthly']);
   }
   assert.equal(env.RUN_QUEUE.sent.length, 0);
 });

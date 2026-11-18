@@ -157,6 +157,7 @@ test('overview: the shape, engines in plan order, counts from daily_rollups, oth
     costCapped: true,
     lastCheckAt: '2026-11-12T06:07:08.000Z',
     window: { from: FROM, to: TO },
+    namesWindow: { from: FROM, to: TO, clipped: false },
     brand: ids.brandA,
     engines: ENGINE_LIST.starter,
     limits: { promptsUsed: 3, promptsAllowed: 50, brandsUsed: 2, brandsAllowed: 1 },
@@ -182,6 +183,7 @@ test('overview: the shape, engines in plan order, counts from daily_rollups, oth
       { engine: 'gemini', ...zero, categoryChecks: 1, named: 1, failed: 1, skipped: 1 },
     ],
     otherNames: [{ name: 'Harbour Lane', count: 3, tracked: false }, { name: 'Example Books', count: 1, tracked: true }],
+    notes: null,
   });
   assert.ok(!JSON.stringify(body).includes('Account B') && !JSON.stringify(body).includes('B Only Name'), 'nothing of account B');
 
@@ -203,7 +205,7 @@ test('overview: the 15 most frequent other names, counted in SQL', async () => {
   const { env, ids } = await world();
   for (let i = 0; i < 20; i++) {
     const names = Array.from({ length: i + 1 }, (_, k) => [`Firm ${String(k).padStart(2, '0')}`, false]);
-    await addCheck(env.DB, { account: ids.a, brand: ids.brandA, prompt: ids.p1, kind: 'category', engine: 'openai', day: `2026-11-${String(i + 13).padStart(2, '0')}`, names });
+    await addCheck(env.DB, { account: ids.a, brand: ids.brandA, prompt: ids.p1, kind: 'category', engine: 'openai', day: `2026-11-${String(i + 11).padStart(2, '0')}`, names }); // 11th to 30th: real days inside FROM..TO, clear of world()'s ChatGPT check on the 10th
   }
   const body = (await counted(env, `/api/dashboard/overview?from=${FROM}&to=${TO}`, await signIn(env, ids.a))).body;
   assert.equal(body.otherNames.length, TOP_OTHER_NAMES);
@@ -247,7 +249,7 @@ test('prompts: one row per prompt and engine in plan order, counted in SQL; 3 D1
   assert.equal(calls, 3);
   const none = { checked: 0, positive: 0, failed: 0, skipped: 0, latest: null };
   assert.deepEqual(body, {
-    window: { from: FROM, to: TO },
+    window: { from: FROM, to: TO, clipped: false },
     brand: ids.brandA,
     engines: ENGINE_LIST.starter,
     prompts: [
@@ -294,10 +296,15 @@ test('prompts drill-down: a day’s answers and other names per engine, plan ord
   // A day with no checks: one empty entry per engine.
   const empty = (await counted(env, `/api/dashboard/prompts?prompt=${ids.p2}&day=2026-11-20`, cookie)).body;
   assert.deepEqual(empty.answers.map(a => [a.engine, a.status, a.answer]), [['anthropic', null, null], ['openai', null, null], ['gemini', null, null]]);
-  // The brand prompt's recognised result. A deactivated prompt of the account is still the account's.
+  // The brand prompt's recognised result.
   const brandPrompt = (await counted(env, `/api/dashboard/prompts?prompt=${ids.p2}&day=2026-11-10`, cookie)).body;
   assert.deepEqual([brandPrompt.answers[0].named, brandPrompt.answers[0].recognised], [null, true]);
-  assert.equal((await get(env, `/api/dashboard/prompts?prompt=${ids.off}&day=2026-11-10`, cookie)).status, 200);
+  // An inactive prompt, and a prompt of an inactive brand, answer 404 like an inactive brand does elsewhere.
+  assert.equal((await get(env, `/api/dashboard/prompts?prompt=${ids.off}&day=2026-11-10`, cookie)).status, 404);
+  const oldPrompt = await addPrompt(env.DB, ids.a, ids.oldBrand, 'category', 'A question of the old brand');
+  assert.equal((await get(env, `/api/dashboard/prompts?prompt=${oldPrompt}&day=2026-11-10`, cookie)).status, 404);
+  await env.DB.prepare('UPDATE brands SET active = 0 WHERE id = ?').bind(ids.brandA).run();
+  assert.equal((await get(env, `/api/dashboard/prompts?prompt=${ids.p1}&day=2026-11-10`, cookie)).status, 404);
   // Malformed values.
   for (const qs of ['?prompt=x&day=2026-11-10', `?prompt=${ids.p1}`, `?day=2026-11-10`, `?prompt=${ids.p1}&day=2026-11-31`]) {
     assert.equal((await get(env, `/api/dashboard/prompts${qs}`, cookie)).status, 400, qs);
@@ -365,4 +372,64 @@ test('a D1 failure answers JSON 500 with the code logged and nothing else', asyn
     console.error = realError;
   }
   assert.deepEqual(logged, ['dashboard_overview_failed D1_ERROR', 'dashboard_prompt_day_failed D1_ERROR']);
+});
+
+test('raw-row reads are capped at the latest 31 days and say so; daily and engine counts keep the full window', async () => {
+  const { env, ids } = await world();
+  const cookie = await signIn(env, ids.a);
+  // A rollup and a check 60 days before TO: inside the 24-month window, outside the 31-day raw cap.
+  await addCheck(env.DB, { account: ids.a, brand: ids.brandA, prompt: ids.p1, kind: 'category', engine: 'openai', day: '2026-10-01', positive: 1, names: [['Old Name', false]] });
+  const over = (await counted(env, `/api/dashboard/overview?from=2026-09-01&to=${TO}`, cookie)).body;
+  assert.deepEqual(over.window, { from: '2026-09-01', to: TO });
+  assert.deepEqual(over.namesWindow, { from: '2026-10-31', to: TO, clipped: true });
+  assert.equal(over.daily[0].day, '2026-10-01', 'the rollups keep the whole window');
+  assert.equal(over.totals.find(t => t.engine === 'openai').named, 1);
+  assert.ok(!over.otherNames.some(o => o.name === 'Old Name'), 'names come from the 31-day cap only');
+  const grid = (await counted(env, `/api/dashboard/prompts?from=2026-09-01&to=${TO}`, cookie)).body;
+  assert.deepEqual(grid.window, { from: '2026-10-31', to: TO, clipped: true });
+  assert.equal(grid.rows.find(r => r.promptId === ids.p1 && r.engine === 'openai').checked, 1, 'the October check is outside the cap');
+  // Exactly 31 days is not clipped.
+  assert.deepEqual((await counted(env, `/api/dashboard/prompts?from=2026-10-31&to=${TO}`, cookie)).body.window, { from: '2026-10-31', to: TO, clipped: false });
+});
+
+test('other names come from the plan’s engines only', async () => {
+  const { env, ids } = await world();
+  // A Perplexity check from before a downgrade to Starter: its names are not counted.
+  await addCheck(env.DB, { account: ids.a, brand: ids.brandA, prompt: ids.p1, kind: 'category', engine: 'perplexity', day: '2026-11-15', names: [['Perplexity Only', false], ['Harbour Lane', false]] });
+  const body = (await counted(env, `/api/dashboard/overview?from=${FROM}&to=${TO}`, await signIn(env, ids.a))).body;
+  assert.deepEqual(body.otherNames, [{ name: 'Harbour Lane', count: 3, tracked: false }, { name: 'Example Books', count: 1, tracked: true }]);
+});
+
+// --- GET /api/dashboard/reports ---
+
+test('reports: sent reports of the signed-in account only, newest first, as text; drafts and failed never; 2 D1 calls', async () => {
+  const { env, ids } = await world();
+  const add = (account, brand, month, status, sentAt, text) => run(env.DB,
+    'INSERT INTO reports (account_id, brand_id, month, status, subject, html, text, created_at, sent_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)',
+    account, brand, month, status, `Subject ${month}`, '<p>html</p>', text, sentAt);
+  await add(ids.a, ids.brandA, '2026-10', 'sent', Date.UTC(2026, 10, 3, 9), 'October text\nline two');
+  await add(ids.a, ids.brandA2, '2026-11', 'sent', Date.UTC(2026, 11, 4, 9), 'November text, second brand');
+  await add(ids.a, ids.brandA, '2026-11', 'draft', null, 'A draft the customer must not see');
+  await add(ids.a, ids.oldBrand, '2026-09', 'failed', null, null);
+  await add(ids.b, ids.brandB, '2026-11', 'sent', Date.UTC(2026, 11, 2, 9), 'Account B secret report');
+  const cookie = await signIn(env, ids.a);
+
+  assert.equal((await get(env, '/api/dashboard/reports')).status, 401);
+  assert.equal((await get(env, '/api/dashboard/reports', cookie, 'POST')).status, 405);
+  const { res, calls, body } = await counted(env, '/api/dashboard/reports', cookie);
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('cache-control'), 'no-store');
+  assert.equal(calls, 2, 'the session and one query');
+  assert.deepEqual(body, { reports: [
+    { id: 2, month: '2026-11', brand: { id: ids.brandA2, name: 'Second Ledger' }, sentAt: '2026-12-04T09:00:00.000Z', text: 'November text, second brand' },
+    { id: 1, month: '2026-10', brand: { id: ids.brandA, name: 'Sample Ledger Co' }, sentAt: '2026-11-03T09:00:00.000Z', text: 'October text\nline two' },
+  ] });
+
+  // Account B sees its own report and nothing of A's; no query parameter can widen that.
+  const other = (await counted(env, `/api/dashboard/reports?account=${ids.a}&brand=${ids.brandA}`, await signIn(env, ids.b))).body;
+  assert.deepEqual(other.reports.map(r => [r.month, r.brand.name, r.text]), [['2026-11', 'Other Firm', 'Account B secret report']]);
+  assert.ok(!JSON.stringify(body).includes('Account B') && !JSON.stringify(other).includes('Ledger'));
+  // An account with no sent report gets an empty list.
+  const empty = await addAccount(env.DB, { email: 'c@brand.test' });
+  assert.deepEqual((await counted(env, '/api/dashboard/reports', await signIn(env, empty))).body, { reports: [] });
 });

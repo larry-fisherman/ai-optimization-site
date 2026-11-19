@@ -14,6 +14,7 @@ export const NIGHT_CHECKS = 5000;
 export const RAW_ROUNDS = 10;
 export const PURGE_ROUNDS = 12;
 export const PURGE_ACCOUNTS = 5;
+export const SUBSCRIPTION_CHUNK = 500;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 // A retention period in whole days: digits only, at least 1 ("1e3" and "90days" are not accepted). Empty or
@@ -25,12 +26,19 @@ export function retentionDays(value, name = 'retention') {
   return null;
 }
 
-// Returns { rawChecks, rollups, usage, reports, loginTokens, sessions, accounts, rounds } (rows deleted, accounts
-// purged, D1 calls made). Monthly reports (migrations/0006_reports.sql) older than ROLLUP_RETENTION_DAYS go in the
-// daily counts' batch; an account's reports and its brands' team notes go with the account purge.
+// Returns { rawChecks, rollups, usage, reports, subscriptions, loginTokens, sessions, accounts, rounds } (rows
+// deleted, accounts purged, D1 calls made). Monthly reports (migrations/0006_reports.sql) older than
+// ROLLUP_RETENTION_DAYS go in the daily counts' batch; an account's reports and its brands' team notes go with the
+// account purge. The minimal Stripe record (subscriptions, migrations/0001_init.sql) is kept
+// SUBSCRIPTION_RETENTION_DAYS: it goes last in the account purge when the account stopped that long ago, and a row
+// with no account and a status that cannot run goes that long after its last update (at most SUBSCRIPTION_CHUNK a
+// night, in the daily counts' batch, so no D1 call of its own).
 export async function cleanupTracking(env, now = Date.now()) {
   const db = env.DB;
-  const out = { rawChecks: 0, rollups: 0, usage: 0, reports: 0, loginTokens: 0, sessions: 0, accounts: 0, rounds: 0 };
+  const out = { rawChecks: 0, rollups: 0, usage: 0, reports: 0, subscriptions: 0, loginTokens: 0, sessions: 0, accounts: 0, rounds: 0 };
+  const runMarks = RUN_STATUSES.map(() => '?').join(', ');
+  const subDays = retentionDays(env.SUBSCRIPTION_RETENTION_DAYS, 'SUBSCRIPTION_RETENTION_DAYS');
+  const subCutoff = subDays ? now - subDays * DAY_MS : null;
 
   // Raw answers: the names they gave, then the checks, oldest first.
   let budget = NIGHT_CHECKS; // checks this run may still delete
@@ -57,12 +65,23 @@ export async function cleanupTracking(env, now = Date.now()) {
     db.prepare('DELETE FROM login_tokens WHERE expires_at < ?').bind(now),
     db.prepare('DELETE FROM sessions WHERE expires_at < ?').bind(now),
   ];
+  // Stripe records with no account (never set up, or purged) whose status cannot run, untouched for the period.
+  if (subDays) {
+    expired.push(db.prepare(`DELETE FROM subscriptions WHERE customer_id IN (SELECT s.customer_id FROM subscriptions s
+      WHERE s.updated_at < ? AND s.status NOT IN (${runMarks}) AND NOT EXISTS (SELECT 1 FROM accounts a WHERE a.customer_id = s.customer_id)
+      LIMIT ${SUBSCRIPTION_CHUNK})`).bind(subCutoff, ...RUN_STATUSES));
+  }
+  const expiredCounts = results => {
+    out.loginTokens = results[0].meta.changes;
+    out.sessions = results[1].meta.changes;
+    if (subDays) out.subscriptions += results[2].meta.changes;
+  };
 
   // Daily counts, with the expired sign-in rows in the same batch.
   const rollupDays = retentionDays(env.ROLLUP_RETENTION_DAYS, 'ROLLUP_RETENTION_DAYS');
   if (rollupDays) {
     const cutoff = dayOf(now - rollupDays * DAY_MS);
-    const [rollups, usage, reports, tokens, sessions] = await db.batch([
+    const [rollups, usage, reports, ...rest] = await db.batch([
       db.prepare('DELETE FROM daily_rollups WHERE day < ?').bind(cutoff),
       db.prepare('DELETE FROM usage_daily WHERE day < ?').bind(cutoff),
       db.prepare('DELETE FROM reports WHERE created_at < ?').bind(now - rollupDays * DAY_MS),
@@ -71,12 +90,9 @@ export async function cleanupTracking(env, now = Date.now()) {
     out.rollups = rollups.meta.changes;
     out.usage = usage.meta.changes;
     out.reports = reports.meta.changes;
-    out.loginTokens = tokens.meta.changes;
-    out.sessions = sessions.meta.changes;
+    expiredCounts(rest);
   } else {
-    const [tokens, sessions] = await db.batch(expired);
-    out.loginTokens = tokens.meta.changes;
-    out.sessions = sessions.meta.changes;
+    expiredCounts(await db.batch(expired));
   }
   out.rounds += 1;
 
@@ -89,19 +105,19 @@ export async function cleanupTracking(env, now = Date.now()) {
   if (goneDays && budget > 0) {
     const cutoff = now - goneDays * DAY_MS;
     const accounts = (await db.prepare(
-      `SELECT id FROM accounts WHERE inactive_since IS NOT NULL AND inactive_since < ? AND status NOT IN (${RUN_STATUSES.map(() => '?').join(', ')}) ORDER BY inactive_since, id LIMIT ${PURGE_ACCOUNTS}`
+      `SELECT id, customer_id, inactive_since FROM accounts WHERE inactive_since IS NOT NULL AND inactive_since < ? AND status NOT IN (${RUN_STATUSES.map(() => '?').join(', ')}) ORDER BY inactive_since, id LIMIT ${PURGE_ACCOUNTS}`
     ).bind(cutoff, ...RUN_STATUSES).all()).results;
     out.rounds += 1;
     let rounds = PURGE_ROUNDS;
     const empty = 'NOT EXISTS (SELECT 1 FROM checks WHERE account_id = ?)';
     const brands = 'SELECT id FROM brands WHERE account_id = ?';
-    for (const { id } of accounts) {
+    for (const { id, customer_id: customer, inactive_since: since } of accounts) {
       let done = false;
       while (!done && rounds > 0 && budget > 0) {
         rounds -= 1;
         out.rounds += 1;
         const chunk = `SELECT id FROM checks WHERE account_id = ? ORDER BY id LIMIT ${Math.min(RAW_CHUNK, budget)}`;
-        const results = await db.batch([
+        const statements = [
           db.prepare(`DELETE FROM mentions WHERE check_id IN (${chunk})`).bind(id),
           db.prepare(`DELETE FROM checks WHERE id IN (${chunk})`).bind(id),
           db.prepare(`DELETE FROM daily_rollups WHERE brand_id IN (${brands}) AND ${empty}`).bind(id, id),
@@ -113,11 +129,20 @@ export async function cleanupTracking(env, now = Date.now()) {
           db.prepare(`DELETE FROM brands WHERE account_id = ? AND ${empty}`).bind(id, id),
           db.prepare(`DELETE FROM sessions WHERE account_id = ? AND ${empty}`).bind(id, id),
           db.prepare(`DELETE FROM login_tokens WHERE account_id = ? AND ${empty}`).bind(id, id),
-          db.prepare(`DELETE FROM accounts WHERE id = ? AND ${empty} AND status NOT IN (${RUN_STATUSES.map(() => '?').join(', ')})`).bind(id, id, ...RUN_STATUSES),
-        ]);
+          db.prepare(`DELETE FROM accounts WHERE id = ? AND ${empty} AND status NOT IN (${runMarks})`).bind(id, id, ...RUN_STATUSES),
+        ];
+        const accountAt = statements.length - 1;
+        // Last, the account's Stripe record, once the account has stopped for SUBSCRIPTION_RETENTION_DAYS and only
+        // after its row is gone (with a CANCELLED period shorter than that, the no-account rule above takes it later).
+        if (subDays && customer && since < subCutoff) {
+          statements.push(db.prepare(`DELETE FROM subscriptions WHERE customer_id = ? AND status NOT IN (${runMarks})
+            AND NOT EXISTS (SELECT 1 FROM accounts WHERE customer_id = ?)`).bind(customer, ...RUN_STATUSES, customer));
+        }
+        const results = await db.batch(statements);
         budget -= results[1].meta.changes;
         out.rawChecks += results[1].meta.changes;
-        done = results[results.length - 1].meta.changes > 0;
+        done = results[accountAt].meta.changes > 0;
+        if (statements.length > accountAt + 1) out.subscriptions += results[accountAt + 1].meta.changes;
       }
       if (done) out.accounts += 1;
       if (rounds <= 0 || budget <= 0) break;

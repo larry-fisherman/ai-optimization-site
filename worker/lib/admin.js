@@ -11,7 +11,7 @@ import {
 import { enqueueDaily, sendDigest, dayOf, isDay } from './pipeline.js';
 import { cleanupTracking } from './retention.js';
 import {
-  isMonth, monthOf, previousMonth, NOTE_STATUSES, MAX_NOTE, MAX_NOTES, enqueueMonthly, listReports, previewReport, sendReport,
+  isMonth, monthOf, previousMonth, rawExpired, NOTE_STATUSES, MAX_NOTE, MAX_NOTES, enqueueMonthly, listReports, previewReport, sendReport,
 } from './monthly.js';
 
 export const MAX_ADMIN_BODY = 256 * 1024;
@@ -342,7 +342,8 @@ export const TRIGGER_JOBS = Object.freeze(['daily', 'cleanup', 'digest', 'monthl
 // yesterday only, because the spend caps are counted per run date; for `digest` the day reported, yesterday by
 // default and never a future day; `cleanup` and `monthly` take no day. `monthly` enqueues the monthly reports of
 // `month` (YYYY-MM, a past month only; the month before by default), as the 03:00 cron does on the 2nd: brands
-// that already have a draft or a sent report for it are left out. `retry: true` (daily only) re-runs that day's
+// that already have a draft, sending or sent report for it are left out; 409 raw_expired when the month's first
+// day is before the RAW_RETENTION_DAYS cutoff. `retry: true` (daily only) re-runs that day's
 // failed and skipped checks: see pipeline.js. deps.cleanup is the audit cleanup from worker/index.js.
 export async function handleAdminTrigger(request, env, ctx, deps = {}) {
   const denied = requireAdmin(request, env);
@@ -368,7 +369,10 @@ export async function handleAdminTrigger(request, env, ctx, deps = {}) {
       return jsonResponse({ ok: true, job, ...out }, 200);
     }
     if (job === 'monthly') {
-      const out = await enqueueMonthly(env, now, month || previousMonth(monthOf(now)));
+      const which = month || previousMonth(monthOf(now));
+      // Retention has started deleting that month's raw checks: a report built now would disagree with itself.
+      if (rawExpired(env, which, now)) return jsonResponse({ ok: false, error: 'raw_expired', job, month: which }, 409);
+      const out = await enqueueMonthly(env, now, which);
       return jsonResponse({ ok: true, job, ...out }, 200);
     }
     if (job === 'cleanup') {
@@ -423,7 +427,8 @@ export function parseNotes(body) {
 }
 
 // POST /api/admin/notes { brandId, month, readability: [text], recommendations: [text], descriptions: [{ engine, status, text }] }
-// Replaces that brand and month's notes with these (an empty or missing list clears that kind). Each text is 1 to
+// Replaces that brand and month's notes with these (an empty or missing list clears that kind). The month may be
+// the current UTC month or an earlier one. Each text is 1 to
 // 500 characters, at most 10 per list, one description per engine; status is correct, outdated or incorrect.
 // 404 when the brand does not exist. D1 calls: 2 (the brand lookup, one batch for the delete and the inserts).
 // Answers with the notes as stored.
@@ -435,7 +440,8 @@ export async function handleAdminNotes(request, env, ctx, deps = {}) {
   if (read.response) return read.response;
   const body = read.body;
   if (!Number.isInteger(body.brandId) || body.brandId < 1) return invalid('invalid_brand_id');
-  if (!isMonth(body.month)) return invalid('invalid_month');
+  // Up to the current UTC month: a mistyped future month would otherwise stay the "latest" notes for good.
+  if (!isMonth(body.month) || body.month > monthOf(now)) return invalid('invalid_month');
   const parsed = parseNotes(body);
   if (!parsed.notes) {
     const { reason, ...where } = parsed;
@@ -467,8 +473,10 @@ export const REPORT_ACTIONS = Object.freeze(['list', 'preview', 'send']);
 //   { action: 'list', month? }   the reports (all months, or one), newest month first, without their text
 //   { action: 'preview', id }    the report rebuilt now with the current notes: subject, text and html; sends nothing
 //   { action: 'send', id }       rebuilds it with the current notes and emails the customer, once (409 already_sent after)
-// A report whose account can no longer run, whose brand is switched off, or whose month's checks are gone answers
-// 409 with that reason and sends nothing. See worker/lib/monthly.js.
+// preview and send render the report's stored snapshot (data_json) with the current notes and read no checks or
+// mentions; a sent report's preview is the stored email exactly as sent. A report that was never built (status
+// failed) answers 409 report_failed with its reason; send also answers 409 already_sent, send_in_progress,
+// inactive or inactive_brand, and 502 send_failed. See worker/lib/monthly.js.
 export async function handleAdminReports(request, env, ctx, deps = {}) {
   const denied = requireAdmin(request, env);
   if (denied) return denied;

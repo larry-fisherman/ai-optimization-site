@@ -319,6 +319,8 @@ test('the 03:00 cron sends the owner a digest whose text shows the counts', asyn
     'Skipped by a cost cap: 0',
     'Skipped, engine not configured: 0',
     `Spend: ${spend(5 * (COST.anthropic + COST.openai + COST.gemini))} (estimated from token counts; DAILY_SPEND_CAP_USD is 1)`,
+    // NAMES_MODEL is not set until the name-cleaning test at the end: the 12 category checks used the rule.
+    'Other names found by AI: 0 checks; by the rule: 12 checks. Name-cleaning spend: $0.0000 (part of the spend above)',
     'Brands left out by DAILY_CHECK_CAP (60 checks a day), at the current setup: 0',
     'Rows in checks: 75',
     'Database size: not reported here; see the row count above',
@@ -651,16 +653,13 @@ test('monthly: a month of checks, the 03:00 cron on the 2nd, a draft, the teamâ€
   assert.ok(owner[0].text.includes('node tools/admin.mjs report-send <id>'));
   assert.equal(net.mail.slice(mailsBefore).filter(m => m.to[0] === SEED.email).length, 0);
 
-  // The team enters its notes for January from the example file; the dashboard shows them.
+  // The team enters its notes for January from the example file. The customer does not see them until the
+  // report is released.
   clock.now = at('2027-02-02', 10);
   let res = await admin('/api/admin/notes', { ...NOTES, month: '2027-01' });
   assert.equal(res.status, 200);
   const cookie = await signInAs(SEED.email);
-  const over = await read('/api/dashboard/overview', cookie);
-  assert.equal(over.body.notes.month, '2027-01');
-  assert.deepEqual(over.body.notes.readability, NOTES.readability);
-  assert.deepEqual(over.body.notes.recommendations, NOTES.recommendations);
-  assert.deepEqual(over.body.notes.descriptions.map(d => [d.engine, d.status]), [['anthropic', 'correct'], ['gemini', 'outdated']]);
+  assert.equal((await read('/api/dashboard/overview', cookie)).body.notes, null);
 
   // The owner previews, then releases it: rebuilt with the notes and emailed to the customer once.
   res = await admin('/api/admin/reports', { action: 'preview', id: draft.id });
@@ -672,6 +671,7 @@ test('monthly: a month of checks, the 03:00 cron on the 2nd, a draft, the teamâ€
   assert.equal(sent.length, 1);
   assert.deepEqual(sent[0].to, [SEED.email]);
   assert.equal(sent[0].subject, 'Your Legible monthly summary: January 2027, Sample Ledger Co.');
+  assert.ok(sent[0].text.includes('Sign in at https://legibletechnologies.com/login'), 'no SITE_URL in this env: the default');
   for (const line of [
     'This summary covers Sample Ledger Co. for January 2027: checks ran on 31 days, from 1 Jan 2027 to 31 Jan 2027 (UTC).',
     'Claude named Sample Ledger Co. in 124 of 124 checks of questions about your field, and recognised it in 31 of 31 checks of questions about the brand itself.',
@@ -691,14 +691,22 @@ test('monthly: a month of checks, the 03:00 cron on the 2nd, a draft, the teamâ€
   assert.equal(net.mail.length, beforeSend + 1);
   assert.equal(await n("SELECT COUNT(*) AS n FROM reports WHERE month = '2027-01'"), 1);
 
-  // The dashboard lists it for this account, with the text as sent; another account sees none of it.
+  // Released: the overview now shows January's notes.
+  const over = await read('/api/dashboard/overview', cookie);
+  assert.equal(over.body.notes.month, '2027-01');
+  assert.deepEqual(over.body.notes.readability, NOTES.readability);
+  assert.deepEqual(over.body.notes.recommendations, NOTES.recommendations);
+  assert.deepEqual(over.body.notes.descriptions.map(d => [d.engine, d.status]), [['anthropic', 'correct'], ['gemini', 'outdated']]);
+
+  // The dashboard lists it for this account, and its text is the email as sent; another account sees none of it.
   const mine = await read('/api/dashboard/reports', cookie);
   assert.equal(mine.status, 200);
   assert.deepEqual(mine.body.reports.map(r => [r.id, r.month, r.brand.name]), [[draft.id, '2027-01', 'Sample Ledger Co.']]);
-  assert.equal(mine.body.reports[0].text, sent[0].text);
+  assert.equal((await read(`/api/dashboard/reports?id=${draft.id}`, cookie)).body.text, sent[0].text);
   assert.equal((await admin('/api/admin/accounts', { email: 'other@example.com', tier: 'starter', brands: [] })).status, 200);
-  const theirs = await read('/api/dashboard/reports', await signInAs('other@example.com'));
-  assert.deepEqual(theirs, { status: 200, body: { reports: [] } });
+  const otherCookie = await signInAs('other@example.com');
+  assert.deepEqual(await read('/api/dashboard/reports', otherCookie), { status: 200, body: { reports: [] } });
+  assert.deepEqual(await read(`/api/dashboard/reports?id=${draft.id}`, otherCookie), { status: 404, body: { error: 'not_found' } });
 
   // auto mode: the December report (the seed's checks of 27 and 28 December) goes to the customer at once,
   // and the owner gets no list because nothing is waiting.

@@ -624,14 +624,14 @@ test('retention: raw answers go after RAW_RETENTION_DAYS and daily counts after 
   await addCheck(env, { day: '2026-11-14' });
   const db = countD1(env.DB);
   const out = await cleanupTracking({ ...env, DB: db }, NOW);
-  assert.deepEqual(out, { rawChecks: 3, rollups: 1, usage: 1, reports: 0, loginTokens: 0, sessions: 0, accounts: 0, rounds: 3 });
+  assert.deepEqual(out, { rawChecks: 3, rollups: 1, usage: 1, reports: 0, subscriptions: 0, loginTokens: 0, sessions: 0, accounts: 0, rounds: 3 });
   assert.equal(db.counter.calls, 3);
   assert.deepEqual((await rows(env, 'SELECT run_date FROM checks ORDER BY run_date')).map(r => r.run_date), ['2026-08-17', '2026-11-14']);
   assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM mentions'), 2);
   assert.deepEqual((await rows(env, 'SELECT day FROM daily_rollups ORDER BY day')).map(r => r.day), ['2024-11-15', '2026-08-16', '2026-08-17', '2026-11-14']);
   assert.deepEqual((await rows(env, 'SELECT day FROM usage_daily ORDER BY day')).map(r => r.day), ['2024-11-15', '2026-08-16', '2026-08-17', '2026-11-14']);
   // A second run finds nothing.
-  assert.deepEqual(await cleanupTracking(env, NOW), { rawChecks: 0, rollups: 0, usage: 0, reports: 0, loginTokens: 0, sessions: 0, accounts: 0, rounds: 3 });
+  assert.deepEqual(await cleanupTracking(env, NOW), { rawChecks: 0, rollups: 0, usage: 0, reports: 0, subscriptions: 0, loginTokens: 0, sessions: 0, accounts: 0, rounds: 3 });
 });
 
 test('retention: an empty or invalid period switches that part off', async () => {
@@ -642,7 +642,7 @@ test('retention: an empty or invalid period switches that part off', async () =>
   await addCheck(env, { day: '2020-01-01' });
   const before = await tableCounts(env);
   // One D1 call remains with every period off: the expired sign-in rows, which no retention var governs.
-  assert.deepEqual(await cleanupTracking(env, NOW), { rawChecks: 0, rollups: 0, usage: 0, reports: 0, loginTokens: 0, sessions: 0, accounts: 0, rounds: 1 });
+  assert.deepEqual(await cleanupTracking(env, NOW), { rawChecks: 0, rollups: 0, usage: 0, reports: 0, subscriptions: 0, loginTokens: 0, sessions: 0, accounts: 0, rounds: 1 });
   assert.deepEqual(await tableCounts(env), before);
 });
 
@@ -730,6 +730,7 @@ test('digest: counts by engine and status, spend, brands left out, rows and the 
     'Skipped by a cost cap: 1',
     'Skipped, engine not configured: 1',
     'Spend: $0.0031 (estimated from token counts; DAILY_SPEND_CAP_USD is 20)',
+    'Other names found by AI: 0 checks; by the rule: 0 checks. Name-cleaning spend: $0.0000 (part of the spend above)',
     'Brands left out by DAILY_CHECK_CAP (5 checks a day), at the current setup: 1',
     'Rows in checks: 9',
     'Database size: not reported here; see the row count above',
@@ -757,7 +758,7 @@ test('digest: database size when D1 reports it, the Workers Paid line above 7,00
   const empty = makeEnv();
   const quiet = (await buildDigest(empty, NOW)).lines;
   assert.equal(quiet[1], 'Checks: 0 (ok 0, failed 0, skipped 0)');
-  assert.equal(quiet.length, 11, 'no engine lines and no Workers Paid line');
+  assert.equal(quiet.length, 12, 'no engine lines and no Workers Paid line');
   assert.equal(quiet[2], 'Stored versus planned at the current setup: 0 of 0');
   assert.equal(lines[2], 'Stored versus planned at the current setup: 2400 of 1200');
   assert.ok(!quiet.some(l => /Workers Paid/.test(l)));

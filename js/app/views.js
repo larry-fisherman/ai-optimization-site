@@ -178,6 +178,20 @@ export function reportTitle(r) {
   return parts.join(': ') + sent;
 }
 
+const REPORT_ID = /^[1-9][0-9]{0,15}$/;
+
+// The list from GET /api/dashboard/reports: the entries that are well formed (an id, a month and a brand name), or
+// null when the answer is not a list at all.
+export function reportList(data) {
+  if (!data || !Array.isArray(data.reports)) return null;
+  return data.reports.filter(r => r && REPORT_ID.test(String(r.id)) && monthLabel(r.month) && r.brand && typeof r.brand.name === 'string');
+}
+
+// The text from GET /api/dashboard/reports?id=, when the answer is that report's; otherwise null.
+export function reportText(data, id) {
+  return data && String(data.id) === String(id) && typeof data.text === 'string' && data.text ? data.text : null;
+}
+
 // The line above the team's findings and recommendations.
 export function notesNote(month) {
   const when = monthLabel(month);
@@ -675,8 +689,9 @@ export function initDashboard(root) {
     if (opener && returnFocusOnClose(byUser, opener.isConnected)) opener.focus();
   }
 
-  // The monthly reports emailed to the account: account-wide, so loaded once with the page, not per brand or
-  // period. Hidden when there are none; its own error when they do not load.
+  // The monthly reports emailed to the account: account-wide, so the list is loaded once with the page, not per
+  // brand or period. A report's text is loaded when it is first opened. Hidden when there are none; its own error
+  // when the list does not load.
   async function loadReports() {
     const sec = $('[data-app-reports]');
     const msg = $('[data-app-reports-state]');
@@ -695,26 +710,55 @@ export function initDashboard(root) {
       failed(err);
       return;
     }
-    const list = res && res.ok && res.data && Array.isArray(res.data.reports) ? res.data.reports : null;
+    const list = res && res.ok ? reportList(res.data) : null;
     if (!list) { failed(); return; }
     try {
-      const items = list.filter(r => r && typeof r.text === 'string' && r.text);
-      $('[data-app-reports-list]').replaceChildren(...items.map(r => {
-        const box = make('details', 'dash__report');
-        box.appendChild(make('summary', '', reportTitle(r)));
-        const text = make('div', 'dash__answer-text', r.text);
-        text.tabIndex = 0;
-        text.setAttribute('role', 'region');
-        text.setAttribute('aria-label', `Monthly report: ${reportTitle(r)}`);
-        box.appendChild(text);
-        return box;
-      }));
+      $('[data-app-reports-list]').replaceChildren(...list.map(reportItem));
       msg.textContent = '';
       body.hidden = false;
-      sec.hidden = !items.length;
+      sec.hidden = !list.length;
     } catch (err) {
       failed(err);
     }
+  }
+
+  // One report: a disclosure whose text is fetched the first time it is opened (and again after a failure).
+  function reportItem(r) {
+    const box = make('details', 'dash__report');
+    box.appendChild(make('summary', '', reportTitle(r)));
+    const state = make('p', 'dash__state');
+    state.setAttribute('role', 'status');
+    state.setAttribute('aria-live', 'polite');
+    box.appendChild(state);
+    let loaded = false;
+    let loading = false;
+    box.addEventListener('toggle', async () => {
+      if (!box.open || loaded || loading) return;
+      loading = true;
+      state.classList.toggle('dash__state--error', false);
+      state.textContent = 'Loading the report…';
+      let text = null;
+      try {
+        const res = await api('/api/dashboard/reports', { query: { id: r.id } });
+        text = res && res.ok ? reportText(res.data, r.id) : null;
+      } catch (err) {
+        console.error(err);
+      }
+      loading = false;
+      if (text === null) {
+        state.classList.toggle('dash__state--error', true);
+        state.textContent = 'Sorry, this report didn’t load. Close it and open it again to try again.';
+        return;
+      }
+      loaded = true;
+      state.textContent = '';
+      const block = make('div', 'dash__answer-text', text);
+      block.tabIndex = 0;
+      block.setAttribute('role', 'region');
+      block.setAttribute('aria-label', `Monthly report: ${reportTitle(r)}`);
+      box.appendChild(block);
+    });
+    return box;
   }
 
   function renderPrompts(data) {

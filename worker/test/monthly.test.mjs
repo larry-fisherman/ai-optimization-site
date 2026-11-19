@@ -6,10 +6,11 @@ import { createD1 } from './_d1.mjs';
 import { fakeQueue, countD1 } from './_queue.mjs';
 import { handleAdminAccounts, handleAdminNotes, handleAdminReports, handleAdminTrigger } from '../lib/admin.js';
 import {
-  buildReport, assembleReport, renderMonthly, cellResult, MONTHLY_DISCLAIMER, isMonth, previousMonth, monthOf,
+  buildReport, assembleReport, withNotes, rawExpired, loginUrl, renderMonthly, cellResult, MONTHLY_DISCLAIMER, isMonth, previousMonth, monthOf,
   enqueueMonthly, handleReportMessage, handleReportNotice, NOTICE_DELAY_SECONDS,
 } from '../lib/monthly.js';
 import { handleQueue, CRON_CLEANUP } from '../lib/pipeline.js';
+import { cleanupTracking } from '../lib/retention.js';
 import { DISCLAIMER } from '../lib/report.js';
 import { RESEND_URL } from '../lib/resend.js';
 import { fakeMessage } from './_queue.mjs';
@@ -113,6 +114,7 @@ test('notes: bad input is refused and nothing is written; an unknown brand answe
     [{ month: '2026-13' }, 'invalid_month'],
     [{ month: '2026-11-01' }, 'invalid_month'],
     [{ month: undefined }, 'invalid_month'],
+    [{ month: '2027-01' }, 'invalid_month'], // after the current UTC month (December 2026)
     [{ readability: 'one finding' }, 'invalid_readability'],
     [{ readability: eleven }, 'invalid_readability'],
     [{ readability: ['ok', long] }, 'invalid_readability', { index: 1 }],
@@ -189,7 +191,6 @@ test('buildReport: a partial month of a Starter brand, engines in plan order, co
     month: '2026-11',
     monthLabel: 'November 2026',
     brand: { id: 1, name: 'Sample Ledger Co.', domain: 'sampleledger.example' },
-    account: { id: 1, email: 'owner@brand.test' },
     period: { first: '2026-11-20', last: '2026-11-30', days: 11 },
     engines: [{ id: 'anthropic', label: 'Claude' }, { id: 'openai', label: 'ChatGPT (via API)' }, { id: 'gemini', label: 'Gemini' }],
     totals: [
@@ -249,7 +250,11 @@ test('assembleReport: pure; four engines in plan order; descriptions only for th
     names: [],
     notes: [{ kind: 'description', position: 1, engine: 'bing', status: 'correct', text: 'x' }],
   };
-  const data = assembleReport(input);
+  const snapshot = assembleReport(input);
+  assert.deepEqual(Object.keys(snapshot), ['month', 'monthLabel', 'brand', 'period', 'engines', 'totals', 'rows', 'otherNames'], 'the snapshot holds no notes and no account');
+  assert.ok(snapshot.rows.every(r => r.cells.every(c => !('review' in c))));
+  assert.deepEqual(JSON.parse(JSON.stringify(snapshot)), snapshot, 'it survives data_json');
+  const data = withNotes(snapshot, input.notes);
   assert.deepEqual(data.engines.map(e => e.label), ['Claude', 'ChatGPT (via API)', 'Perplexity', 'Gemini']);
   assert.deepEqual(data.rows.map(r => r.prompt.id), [4, 5], 'only prompts with a check this month');
   assert.deepEqual(data.rows[0].cells.map(c => c.result), ['No answer this month', 'No answer this month', 'Named (2 of 2 days)', 'No answer this month']);
@@ -316,18 +321,24 @@ test('renderMonthly: without notes there are no findings or recommendations sect
 
 // --- Wiring: the 2nd-of-month enqueue, the consumer, the owner's notice and release ---
 
-// A stand-in for Resend: records each email; `fail` makes the next sends answer 500.
+// A stand-in for Resend: records each email with its request headers; `fail` makes the next sends answer 500.
 function mailbox() {
   const box = { mail: [], fail: false };
   box.fetch = async (url, init) => {
     assert.equal(url, RESEND_URL, 'only Resend is called: no model, no engine');
     if (box.fail) return new Response('{}', { status: 500 });
-    box.mail.push(JSON.parse(init.body));
+    box.mail.push({ ...JSON.parse(init.body), headers: init.headers });
     return new Response('{"id":"e1"}', { status: 200 });
   };
   return box;
 }
 const REPORT = { kind: 'report', brandId: 1, month: '2026-11' };
+// A D1 that records the tables each statement reads, to show that a preview or a send reads no raw rows.
+function tableSpy(db) {
+  const seen = [];
+  const note = sql => { if (/\b(?:FROM|JOIN)\s+(?:checks|mentions)\b/i.test(sql)) seen.push(sql.trim().slice(0, 60)); };
+  return { seen, db: { ...db, prepare: sql => { note(sql); return db.prepare(sql); }, batch: list => db.batch(list) } };
+}
 
 test('enqueueMonthly: one query, report messages for runnable active brands with an answered check and no report yet, then the delayed notice', async () => {
   const env = makeEnv();
@@ -337,13 +348,16 @@ test('enqueueMonthly: one query, report messages for runnable active brands with
     { name: 'Has Checks', domain: 'haschecks.example', prompts: [{ kind: 'category', text: 'Something?' }], competitors: [] },
     { name: 'Has Draft', domain: 'hasdraft.example', prompts: [{ kind: 'category', text: 'Other?' }], competitors: [] },
     { name: 'Only Failed', domain: 'onlyfailed.example', prompts: [{ kind: 'category', text: 'Failed?' }], competitors: [] },
+    { name: 'Sending', domain: 'sending.example', prompts: [{ kind: 'category', text: 'Sending?' }], competitors: [] },
   ] });
   await setup(env, { email: 'gone@brand.test', tier: 'starter', status: 'canceled', brands: [{ name: 'Gone', domain: 'gone.example', prompts: [{ kind: 'category', text: 'Gone?' }], competitors: [] }] });
   await addCheck(env, { account: 2, brand: 3, prompt: 4, kind: 'category', engine: 'perplexity', day: '2026-11-03' });
   await addCheck(env, { account: 2, brand: 4, prompt: 5, kind: 'category', engine: 'perplexity', day: '2026-11-03' });
   await run(env, "INSERT INTO reports (account_id, brand_id, month, status, created_at) VALUES (2, 4, '2026-11', 'draft', 1)");
   await addCheck(env, { account: 2, brand: 5, prompt: 6, kind: 'category', engine: 'perplexity', day: '2026-11-03', status: 'failed' });
-  await addCheck(env, { account: 3, brand: 6, prompt: 7, kind: 'category', engine: 'anthropic', day: '2026-11-03' });
+  await addCheck(env, { account: 2, brand: 6, prompt: 7, kind: 'category', engine: 'perplexity', day: '2026-11-03' });
+  await run(env, "INSERT INTO reports (account_id, brand_id, month, status, created_at, claimed_at) VALUES (2, 6, '2026-11', 'sending', 1, 1)");
+  await addCheck(env, { account: 3, brand: 7, prompt: 8, kind: 'category', engine: 'anthropic', day: '2026-11-03' });
   const sent = [];
   env.RUN_QUEUE = { sendBatch: async m => sent.push(['batch', m.map(x => x.body)]), send: async (body, options) => sent.push(['send', body, options]) };
   const db = countD1(env.DB);
@@ -380,7 +394,7 @@ test('the 03:00 cron enqueues the monthly reports on the 2nd only, with one more
   assert.ok(second.calls <= 50);
 });
 
-test('owner_first: the consumer stores one draft and emails no one; a replay does nothing; the notice lists it; 3 D1 calls', async () => {
+test('owner_first: the consumer stores one draft with its snapshot and emails no one; a replay does nothing; the notice lists it; 3 D1 calls', async () => {
   const env = makeEnv();
   await partialMonth(env);
   const box = mailbox();
@@ -388,8 +402,10 @@ test('owner_first: the consumer stores one draft and emails no one; a replay doe
   assert.equal(await handleReportMessage({ ...env, DB: db }, REPORT, { fetch: box.fetch, now: NOW }), 'draft');
   assert.equal(db.counter.calls, 3, 'context, aggregates, draft');
   assert.equal(box.mail.length, 0);
-  const [row] = await rows(env, 'SELECT id, account_id, brand_id, month, status, subject, sent_at, created_at FROM reports');
-  assert.deepEqual(row, { id: 1, account_id: 1, brand_id: 1, month: '2026-11', status: 'draft', subject: 'Your Legible monthly summary: November 2026, Sample Ledger Co.', sent_at: null, created_at: NOW });
+  const [row] = await rows(env, 'SELECT id, account_id, brand_id, month, status, error, subject, claimed_at, sent_at, created_at, data_json FROM reports');
+  const { data_json: stored, ...rest } = row;
+  assert.deepEqual(rest, { id: 1, account_id: 1, brand_id: 1, month: '2026-11', status: 'draft', error: null, subject: 'Your Legible monthly summary: November 2026, Sample Ledger Co.', claimed_at: null, sent_at: null, created_at: NOW });
+  assert.deepEqual(JSON.parse(stored), (await buildReport(env, 1, '2026-11')).snapshot, 'data_json is the snapshot');
   db = countD1(env.DB);
   assert.equal(await handleReportMessage({ ...env, DB: db }, REPORT, { fetch: box.fetch, now: NOW + 1 }), 'duplicate');
   assert.equal(db.counter.calls, 1);
@@ -416,7 +432,7 @@ test('owner_first: the consumer stores one draft and emails no one; a replay doe
     '1. Add the team’s findings, recommendations and description review for that brand and month: node tools/admin.mjs notes <file.json> (see tools/notes.example.json; brandId is the brand number above)',
     '2. Read the report as the customer will get it: node tools/admin.mjs report-preview <id>',
     '3. Send it to the customer: node tools/admin.mjs report-send <id>',
-    'Sending rebuilds the report with the notes as they are at that moment, and sends each report once.',
+    'Sending uses the notes as they are at that moment, and sends each report once.',
     'All of the month’s reports: node tools/admin.mjs report-list 2026-11',
   ]);
   // Without drafts, or without an owner address, no email.
@@ -428,30 +444,36 @@ test('owner_first: the consumer stores one draft and emails no one; a replay doe
   await assert.rejects(handleReportNotice(env, { kind: 'report-notice', month: '2026-11' }, { fetch: box.fetch }), /resend_500/);
 });
 
-test('auto: the customer copy goes out at once, once; a replay sends nothing; a failed send leaves a draft; 4 and 5 D1 calls', async () => {
-  const env = makeEnv({ REPORT_SEND_MODE: 'auto' });
+test('auto: the customer copy goes out at once, once, with its idempotency key; a replay sends nothing; a failed send leaves a draft; 5 D1 calls', async () => {
+  const env = makeEnv({ REPORT_SEND_MODE: 'auto', SITE_URL: 'https://staging.site.test' });
   await partialMonth(env);
   const box = mailbox();
   let db = countD1(env.DB);
   assert.equal(await handleReportMessage({ ...env, DB: db }, REPORT, { fetch: box.fetch, now: NOW }), 'sent');
-  assert.equal(db.counter.calls, 4, 'context, aggregates, draft, claim');
+  assert.equal(db.counter.calls, 5, 'context, aggregates, draft, claim, mark sent');
   assert.equal(box.mail.length, 1);
   assert.deepEqual(box.mail[0].to, ['owner@brand.test']);
   assert.equal(box.mail[0].subject, 'Your Legible monthly summary: November 2026, Sample Ledger Co.');
-  assert.deepEqual(await rows(env, 'SELECT status, sent_at FROM reports'), [{ status: 'sent', sent_at: NOW }]);
+  assert.equal(box.mail[0].headers['Idempotency-Key'], 'monthly-report/1');
+  assert.ok(box.mail[0].text.includes('Sign in at https://staging.site.test/login'), 'the environment’s own site');
+  assert.ok(!box.mail[0].text.includes('legibletechnologies.com/login'));
+  assert.deepEqual(await rows(env, 'SELECT status, claimed_at, sent_at FROM reports'), [{ status: 'sent', claimed_at: NOW, sent_at: NOW }]);
   assert.equal(await handleReportMessage(env, REPORT, { fetch: box.fetch, now: NOW + 1 }), 'duplicate');
   assert.equal(box.mail.length, 1);
 
-  // A failed send: the report stays a draft for the owner to send, and the notice (in auto mode) says so.
+  // A failed send: the report goes back to a draft for the owner to send, and the notice (in auto mode) says so.
   await run(env, 'DELETE FROM reports');
   box.fail = true;
   db = countD1(env.DB);
   assert.equal(await handleReportMessage({ ...env, DB: db }, REPORT, { fetch: box.fetch, now: NOW }), 'send_failed');
-  assert.equal(db.counter.calls, 5);
-  assert.deepEqual(await rows(env, 'SELECT status, sent_at FROM reports'), [{ status: 'draft', sent_at: null }]);
+  assert.equal(db.counter.calls, 5, 'context, aggregates, draft, claim, reset');
+  assert.deepEqual(await rows(env, 'SELECT status, claimed_at, sent_at FROM reports'), [{ status: 'draft', claimed_at: null, sent_at: null }]);
   box.fail = false;
   assert.equal(await handleReportNotice(env, { kind: 'report-notice', month: '2026-11' }, { fetch: box.fetch }), 'sent');
   assert.ok(box.mail[1].text.startsWith('These monthly reports for November 2026 could not be emailed to the customer and are waiting as drafts.'));
+  // Without SITE_URL the link is the production site.
+  assert.equal(loginUrl({}), 'https://legibletechnologies.com/login');
+  assert.equal(loginUrl({ SITE_URL: 'https://a.test/' }), 'https://a.test/login');
 });
 
 test('a report message that dead-letters writes one failed row; building again turns it into a draft', async () => {
@@ -462,14 +484,14 @@ test('a report message that dead-letters writes one failed row; building again t
     await handleQueue({ queue: 'legible-runs-dlq-staging', messages: [m] }, env, {}, { now: NOW + attempt });
     assert.equal(m.acked, true);
   }
-  assert.deepEqual(await rows(env, 'SELECT account_id, brand_id, month, status, subject, created_at FROM reports'), [
-    { account_id: 1, brand_id: 1, month: '2026-11', status: 'failed', subject: null, created_at: NOW + 1 },
+  assert.deepEqual(await rows(env, 'SELECT account_id, brand_id, month, status, error, data_json, created_at FROM reports'), [
+    { account_id: 1, brand_id: 1, month: '2026-11', status: 'failed', error: 'dead_letter', data_json: null, created_at: NOW + 1 },
   ]);
   // The run queue's consumer, by kind: the report is built over the failed row.
   const m = fakeMessage(REPORT);
   await handleQueue({ queue: 'legible-runs-staging', messages: [m] }, env, {}, { now: NOW + 5, fetch: mailbox().fetch });
   assert.equal(m.acked, true);
-  assert.deepEqual(await rows(env, 'SELECT id, status, created_at FROM reports'), [{ id: 1, status: 'draft', created_at: NOW + 5 }]);
+  assert.deepEqual(await rows(env, 'SELECT id, status, error, created_at FROM reports'), [{ id: 1, status: 'draft', error: null, created_at: NOW + 5 }]);
   // A dead letter after that changes nothing.
   await handleQueue({ queue: 'legible-runs-dlq-staging', messages: [fakeMessage(REPORT)] }, env, {}, { now: NOW + 6 });
   assert.deepEqual((await rows(env, 'SELECT status FROM reports')).map(r => r.status), ['draft']);
@@ -480,13 +502,43 @@ test('a report message that dead-letters writes one failed row; building again t
   assert.deepEqual(again.retried, { delaySeconds: 60 });
 });
 
+test('raw_expired: a month whose first day is before the RAW_RETENTION_DAYS cutoff is never built; a failed row keeps that reason', async () => {
+  const env = makeEnv();
+  await partialMonth(env);
+  // RAW_RETENTION_DAYS 90: on 2 December 2026 the cutoff is 3 September, so September has aged out, October has not.
+  assert.equal(rawExpired(env, '2026-09', NOW), true);
+  assert.equal(rawExpired(env, '2026-10', NOW), false);
+  assert.equal(rawExpired({ RAW_RETENTION_DAYS: '' }, '2020-01', NOW), false, 'raw checks never deleted: never expired');
+  assert.equal(rawExpired({ RAW_RETENTION_DAYS: '90days' }, '2020-01', NOW), false, 'parsed as strictly as retention does');
+  // The consumer, 120 days on: November has aged out. No row, no email.
+  const later = NOW + 120 * 86400000;
+  const box = mailbox();
+  assert.equal(await handleReportMessage(env, REPORT, { fetch: box.fetch, now: later }), 'raw_expired');
+  assert.equal((await rows(env, 'SELECT id FROM reports')).length, 0);
+  // A failed row for an aged-out month stays failed, now with that reason, and the owner's tools say so.
+  await handleQueue({ queue: 'legible-runs-dlq-staging', messages: [fakeMessage(REPORT)] }, env, {}, { now: later });
+  assert.equal(await handleReportMessage(env, REPORT, { fetch: box.fetch, now: later }), 'raw_expired');
+  assert.deepEqual(await rows(env, 'SELECT status, error FROM reports'), [{ status: 'failed', error: 'raw_expired' }]);
+  for (const action of ['preview', 'send']) {
+    assert.deepEqual(await reports(env, { action, id: 1 }, { fetch: box.fetch, now: later }), { status: 409, body: { ok: false, error: 'report_failed', id: 1, reason: 'raw_expired' } });
+  }
+  await handleReportNotice(env, { kind: 'report-notice', month: '2026-11' }, { fetch: box.fetch });
+  assert.ok(box.mail[0].text.includes('- Report 1: Sample Ledger Co. (brand 1), owner@brand.test, November 2026 (raw_expired)'));
+  assert.ok(box.mail[0].text.includes('A raw_expired report cannot be built: retention has started deleting that month’s checks.'));
+  assert.ok(!box.mail[0].text.includes('trigger monthly'));
+  // trigger monthly refuses such a month and enqueues nothing.
+  const res = await handleAdminTrigger(adminReq('/api/admin/trigger', { job: 'monthly', month: '2026-11' }), env, {}, { now: later });
+  assert.deepEqual([res.status, await res.json()], [409, { ok: false, error: 'raw_expired', job: 'monthly', month: '2026-11' }]);
+  assert.equal(env.RUN_QUEUE.sent.length, 0);
+});
+
 const reportsReq = body => adminReq('/api/admin/reports', body);
-const reports = async (env, body, deps) => {
+async function reports(env, body, deps) {
   const res = await handleAdminReports(reportsReq(body), env, {}, deps);
   return { status: res.status, body: await res.json() };
-};
+}
 
-test('admin reports: list, preview without sending, and send rebuilds with the current notes and emails once', async () => {
+test('admin reports: list; preview and send render the stored snapshot with the current notes and read no checks or mentions; a sent report previews as sent', async () => {
   const env = makeEnv();
   await partialMonth(env);
   const box = mailbox();
@@ -498,38 +550,96 @@ test('admin reports: list, preview without sending, and send rebuilds with the c
   assert.equal((await worker.fetch(adminReq('/api/admin/reports', { action: 'list' }), env, {})).status, 200, 'routed without an Origin');
   let out = await reports(env, { action: 'list', month: '2026-11' });
   assert.deepEqual(out, { status: 200, body: { ok: true, month: '2026-11', reports: [{
-    id: 1, month: '2026-11', status: 'draft', brand: { id: 1, name: 'Sample Ledger Co.' }, account: { id: 1, email: 'owner@brand.test' },
+    id: 1, month: '2026-11', status: 'draft', error: null, brand: { id: 1, name: 'Sample Ledger Co.' }, account: { id: 1, email: 'owner@brand.test' },
     createdAt: new Date(NOW).toISOString(), sentAt: null,
   }] } });
   assert.deepEqual((await reports(env, { action: 'list', month: '2026-10' })).body.reports, []);
   assert.equal((await reports(env, { action: 'list' })).body.reports.length, 1);
 
-  // The team adds notes; the preview shows them and changes nothing.
+  // The team adds notes, and the raw rows are gone (as if retention ran): preview and send need neither.
   await handleAdminNotes(adminReq('/api/admin/notes', NOTES), env, {}, { now: NOW });
-  out = await reports(env, { action: 'preview', id: 1 }, { fetch: box.fetch });
+  await run(env, 'DELETE FROM mentions');
+  await run(env, 'DELETE FROM checks');
+  let spy = tableSpy(env.DB);
+  let db = countD1(spy.db);
+  out = await reports({ ...env, DB: db }, { action: 'preview', id: 1 }, { fetch: box.fetch });
   assert.equal(out.status, 200);
-  assert.deepEqual(Object.keys(out.body), ['ok', 'id', 'month', 'status', 'brand', 'to', 'subject', 'text', 'html']);
+  assert.equal(db.counter.calls, 1, 'the report with its notes, one batch');
+  assert.deepEqual(spy.seen, []);
+  assert.deepEqual(Object.keys(out.body), ['ok', 'id', 'month', 'status', 'brand', 'to', 'sentAt', 'subject', 'text', 'html']);
   assert.equal(out.body.status, 'draft');
   assert.ok(out.body.text.includes('SITE READABILITY FINDINGS'));
+  assert.ok(out.body.text.includes('  Claude: Named (11 of 11 days)'), 'the table from the snapshot');
+  assert.ok(out.body.text.includes('- Harbour Lane: in 22 answers'), 'the names from the snapshot');
   assert.ok(out.body.html.includes('Prioritised recommendations'));
   assert.equal(box.mail.length, 0);
   assert.equal((await rows(env, 'SELECT text FROM reports'))[0].text, stored);
 
-  // Send: the rebuilt report, with the notes, to the customer; stored as sent.
-  out = await reports(env, { action: 'send', id: 1 }, { fetch: box.fetch, now: NOW + 60000 });
+  // Send: the snapshot with the notes, to the customer, with its idempotency key; stored as sent. 3 D1 calls.
+  spy = tableSpy(env.DB);
+  db = countD1(spy.db);
+  out = await reports({ ...env, DB: db }, { action: 'send', id: 1 }, { fetch: box.fetch, now: NOW + 60000 });
   assert.deepEqual(out, { status: 200, body: {
     ok: true, id: 1, month: '2026-11', brand: { id: 1, name: 'Sample Ledger Co.' }, to: 'owner@brand.test',
     subject: 'Your Legible monthly summary: November 2026, Sample Ledger Co.', sentAt: new Date(NOW + 60000).toISOString(),
   } });
+  assert.equal(db.counter.calls, 3, 'the report with its notes, the claim, the mark');
+  assert.deepEqual(spy.seen, []);
   assert.equal(box.mail.length, 1);
   assert.deepEqual(box.mail[0].to, ['owner@brand.test']);
+  assert.equal(box.mail[0].headers['Idempotency-Key'], 'monthly-report/1');
   assert.ok(box.mail[0].text.includes('- The services list is an image.'));
-  const [sentRow] = await rows(env, 'SELECT status, sent_at, text FROM reports');
-  assert.deepEqual([sentRow.status, sentRow.sent_at, sentRow.text], ['sent', NOW + 60000, box.mail[0].text]);
+  const [sentRow] = await rows(env, 'SELECT status, sent_at, subject, text, html FROM reports');
+  assert.deepEqual([sentRow.status, sentRow.sent_at, sentRow.text, sentRow.html], ['sent', NOW + 60000, box.mail[0].text, box.mail[0].html]);
+
+  // The notes change after the send: a sent report's preview is still exactly what was sent.
+  await handleAdminNotes(adminReq('/api/admin/notes', { brandId: 1, month: '2026-11', readability: ['Written after the send.'] }), env, {}, { now: NOW });
+  out = await reports(env, { action: 'preview', id: 1 });
+  assert.deepEqual(out.body, {
+    ok: true, id: 1, month: '2026-11', status: 'sent', brand: { id: 1, name: 'Sample Ledger Co.' }, to: 'owner@brand.test',
+    sentAt: new Date(NOW + 60000).toISOString(), subject: sentRow.subject, text: sentRow.text, html: sentRow.html,
+  });
   // Sending again sends nothing.
   out = await reports(env, { action: 'send', id: 1 }, { fetch: box.fetch, now: NOW + 120000 });
   assert.deepEqual(out, { status: 409, body: { ok: false, error: 'already_sent', id: 1, sentAt: new Date(NOW + 60000).toISOString() } });
   assert.equal(box.mail.length, 1);
+});
+
+test('admin send order: claimed as sending, then sent; a failed email goes back to draft; a recent claim is left alone, a stale one is taken over with the same key', async () => {
+  const env = makeEnv();
+  await partialMonth(env);
+  const box = mailbox();
+  await handleReportMessage(env, REPORT, { fetch: box.fetch, now: NOW });
+  const state = async () => (await rows(env, 'SELECT status, claimed_at, sent_at FROM reports'))[0];
+
+  // The row is 'sending' while the email is in flight.
+  let during = null;
+  const watching = async (url, init) => { during = await state(); return box.fetch(url, init); };
+  box.fail = true;
+  assert.deepEqual(await reports(env, { action: 'send', id: 1 }, { fetch: watching, now: NOW }), { status: 502, body: { ok: false, error: 'send_failed', id: 1 } });
+  assert.deepEqual(during, { status: 'sending', claimed_at: NOW, sent_at: null });
+  assert.deepEqual(await state(), { status: 'draft', claimed_at: null, sent_at: null });
+  box.fail = false;
+
+  // The mark after a good email fails (D1 down at that moment): the row stays 'sending'. It is not sent as far
+  // as anyone can see: not already_sent, not on the dashboard; under 10 minutes later a send is refused.
+  const markFails = { ...env, DB: { ...env.DB, prepare: sql => (/SET status = 'sent'/.test(sql) ? { bind: () => ({ run: async () => { throw new Error('D1_ERROR: gone'); } }) } : env.DB.prepare(sql)) } };
+  assert.deepEqual(await reports(markFails, { action: 'send', id: 1 }, { fetch: box.fetch, now: NOW + 1000 }), { status: 500, body: { ok: false, error: 'reports_failed', action: 'send' } });
+  assert.equal(box.mail.length, 1);
+  assert.deepEqual(await state(), { status: 'sending', claimed_at: NOW + 1000, sent_at: null });
+  assert.equal((await rows(env, "SELECT id FROM reports WHERE status = 'sent'")).length, 0);
+  assert.deepEqual(await reports(env, { action: 'send', id: 1 }, { fetch: box.fetch, now: NOW + 1000 + 9 * 60000 }), { status: 409, body: { ok: false, error: 'send_in_progress', id: 1 } });
+  assert.equal(box.mail.length, 1);
+  // Over 10 minutes later the claim is taken over; the email goes again with the same key, which Resend sends once.
+  const out = await reports(env, { action: 'send', id: 1 }, { fetch: box.fetch, now: NOW + 1000 + 11 * 60000 });
+  assert.equal(out.status, 200);
+  assert.deepEqual(box.mail.map(m => m.headers['Idempotency-Key']), ['monthly-report/1', 'monthly-report/1']);
+  assert.deepEqual(await state(), { status: 'sent', claimed_at: NOW + 1000 + 11 * 60000, sent_at: NOW + 1000 + 11 * 60000 });
+
+  // An auto-mode delivery of the same report while it is being sent claims nothing and sends nothing.
+  await run(env, "UPDATE reports SET status = 'sending', claimed_at = ?, sent_at = NULL", NOW);
+  assert.equal(await handleReportMessage({ ...env, REPORT_SEND_MODE: 'auto' }, REPORT, { fetch: box.fetch, now: NOW + 60000 }), 'duplicate');
+  assert.equal(box.mail.length, 2);
 });
 
 test('admin reports: bad input, a missing report, a failed send and an account that stopped are refused without sending', async () => {
@@ -543,16 +653,17 @@ test('admin reports: bad input, a missing report, a failed send and an account t
     assert.deepEqual([out.status, out.body.error], [400, error], JSON.stringify(body));
   }
   assert.deepEqual(await reports(env, { action: 'send', id: 9 }, { fetch: box.fetch }), { status: 404, body: { ok: false, error: 'report_not_found' } });
-  box.fail = true;
-  assert.deepEqual(await reports(env, { action: 'send', id: 1 }, { fetch: box.fetch, now: NOW }), { status: 502, body: { ok: false, error: 'send_failed', id: 1 } });
-  assert.deepEqual(await rows(env, 'SELECT status, sent_at FROM reports'), [{ status: 'draft', sent_at: null }]);
-  box.fail = false;
+  assert.deepEqual(await reports(env, { action: 'preview', id: 9 }), { status: 404, body: { ok: false, error: 'report_not_found' } });
   await run(env, "UPDATE accounts SET status = 'canceled' WHERE id = 1");
-  assert.deepEqual(await reports(env, { action: 'send', id: 1 }, { fetch: box.fetch }), { status: 409, body: { ok: false, error: 'inactive', id: 1, reportStatus: 'draft' } });
+  assert.deepEqual(await reports(env, { action: 'send', id: 1 }, { fetch: box.fetch }), { status: 409, body: { ok: false, error: 'inactive', id: 1 } });
+  await run(env, "UPDATE accounts SET status = 'active' WHERE id = 1");
+  await run(env, 'UPDATE brands SET active = 0 WHERE id = 1');
+  assert.deepEqual(await reports(env, { action: 'send', id: 1 }, { fetch: box.fetch }), { status: 409, body: { ok: false, error: 'inactive_brand', id: 1 } });
   assert.equal(box.mail.length, 0);
+  assert.deepEqual((await rows(env, 'SELECT status FROM reports')).map(r => r.status), ['draft']);
 });
 
-test('trigger monthly: a past month only, the month before by default', async () => {
+test('trigger monthly: a past month only, the month before by default, never one that has aged out', async () => {
   const env = makeEnv();
   await partialMonth(env);
   const trigger = async body => {
@@ -560,11 +671,86 @@ test('trigger monthly: a past month only, the month before by default', async ()
     return { status: res.status, body: await res.json() };
   };
   assert.deepEqual(await trigger({ job: 'monthly' }), { status: 200, body: { ok: true, job: 'monthly', month: '2026-11', brands: 1, notice: true } });
-  assert.deepEqual(await trigger({ job: 'monthly', month: '2026-09' }), { status: 200, body: { ok: true, job: 'monthly', month: '2026-09', brands: 0, notice: false } });
+  assert.deepEqual(await trigger({ job: 'monthly', month: '2026-10' }), { status: 200, body: { ok: true, job: 'monthly', month: '2026-10', brands: 1, notice: true } });
+  assert.deepEqual(await trigger({ job: 'monthly', month: '2026-09' }), { status: 409, body: { ok: false, error: 'raw_expired', job: 'monthly', month: '2026-09' } });
   for (const [body, error] of [[{ job: 'monthly', month: '2026-12' }, 'invalid_month'], [{ job: 'monthly', month: '2027-01' }, 'invalid_month'],
     [{ job: 'monthly', month: 'last' }, 'invalid_month'], [{ job: 'daily', month: '2026-11' }, 'invalid_month'], [{ job: 'monthly', day: '2026-11-30' }, 'invalid_day']]) {
     const out = await trigger(body);
     assert.deepEqual([out.status, out.body.error], [400, error], JSON.stringify(body));
   }
-  assert.equal(env.RUN_QUEUE.sent.length, 2, 'one report and one notice, from the first trigger only');
+  assert.equal(env.RUN_QUEUE.sent.length, 4, 'a report and a notice for each of the two months that could be built');
+});
+
+// --- Retention of team notes, reports and the Stripe record ---
+
+const DAY_MS = 86400000;
+const tables = async env => Object.fromEntries(await Promise.all(['accounts', 'brands', 'checks', 'team_notes', 'reports', 'subscriptions']
+  .map(async t => [t, (await rows(env, `SELECT COUNT(*) AS n FROM ${t}`))[0].n])));
+const addSubscription = (env, customer, status, updatedAt) => run(env, 'INSERT INTO subscriptions (customer_id, tier, status, email, updated_at) VALUES (?, ?, ?, ?, ?)', customer, 'starter', status, 'x@brand.test', updatedAt);
+
+test('retention: reports older than ROLLUP_RETENTION_DAYS are deleted in the daily counts batch, newer ones kept', async () => {
+  const env = makeEnv();
+  await setup(env, SEED);
+  for (const [month, createdAt] of [['2024-10', NOW - 731 * DAY_MS], ['2024-11', NOW - 729 * DAY_MS], ['2026-11', NOW]]) {
+    await run(env, "INSERT INTO reports (account_id, brand_id, month, status, created_at) VALUES (1, 1, ?, 'sent', ?)", month, createdAt);
+  }
+  const db = countD1(env.DB);
+  const out = await cleanupTracking({ ...env, DB: db }, NOW);
+  assert.equal(out.reports, 1);
+  assert.equal(db.counter.calls, 3, 'no D1 call of its own');
+  assert.deepEqual((await rows(env, 'SELECT month FROM reports ORDER BY month')).map(r => r.month), ['2024-11', '2026-11']);
+});
+
+test('retention: the account purge deletes real team_notes and reports rows child-first (foreign keys on), then the Stripe record last', async () => {
+  const env = makeEnv({ SUBSCRIPTION_RETENTION_DAYS: '90', CANCELLED_RETENTION_DAYS: '90' });
+  await setup(env, { ...SEED, email: 'gone@brand.test', status: 'canceled' }, NOW - 91 * DAY_MS); // purged, Stripe record too
+  await setup(env, { ...SEED, email: 'live@brand.test' }); // kept
+  await run(env, "UPDATE accounts SET customer_id = 'cus_gone' WHERE id = 1");
+  await run(env, "UPDATE accounts SET customer_id = 'cus_live' WHERE id = 2");
+  await addSubscription(env, 'cus_gone', 'canceled', NOW - 91 * DAY_MS);
+  await addSubscription(env, 'cus_live', 'active', NOW - 400 * DAY_MS);
+  for (const [account, brand] of [[1, 1], [2, 2]]) {
+    await addCheck(env, { account, brand, prompt: account === 1 ? 1 : 3, kind: 'category', engine: 'anthropic', day: '2026-11-20', positive: 1, names: [['Harbour Lane', false]] });
+    await handleAdminNotes(adminReq('/api/admin/notes', { ...NOTES, brandId: brand }), env, {}, { now: NOW });
+    await run(env, "INSERT INTO reports (account_id, brand_id, month, status, data_json, created_at, sent_at) VALUES (?, ?, '2026-10', 'sent', '{}', ?, ?)", account, brand, NOW, NOW);
+    await run(env, "INSERT INTO reports (account_id, brand_id, month, status, error, created_at) VALUES (?, ?, '2026-11', 'failed', 'dead_letter', ?)", account, brand, NOW);
+  }
+  assert.deepEqual(await tables(env), { accounts: 2, brands: 2, checks: 2, team_notes: 10, reports: 4, subscriptions: 2 });
+  // Deleting the brand before its notes or reports is refused while they exist: the order matters.
+  assert.throws(() => env.DB.sqlite.exec('DELETE FROM brands WHERE id = 1'), /FOREIGN KEY/);
+  const db = countD1(env.DB);
+  const out = await cleanupTracking({ ...env, DB: db }, NOW);
+  assert.equal(db.counter.calls, 4, 'raw round, counts, account list, one purge batch');
+  assert.deepEqual([out.accounts, out.subscriptions], [1, 1]);
+  assert.deepEqual(await tables(env), { accounts: 1, brands: 1, checks: 1, team_notes: 5, reports: 2, subscriptions: 1 });
+  assert.deepEqual((await rows(env, 'SELECT customer_id FROM subscriptions')).map(r => r.customer_id), ['cus_live']);
+});
+
+test('retention: a Stripe record with no account and a status that cannot run goes SUBSCRIPTION_RETENTION_DAYS after its last update', async () => {
+  const env = makeEnv({ SUBSCRIPTION_RETENTION_DAYS: '90' });
+  // An account purged after 30 days keeps its Stripe record until the record is 90 days old.
+  await setup(env, { ...SEED, email: 'gone@brand.test', status: 'canceled' }, NOW - 31 * DAY_MS);
+  await run(env, "UPDATE accounts SET customer_id = 'cus_gone' WHERE id = 1");
+  await addSubscription(env, 'cus_gone', 'canceled', NOW - 31 * DAY_MS);
+  await addSubscription(env, 'cus_old', 'canceled', NOW - 91 * DAY_MS); // no account, 91 days: deleted
+  await addSubscription(env, 'cus_unpaid', 'payment_failed', NOW - 91 * DAY_MS); // not a runnable status: deleted
+  await addSubscription(env, 'cus_recent', 'canceled', NOW - 89 * DAY_MS); // 89 days: kept
+  await addSubscription(env, 'cus_running', 'active', NOW - 400 * DAY_MS); // runnable: kept
+  await setup(env, { ...SEED, email: 'kept@brand.test', status: 'canceled' }, NOW - 5 * DAY_MS);
+  await run(env, "UPDATE accounts SET customer_id = 'cus_kept' WHERE id = 2");
+  await addSubscription(env, 'cus_kept', 'canceled', NOW - 200 * DAY_MS); // its account still exists: kept
+  let out = await cleanupTracking(env, NOW);
+  assert.deepEqual([out.accounts, out.subscriptions], [1, 2]);
+  const left = async () => (await rows(env, 'SELECT customer_id FROM subscriptions ORDER BY customer_id')).map(r => r.customer_id);
+  assert.deepEqual(await left(), ['cus_gone', 'cus_kept', 'cus_recent', 'cus_running']);
+  // 60 days on, the purged account's record is 91 days old and goes; the others' rules are unchanged.
+  out = await cleanupTracking(env, NOW + 60 * DAY_MS);
+  assert.equal(out.subscriptions, 2, 'cus_gone, now 91 days old, and cus_recent, now 149');
+  assert.deepEqual(await left(), ['cus_kept', 'cus_running']);
+  // An empty or invalid period switches it off.
+  await addSubscription(env, 'cus_ancient', 'canceled', 1);
+  for (const v of ['', '90days', '0']) {
+    assert.equal((await cleanupTracking({ ...env, SUBSCRIPTION_RETENTION_DAYS: v }, NOW + 60 * DAY_MS)).subscriptions, 0, v);
+  }
+  assert.ok((await left()).includes('cus_ancient'));
 });

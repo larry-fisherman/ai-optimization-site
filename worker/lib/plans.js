@@ -12,8 +12,10 @@ export const LIMIT_KEYS = Object.freeze(['prompts', 'engines', 'brands', 'compet
 // Also allowed in an account's limits_json: its own monthly API spend cap in US dollars (see costCapUsd).
 export const COST_CAP_KEY = 'costCapUsd';
 
-// Enterprise is agreed by hand: it has no built-in limits and must carry limits_json.
+// Enterprise is agreed by hand: it must carry prompts, brands and competitors in limits_json. It always asks all
+// four engines (ENTERPRISE_ENGINES), whatever limits_json says about engines.
 export const ACCOUNT_TIERS = Object.freeze(['starter', 'growth', 'pro', 'enterprise']);
+export const ENTERPRISE_ENGINES = 4;
 
 // Stripe subscription statuses. Checks run for RUN_STATUSES only. READ_STATUSES can sign in and read (read-only
 // once checks have stopped, until retention deletes the data); a subscription that never completed cannot.
@@ -42,8 +44,8 @@ export function parseLimits(input) {
   return out;
 }
 
-// The account's limits: its tier's, with limits_json on top (Enterprise has only limits_json).
-// Returns null for an unknown tier, or when any of the four limits is missing.
+// The account's limits: its tier's, with limits_json on top (Enterprise has only limits_json, and its engines
+// are always ENTERPRISE_ENGINES). Returns null for an unknown tier, or when any of the four limits is missing.
 export function limitsFor(account) {
   const tier = account && account.tier;
   if (!ACCOUNT_TIERS.includes(tier)) return null;
@@ -54,6 +56,7 @@ export function limitsFor(account) {
   }
   const limits = {};
   for (const k of LIMIT_KEYS) limits[k] = Object.hasOwn(override, k) ? override[k] : base[k];
+  if (tier === 'enterprise') limits.engines = ENTERPRISE_ENGINES;
   return LIMIT_KEYS.every(k => Number.isInteger(limits[k])) ? limits : null;
 }
 
@@ -80,7 +83,8 @@ export function costCapUsd(env, account) {
 }
 
 // Engine ids for the account, in the order of its tier's ENGINES_<TIER> var (the display order),
-// cut to the account's engine count. Enterprise reads ENGINES_PRO. An unknown tier gets none.
+// cut to the account's engine count. Enterprise reads ENGINES_PRO and gets all of it (limitsFor sets its engine
+// count to ENTERPRISE_ENGINES). An unknown tier, or Enterprise without its limits, gets none.
 export function enginesFor(env, account) {
   const limits = limitsFor(account);
   if (!limits) return [];

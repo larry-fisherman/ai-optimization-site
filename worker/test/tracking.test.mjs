@@ -101,6 +101,10 @@ test('plan limits and engines per tier, in the var order', () => {
   assert.deepEqual(enginesFor(ENGINE_VARS, { tier: 'enterprise' }), []);
   const enterprise = { tier: 'enterprise', limits_json: '{"prompts":1000,"engines":4,"brands":25,"competitors":10}' };
   assert.deepEqual(enginesFor(ENGINE_VARS, enterprise), ['anthropic', 'openai', 'perplexity', 'gemini']);
+  // Enterprise gets all four in the Pro order whatever limits_json says about engines, or without it saying.
+  for (const json of ['{"prompts":1000,"brands":25,"competitors":10}', '{"prompts":1000,"engines":2,"brands":25,"competitors":10}']) {
+    assert.deepEqual(enginesFor(ENGINE_VARS, { tier: 'enterprise', limits_json: json }), ['anthropic', 'openai', 'perplexity', 'gemini'], json);
+  }
 });
 
 test('limitsFor honours limits_json and ignores a broken one', () => {
@@ -110,6 +114,10 @@ test('limitsFor honours limits_json and ignores a broken one', () => {
   assert.deepEqual(limitsFor({ tier: 'growth', limits_json: '{"prompts":-1}' }), PLAN_LIMITS.growth);
   assert.equal(limitsFor({ tier: 'enterprise' }), null);
   assert.equal(limitsFor({ tier: 'enterprise', limits_json: '{"prompts":1000}' }), null);
+  assert.equal(limitsFor({ tier: 'enterprise', limits_json: '{"prompts":1000,"engines":4,"brands":25}' }), null, 'competitors still required');
+  assert.deepEqual(limitsFor({ tier: 'enterprise', limits_json: '{"prompts":1000,"brands":25,"competitors":10}' }),
+    { prompts: 1000, engines: 4, brands: 25, competitors: 10 }, 'engines not required');
+  assert.deepEqual(limitsFor({ tier: 'enterprise', limits_json: '{"prompts":1000,"engines":1,"brands":25,"competitors":10}' }).engines, 4);
   assert.deepEqual(limitsFor({ tier: 'enterprise', limits_json: '{"prompts":1000,"engines":4,"brands":25,"competitors":10}' }),
     { prompts: 1000, engines: 4, brands: 25, competitors: 10 });
   assert.equal(limitsFor({ tier: 'platinum' }), null);
@@ -432,8 +440,16 @@ test('admin: a setup over the plan limit is refused with the limit named and not
   res = await setup(env, enterprise);
   assert.equal(res.status, 400);
   assert.deepEqual(await res.json(), { ok: false, error: 'limits_required', tier: 'enterprise' });
-  enterprise.limits = { prompts: 1000, engines: 4, brands: 25, competitors: 10 };
-  assert.equal((await setup(env, enterprise)).status, 200);
+  enterprise.limits = { prompts: 1000, brands: 25 };
+  res = await setup(env, enterprise);
+  assert.deepEqual([res.status, (await res.json()).error], [400, 'limits_required'], 'competitors still required');
+  // No `engines` needed: Enterprise asks all four.
+  enterprise.limits = { prompts: 1000, brands: 25, competitors: 10 };
+  res = await setup(env, enterprise);
+  assert.equal(res.status, 200);
+  const big = await res.json();
+  assert.deepEqual(big.account.limits, { prompts: 1000, engines: 4, brands: 25, competitors: 10 });
+  assert.deepEqual(big.account.engines, ['anthropic', 'openai', 'perplexity', 'gemini']);
 });
 
 test('admin: bad input is refused before anything is written', async () => {

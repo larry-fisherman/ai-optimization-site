@@ -74,8 +74,12 @@ const BRANDS_SQL = 'SELECT id, name, domain FROM brands WHERE account_id = ? AND
 
 // --- GET /api/dashboard/overview ---
 
+// The notes of the brand's latest month whose monthly report has been sent: notes the team is still writing for a
+// report not yet released stay off the customer's dashboard.
 const NOTES_SQL = `SELECT month, kind, position, engine, status, text FROM team_notes
-  WHERE brand_id = ? AND month = (SELECT MAX(month) FROM team_notes WHERE brand_id = ?) ORDER BY kind, position`;
+  WHERE brand_id = ? AND month = (SELECT MAX(n.month) FROM team_notes n WHERE n.brand_id = ?
+    AND EXISTS (SELECT 1 FROM reports r WHERE r.brand_id = n.brand_id AND r.month = n.month AND r.status = 'sent'))
+  ORDER BY kind, position`;
 
 // The overview's `notes`: { month, readability: [text], recommendations: [text], descriptions: [{ engine, status,
 // text }] } from one month's team_notes rows, descriptions in plan order and for the plan's engines only; null
@@ -141,7 +145,7 @@ export async function handleOverview(request, env, ctx, account, deps = {}) {
         db.prepare(`SELECT EXISTS (SELECT 1 FROM checks WHERE brand_id = ? AND account_id = ? AND status = 'skipped' AND error = 'cost_cap'
             AND run_date IN (SELECT day FROM daily_rollups WHERE brand_id = ? AND engine IN (${inEngines}) AND day >= ? AND day <= ? AND skipped > 0)) AS capped`)
           .bind(brand.id, account.id, brand.id, ...engineIds, s.from, s.to),
-        // The team's notes for the latest month that has any (migrations/0006_reports.sql), on its (brand_id, month) index.
+        // The team's notes for the latest month with a sent report (migrations/0006_reports.sql), on the (brand_id, month) indexes.
         db.prepare(NOTES_SQL).bind(brand.id, brand.id),
       ]);
       const order = id => engineIds.indexOf(id);
@@ -306,27 +310,31 @@ async function promptDay(request, env, account, q) {
 
 // --- GET /api/dashboard/reports ---
 
-export const REPORTS_MAX = 24;
+export const REPORTS_MAX = 240; // 10 brands x 24 months, the longest the reports are kept
 
-// The monthly reports emailed to this account, newest month first, as plain text (the page shows it with
-// textContent): { reports: [{ id, month, brand: { id, name }, sentAt, text }] }. Drafts and failed reports are
-// never shown. At most REPORTS_MAX (a Pro report's text can run to tens of kilobytes). D1 calls: the session
-// lookup and one query, on reports (account_id, status).
+// Without `id`: the monthly reports emailed to this account, newest month first, without their text:
+// { reports: [{ id, month, brand: { id, name }, sentAt }] }, at most REPORTS_MAX. Only reports whose status is
+// `sent`: drafts, reports being sent and failed ones never show.
+// With `id=<id>`: that report's text as emailed, { id, month, brand, sentAt, text }; 404 when it is not one of
+// this account's sent reports (as when it does not exist), 400 invalid_id when malformed.
+// D1 calls: the session lookup and one query, on reports (account_id, status) or the primary key.
 export async function handleReports(request, env, ctx, account) {
+  const q = new URL(request.url).searchParams;
+  const id = q.get('id');
+  if (id !== null && !ID.test(id)) return fail('invalid_id', 400);
+  const meta = r => ({ id: r.id, month: r.month, brand: { id: r.brand_id, name: r.name }, sentAt: r.sent_at == null ? null : new Date(r.sent_at).toISOString() });
   try {
-    const rows = (await env.DB.prepare(`SELECT r.id, r.month, r.brand_id, b.name, r.sent_at, r.text FROM reports r
+    if (id !== null) {
+      const r = await env.DB.prepare(`SELECT r.id, r.month, r.brand_id, b.name, r.sent_at, r.text FROM reports r JOIN brands b ON b.id = r.brand_id
+        WHERE r.id = ? AND r.account_id = ? AND b.account_id = ? AND r.status = 'sent'`).bind(Number(id), account.id, account.id).first();
+      if (!r) return fail('not_found', 404);
+      return jsonResponse({ ...meta(r), text: typeof r.text === 'string' ? r.text : '' }, 200);
+    }
+    const rows = (await env.DB.prepare(`SELECT r.id, r.month, r.brand_id, b.name, r.sent_at FROM reports r
         JOIN brands b ON b.id = r.brand_id
       WHERE r.account_id = ? AND b.account_id = ? AND r.status = 'sent'
       ORDER BY r.month DESC, r.sent_at DESC, r.id DESC LIMIT ${REPORTS_MAX}`).bind(account.id, account.id).all()).results;
-    return jsonResponse({
-      reports: rows.map(r => ({
-        id: r.id,
-        month: r.month,
-        brand: { id: r.brand_id, name: r.name },
-        sentAt: r.sent_at == null ? null : new Date(r.sent_at).toISOString(),
-        text: typeof r.text === 'string' ? r.text : '',
-      })),
-    }, 200);
+    return jsonResponse({ reports: rows.map(meta) }, 200);
   } catch (e) {
     console.error('dashboard_reports_failed', errorCode(e));
     return fail('server_error', 500);

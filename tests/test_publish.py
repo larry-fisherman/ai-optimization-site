@@ -186,7 +186,7 @@ class Guardrails(unittest.TestCase):
         self.assertEqual(staging['vars']['TRACKING_ENABLED'], 'true')
         for env_vars in (cfg['vars'], staging['vars']):
             for k in ('DAILY_CHECK_CAP', 'COST_CAP_USD_STARTER', 'COST_CAP_USD_GROWTH', 'COST_CAP_USD_PRO', 'DAILY_SPEND_CAP_USD',
-                      'RAW_RETENTION_DAYS', 'ROLLUP_RETENTION_DAYS', 'CANCELLED_RETENTION_DAYS'):
+                      'RAW_RETENTION_DAYS', 'ROLLUP_RETENTION_DAYS', 'CANCELLED_RETENTION_DAYS', 'SUBSCRIPTION_RETENTION_DAYS'):
                 self.assertTrue(str(env_vars[k]).isdigit(), k)
 
     def check_queues(self, cfg, queue, dlq):
@@ -251,6 +251,9 @@ class Guardrails(unittest.TestCase):
             self.assertEqual(env_vars['ENGINES_STARTER'], 'anthropic,openai,gemini')
             for name in ('ENGINES_GROWTH', 'ENGINES_PRO'):
                 self.assertEqual(env_vars[name], 'anthropic,openai,perplexity,gemini')
+        # Links in emails sent without a request (the monthly report) use SITE_URL: each environment its own site.
+        self.assertEqual(prod['SITE_URL'], 'https://legibletechnologies.com')
+        self.assertEqual(staging['SITE_URL'], 'https://ai-optimization-site-staging.kmaehren.workers.dev')
 
     def test_no_coupon_vars(self):
         cfg = json.loads(strip_jsonc(read(os.path.join(ROOT, 'wrangler.jsonc'))))

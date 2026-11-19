@@ -69,12 +69,17 @@
 		"RAW_RETENTION_DAYS": "90",
 		"ROLLUP_RETENTION_DAYS": "730",
 		"CANCELLED_RETENTION_DAYS": "30",
+		// Days the minimal Stripe record (subscriptions) is kept once its account has stopped (or, with no account,
+		// since its last Stripe event with a status that cannot run checks).
+		"SUBSCRIPTION_RETENTION_DAYS": "90",
 		// Customer sign-in: how long a session lasts (days) and how long an emailed sign-in link works (minutes).
 		"SESSION_TTL_DAYS": "30",
 		"LOGIN_LINK_TTL_MIN": "15",
 		// OWNER: choose (O17). Monthly reports: "owner_first" stores drafts and emails the owner the list to review and
 		// release (tools/admin.mjs report-send); "auto" emails each customer as soon as their report is built.
-		"REPORT_SEND_MODE": "owner_first"
+		"REPORT_SEND_MODE": "owner_first",
+		// This environment's site address, for links in emails sent without a request (the monthly report).
+		"SITE_URL": "https://legibletechnologies.com"
 	},
 	// Wrangler environments do not inherit assets, bindings, triggers or vars,
 	// so the staging block repeats them with its own Worker name and database.
@@ -147,12 +152,17 @@
 				"RAW_RETENTION_DAYS": "90",
 				"ROLLUP_RETENTION_DAYS": "730",
 				"CANCELLED_RETENTION_DAYS": "30",
+				// Days the minimal Stripe record (subscriptions) is kept once its account has stopped (or, with no account,
+				// since its last Stripe event with a status that cannot run checks).
+				"SUBSCRIPTION_RETENTION_DAYS": "90",
 				// Customer sign-in: how long a session lasts (days) and how long an emailed sign-in link works (minutes).
 				"SESSION_TTL_DAYS": "30",
 				"LOGIN_LINK_TTL_MIN": "15",
 				// OWNER: choose (O17). Monthly reports: "owner_first" stores drafts and emails the owner the list to review and
 				// release (tools/admin.mjs report-send); "auto" emails each customer as soon as their report is built.
-				"REPORT_SEND_MODE": "owner_first"
+				"REPORT_SEND_MODE": "owner_first",
+				// This environment's site address, for links in emails sent without a request (the monthly report).
+				"SITE_URL": "https://ai-optimization-site-staging.kmaehren.workers.dev"
 			}
 		}
 	}

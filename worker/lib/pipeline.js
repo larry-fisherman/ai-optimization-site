@@ -9,8 +9,9 @@
 // Either may carry `retry: true` (an owner's `trigger daily --retry`): such a check replaces an existing
 // `failed` or `skipped` row for its prompt, engine and day. An `ok` row is never replaced.
 //
-// Built for Workers Free: one check per invocation, about 3 D1 calls and 1 engine call per check, 3 subrequests
-// per fan-out page, counting done in SQL. Nothing here logs a prompt, an answer or a key.
+// Built for Workers Free: one check per invocation, about 3 D1 calls and 1 engine call per check (plus 1 name
+// call for a category prompt's answer, worker/lib/names.js), 3 subrequests per fan-out page, counting done in SQL.
+// Nothing here logs a prompt, an answer or a key.
 import { RUN_STATUSES, canRun, limitsFor, enginesFor, capOf, costCapUsd } from './plans.js';
 import { ENGINES, ENGINE_IDS, engineById, configured } from './engines/index.js';
 import { estimateCostMicros } from './engines/pricing.js';
@@ -18,6 +19,7 @@ import { isMentionedAny, isRecognised, extractNames } from './findings.js';
 import { sendEmail } from './resend.js';
 import { escapeHtml } from './report.js';
 import { handleReportMessage, handleReportNotice, handleReportDeadLetter } from './monthly.js';
+import { extractNamesAI } from './names.js';
 
 export const CRON_CLEANUP = '0 3 * * *';
 export const CRON_DAILY = '0 6 * * *';
@@ -174,7 +176,7 @@ const CHECK_SQL = `SELECT p.id AS prompt_id, p.kind, p.text, p.active AS prompt_
 const loadCheck = (env, promptId, engine, day) => env.DB.prepare(CHECK_SQL)
   .bind(engine, day, engine, day, ...ENGINE_IDS, `${day.slice(0, 8)}01`, day, day, promptId).first();
 
-const INSERT_CHECK = 'INSERT INTO checks (account_id, brand_id, prompt_id, engine, run_date, model, status, error, answer, named, recognised, latency_ms, cost_micros, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)';
+const INSERT_CHECK = 'INSERT INTO checks (account_id, brand_id, prompt_id, engine, run_date, model, status, error, answer, named, recognised, latency_ms, cost_micros, names_source, names_cost_micros, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)';
 const INSERT_MENTION = 'INSERT INTO mentions (check_id, brand_id, run_date, name, tracked) VALUES ((SELECT id FROM checks WHERE prompt_id = ? AND engine = ? AND run_date = ?), ?, ?, ?, ?)';
 const UPSERT_USAGE = 'INSERT INTO usage_daily (account_id, engine, day, calls, cost_micros) VALUES (?, ?, ?, 1, ?) ' +
   'ON CONFLICT(account_id, engine, day) DO UPDATE SET calls = calls + 1, cost_micros = cost_micros + excluded.cost_micros';
@@ -206,7 +208,8 @@ async function storeCheck(env, row, engine, day, outcome, now, replace = null) {
   statements.push(
     db.prepare(INSERT_CHECK).bind(
       row.account_id, row.brand_id, row.prompt_id, engine, day, outcome.model ?? null, outcome.status, outcome.error ?? null,
-      outcome.answer ?? null, outcome.named ?? null, outcome.recognised ?? null, outcome.latencyMs ?? null, outcome.costMicros ?? 0, now,
+      outcome.answer ?? null, outcome.named ?? null, outcome.recognised ?? null, outcome.latencyMs ?? null, outcome.costMicros ?? 0,
+      outcome.namesSource ?? null, outcome.namesCostMicros ?? null, now,
     ),
   );
   for (const m of outcome.mentions || []) {
@@ -229,14 +232,16 @@ async function storeCheck(env, row, engine, day, outcome, now, replace = null) {
 }
 
 // The other names an answer gave: every entered competitor found in the text (tracked, under the name the
-// owner entered) and the names the answer listed (untracked), without the brand itself.
-export function otherNames(answer, brand, competitors) {
+// owner entered) and the names the answer listed (untracked), without the brand itself. `listed` is the
+// candidate list: the name call's (names.js) or, by default, the list-line rule's.
+export function otherNames(answer, brand, competitors, listed) {
   const out = [];
   const has = name => out.some(m => m.name.toLowerCase() === name.toLowerCase());
   for (const c of competitors) {
     if (isMentionedAny(answer, c) && !has(c.name)) out.push({ name: c.name, tracked: true });
   }
-  for (const name of extractNames(answer, { name: brand.name, hostname: brand.domain, max: MAX_OTHER_NAMES })) {
+  const candidates = Array.isArray(listed) ? listed : extractNames(answer, { name: brand.name, hostname: brand.domain, max: MAX_OTHER_NAMES });
+  for (const name of candidates) {
     if (isMentionedAny(name, brand)) continue; // the brand under an alias
     if (competitors.some(c => isMentionedAny(name, c))) continue; // already counted as tracked
     if (!has(name)) out.push({ name, tracked: false });
@@ -295,6 +300,13 @@ export async function handleCheck(env, body, message, deps = {}) {
     return store({ status: 'failed', error: known ? e.message : `${engine}_error`, latencyMs: Date.now() - started });
   }
   if (!result) return store({ status: 'skipped', error: 'unconfigured' });
+  const latencyMs = Date.now() - started;
+  const engineCost = estimateCostMicros(engine, result.pricedAs || result.model, result.usage);
+
+  // A category answer's other names: one call to NAMES_MODEL (names.js), falling back to the list-line rule. It
+  // never fails or retries the check. Its cost goes into the check's cost and so into usage_daily for this engine,
+  // which both spend caps read.
+  const found = category ? await extractNamesAI(env, result.answer, { brand, competitors }, fetchFn) : null;
 
   return store({
     status: 'ok',
@@ -302,9 +314,11 @@ export async function handleCheck(env, body, message, deps = {}) {
     answer: result.answer,
     named: category ? (isMentionedAny(result.answer, brand) ? 1 : 0) : null,
     recognised: category ? null : (isRecognised(result.answer) ? 1 : 0),
-    latencyMs: Date.now() - started,
-    costMicros: estimateCostMicros(engine, result.pricedAs || result.model, result.usage),
-    mentions: category ? otherNames(result.answer, brand, competitors) : [],
+    latencyMs,
+    costMicros: engineCost + (found ? found.costMicros : 0),
+    namesSource: found ? found.source : null,
+    namesCostMicros: found ? found.costMicros : null,
+    mentions: category ? otherNames(result.answer, brand, competitors, found.names) : [],
   });
 }
 
@@ -367,13 +381,15 @@ const megabytes = bytes => `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 // Returns { day, subject, lines, checks } (checks: the rows stored for that day).
 export async function buildDigest(env, now = Date.now(), day = dayOf(now - DAY_MS)) {
   const db = env.DB;
-  const [byStatus, pages, total, spend] = await db.batch([
+  const [byStatus, pages, total, spend, names] = await db.batch([
     db.prepare('SELECT engine, status, error, COUNT(*) AS n FROM checks WHERE run_date = ? GROUP BY engine, status, error').bind(day),
     // Whole-number division: the page size is written into the SQL, because a bound number would make it a real.
     db.prepare(`SELECT COALESCE(SUM((n + ${FANOUT_PAGE - 1}) / ${FANOUT_PAGE}), 0) AS pages FROM (SELECT COUNT(DISTINCT prompt_id) AS n FROM checks WHERE run_date = ? GROUP BY brand_id)`)
       .bind(day),
     db.prepare('SELECT COUNT(*) AS n FROM checks'),
     db.prepare('SELECT engine, SUM(calls) AS calls, SUM(cost_micros) AS micros FROM usage_daily WHERE day = ? GROUP BY engine').bind(day),
+    db.prepare(`SELECT SUM(names_source = 'ai') AS ai, SUM(names_source = 'rule') AS rule, COALESCE(SUM(names_cost_micros), 0) AS micros
+      FROM checks WHERE run_date = ?`).bind(day),
   ]);
   let leftOut = null;
   let planned = null;
@@ -415,6 +431,8 @@ export async function buildDigest(env, now = Date.now(), day = dayOf(now - DAY_M
   lines.push(`Skipped by a cost cap: ${costCap}`);
   lines.push(`Skipped, engine not configured: ${unconfigured}`);
   lines.push(`Spend: ${dollars(spendTotal)} (estimated from token counts; DAILY_SPEND_CAP_USD is ${capOf(env.DAILY_SPEND_CAP_USD)})`);
+  const n = names.results[0] || {};
+  lines.push(`Other names found by AI: ${n.ai || 0} checks; by the rule: ${n.rule || 0} checks. Name-cleaning spend: ${dollars(n.micros)} (part of the spend above)`);
   lines.push(leftOut === null
     ? 'Brands left out by DAILY_CHECK_CAP: not available'
     : `Brands left out by DAILY_CHECK_CAP (${Math.floor(capOf(env.DAILY_CHECK_CAP))} checks a day), at the current setup: ${leftOut}`);

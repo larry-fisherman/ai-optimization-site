@@ -3,7 +3,12 @@
 -- prioritised recommendations, and a review of how each engine describes the brand. month is YYYY-MM; position
 -- keeps the order the team gave; engine and status are set for descriptions only.
 -- reports: one monthly summary per brand and month (worker/lib/monthly.js). A draft is built on the 2nd for the
--- month before; sent once (status 'sent', sent_at set); 'failed' when its queue message ran out of deliveries.
+-- month before, and data_json keeps what it was built from (counts, the per-assistant table, other names, the date
+-- span) so a later preview or send re-renders it with the current notes without reading checks or mentions again.
+-- A send claims the row as 'sending' (claimed_at set), emails, then marks it 'sent' (sent_at set); a failed email
+-- puts it back to 'draft', and a claim older than 10 minutes may be taken over. 'failed' when it could not be built:
+-- error is 'dead_letter' (its queue message ran out of deliveries) or 'raw_expired' (the month's raw checks had
+-- started to be deleted by retention).
 -- Both reference brands (and reports also accounts) with no ON DELETE, so retention deletes them before the
 -- brand and the account (worker/lib/retention.js). Times are epoch milliseconds.
 CREATE TABLE team_notes (
@@ -24,11 +29,14 @@ CREATE TABLE reports (
   account_id INTEGER NOT NULL REFERENCES accounts (id),
   brand_id INTEGER NOT NULL REFERENCES brands (id),
   month TEXT NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('draft', 'sent', 'failed')),
+  status TEXT NOT NULL CHECK (status IN ('draft', 'sending', 'sent', 'failed')),
+  error TEXT,
+  data_json TEXT,
   subject TEXT,
   html TEXT,
   text TEXT,
   created_at INTEGER NOT NULL,
+  claimed_at INTEGER,
   sent_at INTEGER,
   UNIQUE (brand_id, month)
 );

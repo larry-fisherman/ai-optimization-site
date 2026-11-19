@@ -1,5 +1,6 @@
-// The monthly summary: one report per brand and month, built from the month's stored checks and the team's notes.
-// Nothing here calls a model. This module imports nothing from pipeline.js (pipeline.js imports it).
+// The monthly summary: one report per brand and month, built once from the month's stored checks (when its draft
+// is made) and rendered with the team's notes as they are when it is previewed or sent. Nothing here calls a
+// model. This module imports nothing from pipeline.js or retention.js (pipeline.js imports it).
 import { canRun, enginesFor, RUN_STATUSES } from './plans.js';
 import { engineById } from './engines/index.js';
 import { escapeHtml } from './report.js';
@@ -21,17 +22,25 @@ export function previousMonth(month) {
 
 // --- Build (step 4) ---
 //
-// buildReport(env, brandId, month) reads one brand's month and returns the report's data, or { skip } when there
-// is no report to make: the brand or its account is gone ('gone'), the account cannot run checks ('inactive'), the
-// brand is switched off ('inactive_brand'), the plan has no engines ('no_engines'), or the month has no answered
-// check ('no_checks'). Two D1 calls: the brand with its account and any report already stored for the month, and
-// one batch of aggregates counted in SQL. Rows read: the month's checks of the brand (a Pro brand with 300
-// prompts on 4 engines: about 37,000) and the month's mentions of its category answers (about 8 per answer, so
-// up to about 300,000 for that brand), plus at most 4 x 31 daily_rollups rows.
+// The report's data comes in two parts:
+// - the snapshot (assembleReport), built once from the month's checks when the draft is made and stored on the
+//   report row as data_json: the per-engine counts, the per-assistant table, the other names and the date span;
+// - the team's notes (withNotes), read again whenever the report is rendered, so notes entered after the draft
+//   are in the preview and in what is sent.
+// buildReport(env, brandId, month) returns { data, snapshot } or { skip }: the brand or its account is gone
+// ('gone'), the account cannot run checks ('inactive'), the brand is switched off ('inactive_brand'), the plan has
+// no engines ('no_engines'), or the month has no answered check ('no_checks'). Two D1 calls: the brand with its
+// account and any report already stored for the month, and one batch of aggregates counted in SQL.
+// Rows read by one build, worst case for a Pro brand holding all 300 prompts on 4 engines, every day of a
+// 31-day month: the month's checks, 300 x 4 x 31 = 37,200; the month's mentions, at most 20 per category answer
+// (10 listed names plus up to 10 entered competitors), so up to 744,000, each with one primary-key read of its
+// check for the engine filter: up to about 1.5 million rows in all. At about 8 names per answer it is about
+// 37,200 + 2 x 297,600, roughly 630,000. A preview or a send reads none of these again.
 
 const MONTH_NAMES = Object.freeze(['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December']);
 const SHORT_MONTHS = Object.freeze(['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']);
 export const TOP_NAMES = 15;
+const DAY_MS = 24 * 60 * 60 * 1000;
 const marks = list => list.map(() => '?').join(', ');
 
 // 'YYYY-MM' -> 'November 2026'; 'YYYY-MM-DD' -> '3 Nov 2026'.
@@ -39,6 +48,17 @@ export const monthLabel = month => `${MONTH_NAMES[Number(month.slice(5, 7)) - 1]
 export const dayLabel = day => `${Number(day.slice(8, 10))} ${SHORT_MONTHS[Number(day.slice(5, 7)) - 1]} ${day.slice(0, 4)}`;
 // The month's days as inclusive YYYY-MM-DD bounds ('-31' sorts after every real day of the month).
 export const monthRange = month => ({ from: `${month}-01`, to: `${month}-31` });
+
+// Whether retention may already have deleted some of the month's raw checks: its first day is before the
+// RAW_RETENTION_DAYS cutoff that worker/lib/retention.js uses (the var parsed the same strict way; empty or
+// invalid means raw checks are never deleted). Such a month gets no new report (409 raw_expired): its rollups
+// would outlast its checks and mentions, and the summary and the table would disagree.
+export function rawExpired(env, month, now = Date.now()) {
+  const s = String((env && env.RAW_RETENTION_DAYS) ?? '').trim();
+  if (!/^[1-9]\d{0,5}$/.test(s)) return false;
+  const cutoff = new Date(now - Number(s) * DAY_MS).toISOString().slice(0, 10);
+  return `${month}-01` < cutoff;
+}
 
 // The brand, its account, and the report already stored for that month (report_id and report_status, or NULL).
 export const CONTEXT_SQL = `SELECT b.id AS brand_id, b.name, b.domain, b.active AS brand_active,
@@ -58,6 +78,8 @@ export function skipReason(env, context) {
   if (!enginesFor(env, context).length) return 'no_engines';
   return null;
 }
+
+const NOTES_SQL = 'SELECT kind, position, engine, status, text FROM team_notes WHERE brand_id = ? AND month = ? ORDER BY kind, position';
 
 // One batch: per-engine counts and the days with an answer (daily_rollups), per prompt and engine counts
 // (GROUP BY over checks), the brand's prompts, the most frequent other names, and the team's notes.
@@ -80,7 +102,7 @@ export async function queryReport(env, context, month) {
     db.prepare(`SELECT m.name, COUNT(*) AS n, MAX(m.tracked) AS tracked FROM mentions m JOIN checks c ON c.id = m.check_id
       WHERE m.brand_id = ? AND m.run_date >= ? AND m.run_date <= ? AND c.engine IN (${inE})
       GROUP BY m.name ORDER BY n DESC, m.name LIMIT ${TOP_NAMES}`).bind(b, from, to, ...engines),
-    db.prepare('SELECT kind, position, engine, status, text FROM team_notes WHERE brand_id = ? AND month = ? ORDER BY kind, position').bind(b, month),
+    db.prepare(NOTES_SQL).bind(b, month),
   ]);
   return {
     context, engines, month,
@@ -93,6 +115,7 @@ const REVIEW = Object.freeze({ correct: 'described correctly', outdated: 'descri
 const plural = (n, one, many) => (n === 1 ? `${n} ${one}` : `${n} ${many}`);
 
 // One cell of the per-assistant table: the month's result for one prompt on one engine, from counts only.
+// "Named on some days" and "Recognised on some days" are wording for the owner to approve (O17).
 export function cellResult(kind, checked, positive) {
   if (!checked) return 'No answer this month';
   const days = `(${positive} of ${plural(checked, 'day', 'days')})`;
@@ -104,14 +127,14 @@ export function cellResult(kind, checked, positive) {
   return positive ? `Named on some days ${days}` : `Not named ${days}`;
 }
 
-// The report's data from its query results. Pure. Returns null when the month has no answered check.
-// input: { context, engines: [id], month, rollups, days, cells, prompts, names, notes } (as queryReport returns).
+// The snapshot from its query results. Pure. Returns null when the month has no answered check.
+// input: { context, engines: [id], month, rollups, days, cells, prompts, names } (as queryReport returns).
+// It is what data_json stores: { month, monthLabel, brand, period, engines, totals, rows, otherNames }.
 export function assembleReport(input) {
   const { context, month } = input;
   const days = input.days;
   if (!days || !days.days) return null;
   const engines = input.engines.map(id => engineById(id)).filter(Boolean).map(e => ({ id: e.id, label: e.label }));
-  const ids = engines.map(e => e.id);
   const zero = { category_checks: 0, named: 0, brand_checks: 0, recognised: 0, failed: 0, skipped: 0 };
   const totals = engines.map(e => {
     const r = input.rollups.find(x => x.engine === e.id) || zero;
@@ -121,10 +144,6 @@ export function assembleReport(input) {
       recognised: r.recognised || 0, failed: r.failed || 0, skipped: r.skipped || 0,
     };
   });
-  const noteRows = kind => input.notes.filter(n => n.kind === kind).sort((a, b) => a.position - b.position);
-  const descriptions = noteRows('description').filter(n => ids.includes(n.engine))
-    .sort((a, b) => ids.indexOf(a.engine) - ids.indexOf(b.engine))
-    .map(n => ({ engine: n.engine, label: engines.find(e => e.id === n.engine).label, status: n.status, review: REVIEW[n.status] || '', text: n.text }));
   const cells = new Map(input.cells.map(c => [`${c.prompt_id}:${c.engine}`, c]));
   const checkedPrompts = new Set(input.cells.map(c => c.prompt_id));
   const rows = input.prompts.filter(p => checkedPrompts.has(p.id)).map(p => ({
@@ -133,35 +152,50 @@ export function assembleReport(input) {
       const c = cells.get(`${p.id}:${e.id}`);
       const checked = c ? c.checked || 0 : 0;
       const positive = c ? c.positive || 0 : 0;
-      const d = p.kind === 'brand' ? descriptions.find(x => x.engine === e.id) : null;
-      return { engine: e.id, checked, positive, result: cellResult(p.kind, checked, positive), review: d ? d.review : null };
+      return { engine: e.id, checked, positive, result: cellResult(p.kind, checked, positive) };
     }),
   }));
   return {
     month,
     monthLabel: monthLabel(month),
     brand: { id: context.brand_id, name: context.name, domain: context.domain },
-    account: { id: context.account_id, email: context.email },
     period: { first: days.first, last: days.last, days: days.days },
     engines,
     totals,
     rows,
     otherNames: input.names.map(n => ({ name: n.name, count: n.n, tracked: n.tracked === 1 })),
-    notes: {
-      readability: noteRows('readability').map(n => n.text),
-      recommendations: noteRows('recommendation').map(n => n.text),
-      descriptions,
-    },
   };
 }
 
-// Returns { data, context } or { skip, context }. `context` may be passed in when the caller has loaded it.
+// The report's data: a snapshot with the team's notes (team_notes rows) laid over it. Pure. Descriptions are kept
+// for the snapshot's engines only, in its order, and each sits beside that engine's result for brand questions.
+export function withNotes(snapshot, noteRows = []) {
+  const ids = snapshot.engines.map(e => e.id);
+  const of = kind => noteRows.filter(n => n.kind === kind).sort((a, b) => a.position - b.position);
+  const descriptions = of('description').filter(n => ids.includes(n.engine))
+    .sort((a, b) => ids.indexOf(a.engine) - ids.indexOf(b.engine))
+    .map(n => ({ engine: n.engine, label: snapshot.engines.find(e => e.id === n.engine).label, status: n.status, review: REVIEW[n.status] || '', text: n.text }));
+  return {
+    ...snapshot,
+    rows: snapshot.rows.map(row => ({
+      prompt: row.prompt,
+      cells: row.cells.map(c => {
+        const d = row.prompt.kind === 'brand' ? descriptions.find(x => x.engine === c.engine) : null;
+        return { ...c, review: d ? d.review : null };
+      }),
+    })),
+    notes: { readability: of('readability').map(n => n.text), recommendations: of('recommendation').map(n => n.text), descriptions },
+  };
+}
+
+// Returns { data, snapshot, context } or { skip, context }. `context` may be passed in when the caller has loaded it.
 export async function buildReport(env, brandId, month, context) {
   const ctx = context === undefined ? await loadContext(env, brandId, month) : context;
   const skip = skipReason(env, ctx);
   if (skip) return { skip, context: ctx };
-  const data = assembleReport(await queryReport(env, ctx, month));
-  return data ? { data, context: ctx } : { skip: 'no_checks', context: ctx };
+  const q = await queryReport(env, ctx, month);
+  const snapshot = assembleReport(q);
+  return snapshot ? { data: withNotes(snapshot, q.notes), snapshot, context: ctx } : { skip: 'no_checks', context: ctx };
 }
 
 // --- Render (step 5) ---
@@ -173,7 +207,10 @@ export const MONTHLY_DISCLAIMER = 'How these results are made: each engine is as
 export const CHATGPT_NOTE = 'ChatGPT results come from OpenAI’s API, which can answer differently from the ChatGPT app.';
 export const NAMES_NOTE = 'The names the assistants gave in their answers to questions about your field, with how many answers gave each. The assistants chose these names; Legible does not.';
 export const RECOMMENDATIONS_NOTE = 'These are the Legible team’s suggestions. They are not a prediction of what changing them would do.';
-export const DASHBOARD_URL = 'https://legibletechnologies.com/login';
+export const DEFAULT_SITE_URL = 'https://legibletechnologies.com';
+// The sign-in page the email points at: SITE_URL (one per environment in wrangler.jsonc) plus /login. The queue
+// consumer has no request to take an origin from, so it is a var.
+export const loginUrl = env => `${String((env && env.SITE_URL) || DEFAULT_SITE_URL).replace(/\/+$/, '')}/login`;
 export const MONTHLY_FOOT = 'Legible Technologies. You receive this summary once a month as part of your Legible plan. Questions: contact@legibletechnologies.com';
 export const monthlySubject = data => `Your Legible monthly summary: ${data.monthLabel}, ${data.brand.name}`;
 
@@ -196,7 +233,7 @@ export function summaryLines(data) {
   return lines;
 }
 
-export function renderMonthly(data) {
+export function renderMonthly(data, siteLogin = loginUrl()) {
   const html = [];
   const text = [];
   const h2 = t => { html.push(`<h2 style="font-size:16px;margin:20px 0 6px">${escapeHtml(t)}</h2>`); text.push('', t.toUpperCase()); };
@@ -252,11 +289,11 @@ export function renderMonthly(data) {
     `<p style="padding:10px 12px;background:#f3f4f6;border-radius:6px"><strong>${escapeHtml(MONTHLY_DISCLAIMER)}</strong></p>`,
     `<p>Your Legible monthly summary: ${escapeHtml(heading)}</p>`,
     ...html,
-    `<p style="margin-top:24px">${escapeHtml(dashboard)} <a href="${escapeHtml(DASHBOARD_URL)}">${escapeHtml(DASHBOARD_URL)}</a></p>`,
+    `<p style="margin-top:24px">${escapeHtml(dashboard)} <a href="${escapeHtml(siteLogin)}">${escapeHtml(siteLogin)}</a></p>`,
     `<p style="color:#555;font-size:13px">${escapeHtml(MONTHLY_FOOT)}</p>`,
     '</div>',
   ].join('\n');
-  const plain = [MONTHLY_DISCLAIMER, '', `Your Legible monthly summary: ${heading}`, ...text, '', `${dashboard} ${DASHBOARD_URL}`, '', MONTHLY_FOOT].join('\n');
+  const plain = [MONTHLY_DISCLAIMER, '', `Your Legible monthly summary: ${heading}`, ...text, '', `${dashboard} ${siteLogin}`, '', MONTHLY_FOOT].join('\n');
   return { subject: monthlySubject(data), html: out, text: plain };
 }
 
@@ -265,28 +302,33 @@ export function renderMonthly(data) {
 // On the 2nd of each month (UTC) the 03:00 cron calls enqueueMonthly for the month before: one D1 query and
 // sendBatch calls of at most 100 { kind: 'report', brandId, month } messages, then one { kind: 'report-notice',
 // month } message delayed by NOTICE_DELAY_SECONDS. Each report message is built in the queue consumer
-// (handleReportMessage, at most 5 D1 calls) and stored as a draft; in `auto` mode it is emailed at once. The
-// notice emails the owner one list of the month's drafts (and of any report that failed) with the commands to
-// run. REPORT_SEND_MODE: 'owner_first' (the default, and anything that is not 'auto') or 'auto'.
-// Idempotent on reports' unique (brand_id, month): a replayed message finds its row and does nothing, and a
-// report is emailed only by the one caller whose UPDATE moved it to 'sent'.
+// (handleReportMessage, at most 5 D1 calls) and stored as a draft with its snapshot; in `auto` mode it is emailed
+// at once. The notice emails the owner one list of the month's drafts (and of any report that failed) with the
+// commands to run. REPORT_SEND_MODE: 'owner_first' (the default, and anything that is not 'auto') or 'auto'.
+// Idempotent on reports' unique (brand_id, month): a replayed message finds its row and does nothing.
+// Sending: one UPDATE claims a draft as 'sending', the email goes out with the Idempotency-Key
+// monthly-report/<id> (Resend sends a repeated key once, for 24 hours), then the row is marked 'sent'. A failed
+// email puts it back to 'draft'. A claim older than SEND_CLAIM_MS (the isolate died, or the last UPDATE failed)
+// may be taken over by a later send, and the same key keeps that from emailing twice.
 
 export const REPORT_SEND_MODES = Object.freeze(['owner_first', 'auto']);
 export const sendMode = env => (env && env.REPORT_SEND_MODE === 'auto' ? 'auto' : 'owner_first');
 export const NOTICE_DELAY_SECONDS = 3600; // after the report messages and their retries (60 + 300 + 300 seconds)
+export const SEND_CLAIM_MS = 10 * 60 * 1000;
 export const SEND_BATCH_MAX = 100;
 export const LIST_MAX = 200;
 export const NOTICE_SUBJECT = month => `Legible monthly reports ready to review: ${monthLabel(month)}`;
+export const idempotencyKey = id => `monthly-report/${id}`;
 const isId = v => Number.isInteger(v) && v > 0;
 const errorCode = e => String((e && e.message) || 'error').split(':')[0].slice(0, 60);
 const iso = ms => (ms == null ? null : new Date(ms).toISOString());
 
-// Active brands of runnable accounts that have at least one answered check in the month and no draft or sent
-// report for it yet (a 'failed' one is built again).
+// Active brands of runnable accounts that have at least one answered check in the month and no report for it
+// that is a draft, being sent or sent (a 'failed' one is built again).
 const MONTHLY_SQL = `SELECT b.id AS brand_id FROM brands b JOIN accounts a ON a.id = b.account_id
   WHERE b.active = 1 AND a.status IN (${marks(RUN_STATUSES)})
     AND EXISTS (SELECT 1 FROM checks c WHERE c.brand_id = b.id AND c.run_date >= ? AND c.run_date <= ? AND c.status = 'ok')
-    AND NOT EXISTS (SELECT 1 FROM reports r WHERE r.brand_id = b.id AND r.month = ? AND r.status IN ('draft', 'sent'))
+    AND NOT EXISTS (SELECT 1 FROM reports r WHERE r.brand_id = b.id AND r.month = ? AND r.status IN ('draft', 'sending', 'sent'))
   ORDER BY b.id`;
 
 // Returns { month, brands, notice }.
@@ -302,40 +344,42 @@ export async function enqueueMonthly(env, now = Date.now(), month = previousMont
   return { month, brands: bodies.length, notice: bodies.length > 0 };
 }
 
-// Stores a built report as a draft, or over a 'failed' row; returns its id, or null when a draft or sent row
-// already exists (a replay, or another delivery got there first). One D1 call.
-async function storeDraft(env, context, month, mail, now) {
-  const row = await env.DB.prepare(`INSERT INTO reports (account_id, brand_id, month, status, subject, html, text, created_at)
-      VALUES (?, ?, ?, 'draft', ?, ?, ?, ?)
-    ON CONFLICT(brand_id, month) DO UPDATE SET account_id = excluded.account_id, status = 'draft', subject = excluded.subject,
-      html = excluded.html, text = excluded.text, created_at = excluded.created_at, sent_at = NULL
+// Stores a built report as a draft with its snapshot, or over a 'failed' row; returns its id, or null when a
+// draft, sending or sent row already exists (a replay, or another delivery got there first). One D1 call.
+async function storeDraft(env, context, month, snapshot, mail, now) {
+  const row = await env.DB.prepare(`INSERT INTO reports (account_id, brand_id, month, status, error, data_json, subject, html, text, created_at)
+      VALUES (?, ?, ?, 'draft', NULL, ?, ?, ?, ?, ?)
+    ON CONFLICT(brand_id, month) DO UPDATE SET account_id = excluded.account_id, status = 'draft', error = NULL, data_json = excluded.data_json,
+      subject = excluded.subject, html = excluded.html, text = excluded.text, created_at = excluded.created_at, claimed_at = NULL, sent_at = NULL
     WHERE reports.status = 'failed'
-    RETURNING id`).bind(context.account_id, context.brand_id, month, mail.subject, mail.html, mail.text, now).first();
+    RETURNING id`).bind(context.account_id, context.brand_id, month, JSON.stringify(snapshot), mail.subject, mail.html, mail.text, now).first();
   return row ? row.id : null;
 }
 
-// Emails one report to the account, once: the UPDATE that moves it from draft (or failed) to sent, with the text
-// just built, is the claim, and only its winner sends. A failed send puts it back to draft. Returns 'sent',
-// 'already_sent' (nothing claimed, nothing sent) or 'send_failed'. One D1 call, two when the send fails.
+// Emails one report to the account, once. Returns 'sent', 'not_claimed' (it is sent, or another send holds a
+// recent claim: nothing was sent) or 'send_failed' (back to draft). D1 calls: the claim, then the mark or the reset.
 export async function deliverReport(env, id, to, mail, now, fetchFn = fetch) {
-  const claim = await env.DB.prepare(`UPDATE reports SET status = 'sent', sent_at = ?, subject = ?, html = ?, text = ?
-    WHERE id = ? AND status IN ('draft', 'failed')`).bind(now, mail.subject, mail.html, mail.text, id).run();
-  if (!claim.meta.changes) return 'already_sent';
+  const claim = await env.DB.prepare(`UPDATE reports SET status = 'sending', claimed_at = ?, subject = ?, html = ?, text = ?
+    WHERE id = ? AND (status = 'draft' OR (status = 'sending' AND claimed_at < ?))`)
+    .bind(now, mail.subject, mail.html, mail.text, id, now - SEND_CLAIM_MS).run();
+  if (!claim.meta.changes) return 'not_claimed';
   try {
-    await sendEmail(env, { to, subject: mail.subject, html: mail.html, text: mail.text }, fetchFn);
-    return 'sent';
+    await sendEmail(env, { to, subject: mail.subject, html: mail.html, text: mail.text, headers: { 'Idempotency-Key': idempotencyKey(id) } }, fetchFn);
   } catch (e) {
     console.error('report_send_failed', errorCode(e));
-    await env.DB.prepare("UPDATE reports SET status = 'draft', sent_at = NULL WHERE id = ? AND status = 'sent' AND sent_at = ?").bind(id, now).run();
+    await env.DB.prepare("UPDATE reports SET status = 'draft', claimed_at = NULL WHERE id = ? AND status = 'sending' AND claimed_at = ?").bind(id, now).run();
     return 'send_failed';
   }
+  await env.DB.prepare("UPDATE reports SET status = 'sent', sent_at = ? WHERE id = ? AND status = 'sending' AND claimed_at = ?").bind(now, id, now).run();
+  return 'sent';
 }
 
 // One { kind: 'report', brandId, month } message. Returns 'invalid', a skip reason ('gone', 'inactive',
-// 'inactive_brand', 'no_engines', 'no_checks'), 'duplicate', 'draft', 'sent' or 'send_failed' (auto mode; the
-// report stays a draft and the owner's notice lists it). Anything thrown (D1) is retried by the caller.
-// D1 calls: the context (1), the aggregates (1), the draft (1), and in auto mode the claim (1) and, if the email
-// fails, the reset (1): 5 at most.
+// 'inactive_brand', 'no_engines', 'no_checks'), 'raw_expired', 'duplicate', 'draft', 'sent' or 'send_failed'
+// (auto mode; the report stays a draft and the owner's notice lists it). Anything thrown (D1) is retried.
+// D1 calls: the context (1), the aggregates (1), the draft (1), and in auto mode the claim (1) and the mark or
+// the reset (1): 5 at most. A month whose raw checks have started to age out builds nothing: a 'failed' row for it
+// is given the error 'raw_expired' (1 call).
 export async function handleReportMessage(env, body, deps = {}) {
   const now = deps.now || Date.now();
   const { brandId, month } = body;
@@ -344,18 +388,27 @@ export async function handleReportMessage(env, body, deps = {}) {
     return 'invalid';
   }
   const context = await loadContext(env, brandId, month);
-  if (context && (context.report_status === 'draft' || context.report_status === 'sent')) return 'duplicate';
+  if (context && ['draft', 'sending', 'sent'].includes(context.report_status)) return 'duplicate';
+  const skip = skipReason(env, context);
+  if (skip) return skip;
+  if (rawExpired(env, month, now)) {
+    if (context.report_status === 'failed') {
+      await env.DB.prepare("UPDATE reports SET error = 'raw_expired' WHERE id = ? AND status = 'failed'").bind(context.report_id).run();
+    }
+    return 'raw_expired';
+  }
   const built = await buildReport(env, brandId, month, context);
   if (built.skip) return built.skip;
-  const mail = renderMonthly(built.data);
-  const id = await storeDraft(env, context, month, mail, now);
+  const mail = renderMonthly(built.data, loginUrl(env));
+  const id = await storeDraft(env, context, month, built.snapshot, mail, now);
   if (!id) return 'duplicate';
   if (sendMode(env) !== 'auto') return 'draft';
-  return deliverReport(env, id, context.email, mail, now, deps.fetch || fetch);
+  const sent = await deliverReport(env, id, context.email, mail, now, deps.fetch || fetch);
+  return sent === 'not_claimed' ? 'duplicate' : sent;
 }
 
-// A report message that ran out of deliveries: one 'failed' row for its brand and month, unless the month already
-// has a row. Returns 'invalid', 'failed' or 'duplicate'. One D1 call.
+// A report message that ran out of deliveries: one 'failed' row (error 'dead_letter') for its brand and month,
+// unless the month already has a row. Returns 'invalid', 'failed' or 'duplicate'. One D1 call.
 export async function handleReportDeadLetter(env, body, deps = {}) {
   const now = deps.now || Date.now();
   const { brandId, month } = body;
@@ -363,8 +416,8 @@ export async function handleReportDeadLetter(env, body, deps = {}) {
     console.error('dead_letter_invalid_message');
     return 'invalid';
   }
-  const res = await env.DB.prepare(`INSERT INTO reports (account_id, brand_id, month, status, created_at)
-      SELECT b.account_id, b.id, ?, 'failed', ? FROM brands b WHERE b.id = ?
+  const res = await env.DB.prepare(`INSERT INTO reports (account_id, brand_id, month, status, error, created_at)
+      SELECT b.account_id, b.id, ?, 'failed', 'dead_letter', ? FROM brands b WHERE b.id = ?
     ON CONFLICT(brand_id, month) DO NOTHING`).bind(month, now, brandId).run();
   return res.meta.changes ? 'failed' : 'duplicate';
 }
@@ -375,22 +428,23 @@ export function noticeLines(month, reports, mode) {
   const label = monthLabel(month);
   const drafts = reports.filter(r => r.status === 'draft');
   const failed = reports.filter(r => r.status === 'failed');
-  const item = r => `- Report ${r.id}: ${r.brand_name} (brand ${r.brand_id}), ${r.email}, ${label}`;
+  const item = r => `- Report ${r.id}: ${r.brand_name} (brand ${r.brand_id}), ${r.email}, ${label}${r.status === 'failed' && r.error ? ` (${r.error})` : ''}`;
   const lines = [mode === 'auto'
     ? `These monthly reports for ${label} could not be emailed to the customer and are waiting as drafts.`
     : `The monthly report drafts for ${label} are ready. Nothing has been sent to customers yet.`];
   if (drafts.length) lines.push('', 'Drafts:', ...drafts.map(item));
-  if (failed.length) lines.push('', 'Could not be built (the queue message ran out of retries):', ...failed.map(item));
+  if (failed.length) lines.push('', 'Could not be built:', ...failed.map(item));
   lines.push(
     '',
     'For each draft:',
     '1. Add the team’s findings, recommendations and description review for that brand and month: node tools/admin.mjs notes <file.json> (see tools/notes.example.json; brandId is the brand number above)',
     '2. Read the report as the customer will get it: node tools/admin.mjs report-preview <id>',
     '3. Send it to the customer: node tools/admin.mjs report-send <id>',
-    'Sending rebuilds the report with the notes as they are at that moment, and sends each report once.',
+    'Sending uses the notes as they are at that moment, and sends each report once.',
     `All of the month’s reports: node tools/admin.mjs report-list ${month}`,
   );
-  if (failed.length) lines.push(`To build the failed ones again: node tools/admin.mjs trigger monthly ${month}`);
+  if (failed.some(r => r.error !== 'raw_expired')) lines.push(`To build the dead_letter ones again: node tools/admin.mjs trigger monthly ${month}`);
+  if (failed.some(r => r.error === 'raw_expired')) lines.push('A raw_expired report cannot be built: retention has started deleting that month’s checks.');
   return { subject: NOTICE_SUBJECT(month), lines };
 }
 
@@ -403,7 +457,7 @@ export async function handleReportNotice(env, body, deps = {}) {
     console.error('report_notice_invalid_message');
     return 'invalid';
   }
-  const reports = (await env.DB.prepare(`SELECT r.id, r.status, r.brand_id, b.name AS brand_name, a.email FROM reports r
+  const reports = (await env.DB.prepare(`SELECT r.id, r.status, r.error, r.brand_id, b.name AS brand_name, a.email FROM reports r
     JOIN brands b ON b.id = r.brand_id JOIN accounts a ON a.id = r.account_id
     WHERE r.month = ? AND r.status IN ('draft', 'failed') ORDER BY r.id LIMIT ${LIST_MAX}`).bind(month).all()).results;
   if (!reports.length) return 'none';
@@ -415,16 +469,24 @@ export async function handleReportNotice(env, body, deps = {}) {
 
 // --- The owner's release: POST /api/admin/reports (see admin.js) ---
 
-const REPORT_BY_ID_SQL = `SELECT r.id AS report_id, r.status AS report_status, r.month, r.sent_at,
-    b.id AS brand_id, b.name, b.domain, b.active AS brand_active,
-    a.id AS account_id, a.email, a.tier, a.status, a.limits_json
-  FROM reports r JOIN brands b ON b.id = r.brand_id JOIN accounts a ON a.id = r.account_id
-  WHERE r.id = ?`;
+// The report row with its brand and account, and the team's notes for its brand and month: one batch.
+async function loadReport(env, id) {
+  const db = env.DB;
+  const [r, n] = await db.batch([
+    db.prepare(`SELECT r.id AS report_id, r.status AS report_status, r.error, r.month, r.data_json, r.subject, r.html, r.text,
+        r.claimed_at, r.sent_at, b.id AS brand_id, b.name, b.active AS brand_active, a.id AS account_id, a.email, a.status
+      FROM reports r JOIN brands b ON b.id = r.brand_id JOIN accounts a ON a.id = r.account_id WHERE r.id = ?`).bind(id),
+    db.prepare(`SELECT kind, position, engine, status, text FROM team_notes
+      WHERE brand_id = (SELECT brand_id FROM reports WHERE id = ?) AND month = (SELECT month FROM reports WHERE id = ?)
+      ORDER BY kind, position`).bind(id, id),
+  ]);
+  return { row: r.results[0] || null, notes: n.results };
+}
 
 // { action: 'list', month? }: the reports, newest month first, without their text. One D1 call.
 export async function listReports(env, month) {
   const where = month ? 'WHERE r.month = ?' : '';
-  const stmt = env.DB.prepare(`SELECT r.id, r.month, r.status, r.brand_id, b.name AS brand_name, r.account_id, a.email, r.created_at, r.sent_at
+  const stmt = env.DB.prepare(`SELECT r.id, r.month, r.status, r.error, r.brand_id, b.name AS brand_name, r.account_id, a.email, r.created_at, r.sent_at
     FROM reports r JOIN brands b ON b.id = r.brand_id JOIN accounts a ON a.id = r.account_id
     ${where} ORDER BY r.month DESC, r.id DESC LIMIT ${LIST_MAX}`);
   const rows = (await (month ? stmt.bind(month) : stmt).all()).results;
@@ -434,7 +496,7 @@ export async function listReports(env, month) {
       ok: true,
       month: month || null,
       reports: rows.map(r => ({
-        id: r.id, month: r.month, status: r.status,
+        id: r.id, month: r.month, status: r.status, error: r.error ?? null,
         brand: { id: r.brand_id, name: r.brand_name }, account: { id: r.account_id, email: r.email },
         createdAt: iso(r.created_at), sentAt: iso(r.sent_at),
       })),
@@ -442,46 +504,51 @@ export async function listReports(env, month) {
   };
 }
 
-const loadReport = (env, id) => env.DB.prepare(REPORT_BY_ID_SQL).bind(id).first();
-
-// Rebuilds a report (its row as loadReport reads it) from the stored checks and the current notes.
-// Returns { context, mail } or { status, body }.
-async function rebuild(env, id, context) {
-  if (!context) return { status: 404, body: { ok: false, error: 'report_not_found' } };
-  const built = await buildReport(env, context.brand_id, context.month, context);
-  if (built.skip) return { status: 409, body: { ok: false, error: built.skip, id, reportStatus: context.report_status } };
-  return { context, mail: renderMonthly(built.data) };
+// The email for a stored report: its snapshot with the current notes. null when it has no snapshot.
+function renderStored(env, row, notes) {
+  let snapshot;
+  try { snapshot = JSON.parse(row.data_json); } catch { snapshot = null; }
+  if (!snapshot || typeof snapshot !== 'object') return null;
+  return renderMonthly(withNotes(snapshot, notes), loginUrl(env));
 }
 
-// { action: 'preview', id }: the report as it would be sent now, stored and sent nowhere. 2 D1 calls.
+const failedBody = (id, row) => ({ status: 409, body: { ok: false, error: 'report_failed', id, reason: row.error ?? null } });
+
+// { action: 'preview', id }: a sent report exactly as it was sent; otherwise the report as it would be sent now
+// (its stored snapshot with the current notes). Stores and sends nothing, and reads no checks or mentions.
+// 1 D1 call.
 export async function previewReport(env, id) {
-  const r = await rebuild(env, id, await loadReport(env, id));
-  if (!r.mail) return r;
-  const c = r.context;
-  return {
-    status: 200,
-    body: {
-      ok: true, id, month: c.month, status: c.report_status, brand: { id: c.brand_id, name: c.name }, to: c.email,
-      subject: r.mail.subject, text: r.mail.text, html: r.mail.html,
-    },
-  };
+  const { row, notes } = await loadReport(env, id);
+  if (!row) return { status: 404, body: { ok: false, error: 'report_not_found' } };
+  const base = { ok: true, id, month: row.month, status: row.report_status, brand: { id: row.brand_id, name: row.name }, to: row.email };
+  if (row.report_status === 'sent') {
+    return { status: 200, body: { ...base, sentAt: iso(row.sent_at), subject: row.subject, text: row.text, html: row.html } };
+  }
+  if (row.report_status === 'failed') return failedBody(id, row);
+  const mail = renderStored(env, row, notes);
+  if (!mail) return failedBody(id, row);
+  return { status: 200, body: { ...base, sentAt: null, subject: mail.subject, text: mail.text, html: mail.html } };
 }
 
-// { action: 'send', id }: rebuilds the report with the current notes and emails it to the account, once. 409
-// already_sent when it was sent before (nothing is sent again); 502 send_failed when the email failed (it stays a
-// draft). D1 calls: 3, 4 when the email fails.
+// { action: 'send', id }: renders the stored snapshot with the current notes and emails it to the account, once.
+// 409 already_sent (nothing is sent again), send_in_progress (another send claimed it under 10 minutes ago),
+// report_failed (it was never built; `reason` says why), inactive or inactive_brand; 502 send_failed (it stays a
+// draft). D1 calls: the report with its notes, the claim, the mark (or the reset): 3. No checks or mentions read.
 export async function sendReport(env, id, now = Date.now(), fetchFn = fetch) {
-  const context = await loadReport(env, id);
-  if (context && context.report_status === 'sent') {
-    return { status: 409, body: { ok: false, error: 'already_sent', id, sentAt: iso(context.sent_at) } };
-  }
-  const r = await rebuild(env, id, context);
-  if (!r.mail) return r;
-  const result = await deliverReport(env, id, context.email, r.mail, now, fetchFn);
-  if (result === 'already_sent') return { status: 409, body: { ok: false, error: 'already_sent', id } };
+  const { row, notes } = await loadReport(env, id);
+  if (!row) return { status: 404, body: { ok: false, error: 'report_not_found' } };
+  if (row.report_status === 'sent') return { status: 409, body: { ok: false, error: 'already_sent', id, sentAt: iso(row.sent_at) } };
+  if (row.report_status === 'failed') return failedBody(id, row);
+  if (row.report_status === 'sending' && row.claimed_at >= now - SEND_CLAIM_MS) return { status: 409, body: { ok: false, error: 'send_in_progress', id } };
+  if (!canRun(row.status)) return { status: 409, body: { ok: false, error: 'inactive', id } };
+  if (!row.brand_active) return { status: 409, body: { ok: false, error: 'inactive_brand', id } };
+  const mail = renderStored(env, row, notes);
+  if (!mail) return failedBody(id, row);
+  const result = await deliverReport(env, id, row.email, mail, now, fetchFn);
+  if (result === 'not_claimed') return { status: 409, body: { ok: false, error: 'send_in_progress', id } };
   if (result === 'send_failed') return { status: 502, body: { ok: false, error: 'send_failed', id } };
   return {
     status: 200,
-    body: { ok: true, id, month: context.month, brand: { id: context.brand_id, name: context.name }, to: context.email, subject: r.mail.subject, sentAt: iso(now) },
+    body: { ok: true, id, month: row.month, brand: { id: row.brand_id, name: row.name }, to: row.email, subject: mail.subject, sentAt: iso(now) },
   };
 }

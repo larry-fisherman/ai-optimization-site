@@ -1,6 +1,7 @@
 // The dashboard front end's pure helpers (js/app/chart.js, js/app/views.js), run under Node with no DOM.
 // What this covers: the chart's data preparation, geometry and summary label; the views' state parsing, range
-// dates, cell and count text, label choice, ordering and date formatting; and the decisions initDashboard takes
+// dates, cell and count text, label choice, ordering and date formatting; the team's notes and monthly reports
+// text (monthLabel, descriptionReview, notesNote, reportTitle, reportList, reportText); and the decisions initDashboard takes
 // through pure helpers: which overview answers fall back to the default brand (overviewOutcome), which answers
 // are stale (requestGate), whether closing the answers panel moves focus (returnFocusOnClose), and the URL handed
 // to replaceState (stateUrl). What it does not cover: building the SVG and the page, and wiring those decisions
@@ -13,7 +14,7 @@ import {
   stateFromParams, stateQuery, rangeDates, todayUtc, formatDay, formatTime, planLabel, engineLabel, inPlanOrder,
   countLines, cellText, answerResult, kindLabel, usageLines, namesNote, mentionCount, gridWindowNote, lastCheckLine,
   brandOptionText, RANGES, DEFAULT_RANGE, stateUrl, truncate, OPTION_MAX, isOverview, overviewOutcome, requestGate,
-  returnFocusOnClose,
+  returnFocusOnClose, monthLabel, descriptionReview, notesNote, reportTitle, reportList, reportText,
 } from '../../js/app/views.js';
 
 const ENGINES = [
@@ -211,4 +212,34 @@ test('views: closing the answers panel returns focus only when the person closed
   assert.equal(returnFocusOnClose(true, true), true);
   assert.equal(returnFocusOnClose(false, true), false); // the view is reloading: focus stays on the select
   assert.equal(returnFocusOnClose(true, false), false); // the cell is gone
+});
+
+// --- Phase 7: the team's notes and the monthly reports ---
+
+test('monthLabel: YYYY-MM as a month name and year, anything else empty', () => {
+  assert.equal(monthLabel('2026-11'), 'November 2026');
+  assert.equal(monthLabel('2027-01'), 'January 2027');
+  for (const v of ['2026-13', '2026-00', '2026-1', '2026-11-02', null, undefined, 202611]) assert.equal(monthLabel(v), '', String(v));
+});
+
+test('descriptionReview and notesNote: the team’s review line and the line above the lists', () => {
+  assert.deepEqual(descriptionReview({ engine: 'gemini', status: 'outdated', text: 'Lists payroll.' }, '2026-11'),
+    { heading: 'Legible team review (November 2026): described with outdated details', text: 'Lists payroll.' });
+  assert.deepEqual(descriptionReview({ status: 'correct', text: 'Fine.' }, 'bad'), { heading: 'Legible team review: described correctly', text: 'Fine.' });
+  assert.equal(descriptionReview({ status: 'incorrect' }, '2026-11').text, '');
+  assert.equal(descriptionReview({ status: 'incorrect', text: 'x' }, '2026-11').heading, 'Legible team review (November 2026): described incorrectly');
+  assert.equal(notesNote('2026-11'), 'From the Legible team’s review for November 2026.');
+  assert.equal(notesNote(undefined), 'From the Legible team’s review.');
+});
+
+test('reportTitle, reportList and reportText: the monthly reports list and one report’s text', () => {
+  const r = { id: 7, month: '2026-11', brand: { id: 1, name: 'Sample Ledger Co.' }, sentAt: '2026-12-02T09:00:00.000Z' };
+  assert.equal(reportTitle(r), 'November 2026: Sample Ledger Co., sent 2 Dec 2026');
+  assert.equal(reportTitle({ ...r, sentAt: null }), 'November 2026: Sample Ledger Co.');
+  assert.deepEqual(reportList({ reports: [r, { ...r, id: 0 }, { ...r, id: 'x' }, { ...r, month: '2026-13' }, { ...r, brand: null }, null] }), [r]);
+  assert.deepEqual(reportList({ reports: [] }), []);
+  for (const bad of [null, {}, { reports: 'x' }]) assert.equal(reportList(bad), null);
+  assert.equal(reportText({ id: 7, text: 'The report.' }, 7), 'The report.');
+  assert.equal(reportText({ id: 7, text: 'The report.' }, '7'), 'The report.');
+  for (const [data, id] of [[{ id: 8, text: 'Another.' }, 7], [{ id: 7, text: '' }, 7], [{ id: 7 }, 7], [null, 7]]) assert.equal(reportText(data, id), null);
 });

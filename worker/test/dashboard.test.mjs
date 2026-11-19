@@ -402,16 +402,18 @@ test('other names come from the plan’s engines only', async () => {
 
 // --- GET /api/dashboard/reports ---
 
-test('reports: sent reports of the signed-in account only, newest first, as text; drafts and failed never; 2 D1 calls', async () => {
+const addReport = (env, account, brand, month, status, sentAt, text) => run(env.DB,
+  'INSERT INTO reports (account_id, brand_id, month, status, subject, html, text, created_at, sent_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)',
+  account, brand, month, status, `Subject ${month}`, '<p>html</p>', text, sentAt);
+
+test('reports: the list holds sent reports of the signed-in account only, newest first, without text; 2 D1 calls', async () => {
   const { env, ids } = await world();
-  const add = (account, brand, month, status, sentAt, text) => run(env.DB,
-    'INSERT INTO reports (account_id, brand_id, month, status, subject, html, text, created_at, sent_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)',
-    account, brand, month, status, `Subject ${month}`, '<p>html</p>', text, sentAt);
-  await add(ids.a, ids.brandA, '2026-10', 'sent', Date.UTC(2026, 10, 3, 9), 'October text\nline two');
-  await add(ids.a, ids.brandA2, '2026-11', 'sent', Date.UTC(2026, 11, 4, 9), 'November text, second brand');
-  await add(ids.a, ids.brandA, '2026-11', 'draft', null, 'A draft the customer must not see');
-  await add(ids.a, ids.oldBrand, '2026-09', 'failed', null, null);
-  await add(ids.b, ids.brandB, '2026-11', 'sent', Date.UTC(2026, 11, 2, 9), 'Account B secret report');
+  await addReport(env, ids.a, ids.brandA, '2026-10', 'sent', Date.UTC(2026, 10, 3, 9), 'October text\nline two');
+  await addReport(env, ids.a, ids.brandA2, '2026-11', 'sent', Date.UTC(2026, 11, 4, 9), 'November text, second brand');
+  await addReport(env, ids.a, ids.brandA, '2026-11', 'draft', null, 'A draft the customer must not see');
+  await addReport(env, ids.a, ids.oldBrand, '2026-09', 'failed', null, null);
+  await addReport(env, ids.a, ids.oldBrand, '2026-08', 'sending', null, 'Being sent: not shown until it is sent');
+  await addReport(env, ids.b, ids.brandB, '2026-11', 'sent', Date.UTC(2026, 11, 2, 9), 'Account B secret report');
   const cookie = await signIn(env, ids.a);
 
   assert.equal((await get(env, '/api/dashboard/reports')).status, 401);
@@ -421,15 +423,60 @@ test('reports: sent reports of the signed-in account only, newest first, as text
   assert.equal(res.headers.get('cache-control'), 'no-store');
   assert.equal(calls, 2, 'the session and one query');
   assert.deepEqual(body, { reports: [
-    { id: 2, month: '2026-11', brand: { id: ids.brandA2, name: 'Second Ledger' }, sentAt: '2026-12-04T09:00:00.000Z', text: 'November text, second brand' },
-    { id: 1, month: '2026-10', brand: { id: ids.brandA, name: 'Sample Ledger Co' }, sentAt: '2026-11-03T09:00:00.000Z', text: 'October text\nline two' },
+    { id: 2, month: '2026-11', brand: { id: ids.brandA2, name: 'Second Ledger' }, sentAt: '2026-12-04T09:00:00.000Z' },
+    { id: 1, month: '2026-10', brand: { id: ids.brandA, name: 'Sample Ledger Co' }, sentAt: '2026-11-03T09:00:00.000Z' },
   ] });
-
   // Account B sees its own report and nothing of A's; no query parameter can widen that.
   const other = (await counted(env, `/api/dashboard/reports?account=${ids.a}&brand=${ids.brandA}`, await signIn(env, ids.b))).body;
-  assert.deepEqual(other.reports.map(r => [r.month, r.brand.name, r.text]), [['2026-11', 'Other Firm', 'Account B secret report']]);
-  assert.ok(!JSON.stringify(body).includes('Account B') && !JSON.stringify(other).includes('Ledger'));
+  assert.deepEqual(other.reports.map(r => [r.month, r.brand.name]), [['2026-11', 'Other Firm']]);
   // An account with no sent report gets an empty list.
   const empty = await addAccount(env.DB, { email: 'c@brand.test' });
   assert.deepEqual((await counted(env, '/api/dashboard/reports', await signIn(env, empty))).body, { reports: [] });
+  // The list is not cut at 24: 30 sent reports all show.
+  for (let i = 0; i < 30; i++) {
+    const month = `${2000 + Math.floor(i / 12)}-${String((i % 12) + 1).padStart(2, '0')}`;
+    await addReport(env, ids.b, ids.brandB, month, 'sent', i, `r${i}`);
+  }
+  assert.equal((await counted(env, '/api/dashboard/reports', await signIn(env, ids.b))).body.reports.length, 31);
+});
+
+test('reports: ?id= returns one sent report’s text, for its own account only; anything else answers 404 or 400', async () => {
+  const { env, ids } = await world();
+  await addReport(env, ids.a, ids.brandA, '2026-10', 'sent', Date.UTC(2026, 10, 3, 9), 'October text\nline two');
+  await addReport(env, ids.a, ids.brandA, '2026-11', 'draft', null, 'A draft');
+  await addReport(env, ids.b, ids.brandB, '2026-11', 'sent', Date.UTC(2026, 11, 2, 9), 'Account B secret report');
+  const cookieA = await signIn(env, ids.a);
+  const { res, calls, body } = await counted(env, '/api/dashboard/reports?id=1', cookieA);
+  assert.equal(res.status, 200);
+  assert.equal(calls, 2);
+  assert.deepEqual(body, { id: 1, month: '2026-10', brand: { id: ids.brandA, name: 'Sample Ledger Co' }, sentAt: '2026-11-03T09:00:00.000Z', text: 'October text\nline two' });
+  // Another account's report, a draft and a missing id all answer the same 404, and reveal nothing.
+  for (const id of [3, 2, 99]) {
+    const out = await counted(env, `/api/dashboard/reports?id=${id}`, cookieA);
+    assert.deepEqual([out.res.status, out.body], [404, { error: 'not_found' }], String(id));
+  }
+  assert.equal((await counted(env, '/api/dashboard/reports?id=3', await signIn(env, ids.b))).body.text, 'Account B secret report');
+  for (const bad of ['0', 'abc', '1e3', '']) {
+    const out = await counted(env, `/api/dashboard/reports?id=${bad}`, cookieA);
+    assert.deepEqual([out.res.status, out.body], [400, { error: 'invalid_id' }], bad);
+  }
+});
+
+test('overview: notes show only for the latest month whose report for that brand was sent', async () => {
+  const { env, ids } = await world();
+  const note = (month, text) => run(env.DB, "INSERT INTO team_notes (brand_id, month, kind, position, engine, status, text, created_at) VALUES (?, ?, 'readability', 1, NULL, NULL, ?, 1)", ids.brandA, month, text);
+  await note('2026-09', 'September finding');
+  await note('2026-10', 'October finding');
+  await note('2026-11', 'November finding, report still a draft');
+  const cookie = await signIn(env, ids.a);
+  const notes = async () => (await counted(env, `/api/dashboard/overview?from=${FROM}&to=${TO}`, cookie)).body.notes;
+  assert.equal(await notes(), null, 'no report sent yet: no notes');
+  await addReport(env, ids.a, ids.brandA, '2026-11', 'draft', null, 'draft');
+  await addReport(env, ids.a, ids.brandA, '2026-10', 'sent', 1, 'sent');
+  assert.deepEqual(await notes(), { month: '2026-10', readability: ['October finding'], recommendations: [], descriptions: [] });
+  // Another brand's sent report does not release this brand's notes.
+  await addReport(env, ids.a, ids.brandA2, '2026-11', 'sent', 1, 'other brand');
+  assert.equal((await notes()).month, '2026-10');
+  await run(env.DB, "UPDATE reports SET status = 'sent' WHERE brand_id = ? AND month = '2026-11'", ids.brandA);
+  assert.equal((await notes()).month, '2026-11');
 });

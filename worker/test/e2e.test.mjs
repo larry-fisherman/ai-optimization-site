@@ -8,6 +8,7 @@ import { createD1 } from './_d1.mjs';
 import { fakeQueue, drain } from './_queue.mjs';
 import worker from '../index.js';
 import { ANTHROPIC_URL } from '../lib/anthropic.js';
+import { NAMES_SYSTEM } from '../lib/names.js';
 import { OPENAI_URL } from '../lib/engines/openai.js';
 import { GEMINI_BASE } from '../lib/engines/gemini.js';
 import { PERPLEXITY_URL } from '../lib/engines/perplexity.js';
@@ -68,7 +69,10 @@ const ANSWERS = {
   },
 };
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
-const net = { calls: [], mail: [], fail: () => null };
+const net = { calls: [], mail: [], names: [], fail: () => null };
+// The name-cleaning call (NAMES_MODEL, set only in the last test): it answers with every name below that the
+// answer contains plus one it makes up, so the Worker's own check has to drop the brand and the invention.
+const NAME_REPLY = ['Sample Ledger Co.', 'Harbour Lane Accounts', 'Demo Street Bookkeepers', 'Quayside Tax Help', 'Invented Partners'];
 const promptIndex = prompt => SEED.brands[0].prompts.findIndex(p => p.text === prompt);
 
 const realFetch = globalThis.fetch;
@@ -79,6 +83,12 @@ globalThis.fetch = async (url, init) => {
   if (url === RESEND_URL) {
     net.mail.push(body);
     return json({ id: 'email-1' });
+  }
+  if (url === ANTHROPIC_URL && body.system === NAMES_SYSTEM) {
+    const content = body.messages[0].content;
+    net.names.push(content);
+    const names = NAME_REPLY.filter(x => x === 'Invented Partners' || content.includes(x));
+    return json({ model: 'claude-haiku-5-5-20261001', content: [{ type: 'text', text: '```json\n' + JSON.stringify({ names }) + '\n```' }], usage: { input_tokens: 400, output_tokens: 30 } });
   }
   let engine;
   let prompt;
@@ -121,7 +131,7 @@ const admin = (path, body) => worker.fetch(new Request(`https://site.test${path}
   method: 'POST', headers: { Authorization: 'Bearer fake-admin-token', 'Content-Type': 'application/json' }, body: JSON.stringify(body),
 }), env, {});
 
-const COST = { anthropic: Math.ceil(66 * 1.00 + 240 * 5.00), openai: Math.ceil(48 * 0.20 + 192 * 1.25), gemini: Math.ceil(39 * 0.30 + 142 * 2.50) };
+const COST = { anthropic: Math.ceil(66 * 0.10 + 240 * 0.50), openai: Math.ceil(48 * 0.20 + 192 * 1.25), gemini: Math.ceil(39 * 0.30 + 142 * 2.50) };
 
 // --- The run ---
 
@@ -721,4 +731,30 @@ test('monthly: a month of checks, the 03:00 cron on the 2nd, a draft, the teamâ€
   assert.ok(auto[0].text.includes('checks ran on 2 days, from 27 Dec 2026 to 28 Dec 2026 (UTC).'));
   assert.deepEqual(await all("SELECT status FROM reports WHERE month = '2026-12'"), [{ status: 'sent' }]);
   assert.deepEqual((await read('/api/dashboard/reports', cookie)).body.reports.map(r => r.month), ['2027-01', '2026-12']);
+});
+
+// --- Other names cleaned by NAMES_MODEL ---
+
+test('names: with NAMES_MODEL set, each category answerâ€™s other names come from one stubbed name call; brand prompts make none', async () => {
+  env.NAMES_MODEL = 'claude-haiku-5-5';
+  const day = '2027-02-03';
+  const before = { engine: net.calls.length, names: net.names.length };
+  await daily(day);
+  await drain(worker, env, env.RUN_QUEUE);
+  env.NAMES_MODEL = '';
+  assert.equal(net.calls.length - before.engine, 15);
+  assert.equal(net.names.length - before.names, 12, 'one per category check, none for the three brand checks');
+  assert.deepEqual(await all('SELECT names_source, COUNT(*) AS n FROM checks WHERE run_date = ? GROUP BY names_source ORDER BY names_source', day),
+    [{ names_source: null, n: 3 }, { names_source: 'ai', n: 12 }]);
+  // The invented name and the brand are dropped; competitors are still found by the text match and tracked.
+  assert.deepEqual(await all('SELECT c.engine, m.name, m.tracked, COUNT(*) AS n FROM mentions m JOIN checks c ON c.id = m.check_id WHERE m.run_date = ? GROUP BY c.engine, m.name, m.tracked ORDER BY c.engine, m.name', day), [
+    { engine: 'anthropic', name: 'Example Books & Tax', tracked: 1, n: 4 },
+    { engine: 'anthropic', name: 'Harbour Lane Accounts', tracked: 0, n: 4 },
+    { engine: 'openai', name: 'Demo Street Bookkeepers', tracked: 1, n: 4 },
+    { engine: 'openai', name: 'Quayside Tax Help', tracked: 0, n: 4 },
+  ]);
+  // The name call's cost is in each category check and in the engine's usage for the day.
+  const NAMES_COST = Math.ceil(400 * 0.10 + 30 * 0.50);
+  assert.deepEqual(await all("SELECT DISTINCT cost_micros FROM checks WHERE run_date = ? AND engine = 'openai' AND names_source = 'ai'", day), [{ cost_micros: COST.openai + NAMES_COST }]);
+  assert.deepEqual(await all("SELECT calls, cost_micros FROM usage_daily WHERE day = ? AND engine = 'gemini'", day), [{ calls: 5, cost_micros: 5 * COST.gemini + 4 * NAMES_COST }]);
 });

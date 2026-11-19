@@ -290,14 +290,14 @@ test('check: a category prompt stores the answer, named, the other names, usage 
   assert.equal(check.answer, answer);
   assert.equal(check.named, 1, 'named under an alias');
   assert.equal(check.recognised, null);
-  assert.equal(check.cost_micros, Math.ceil(66 * 1.00 + 240 * 5.00), 'costed as the configured model, not the default');
+  assert.equal(check.cost_micros, Math.ceil(66 * 0.10 + 240 * 0.50), 'costed as the configured model, not the default');
   assert.equal(check.created_at, NOW);
   assert.ok(Number.isInteger(check.latency_ms) && check.latency_ms >= 0);
   assert.deepEqual(await rows(env, 'SELECT check_id, brand_id, run_date, name, tracked FROM mentions ORDER BY id'), [
     { check_id: check.id, brand_id: 1, run_date: DAY, name: 'Example Books & Tax', tracked: 1 },
     { check_id: check.id, brand_id: 1, run_date: DAY, name: 'Harbour Lane Accounts', tracked: 0 },
   ]);
-  assert.deepEqual(await rows(env, 'SELECT * FROM usage_daily'), [{ account_id: 1, engine: 'anthropic', day: DAY, calls: 1, cost_micros: 1266 }]);
+  assert.deepEqual(await rows(env, 'SELECT * FROM usage_daily'), [{ account_id: 1, engine: 'anthropic', day: DAY, calls: 1, cost_micros: 127 }]);
   assert.deepEqual(await rows(env, 'SELECT * FROM daily_rollups'), [
     { brand_id: 1, engine: 'anthropic', day: DAY, category_checks: 1, named: 1, brand_checks: 0, recognised: 0, failed: 0, skipped: 0 },
   ]);
@@ -322,7 +322,7 @@ test('check: not named, and a brand prompt is recognised or not; counts add up i
     { day: '2026-11-16', category_checks: 0, named: 0, brand_checks: 1, recognised: 0, failed: 0, skipped: 0 },
   ]);
   assert.deepEqual(await rows(env, 'SELECT day, calls, cost_micros FROM usage_daily ORDER BY day'), [
-    { day: DAY, calls: 2, cost_micros: 2532 }, { day: '2026-11-16', calls: 1, cost_micros: 1266 },
+    { day: DAY, calls: 2, cost_micros: 254 }, { day: '2026-11-16', calls: 1, cost_micros: 127 },
   ]);
   assert.deepEqual((await rows(env, 'SELECT name, tracked FROM mentions ORDER BY id')), [
     { name: 'Demo Street Bookkeepers', tracked: 1 }, { name: 'Quayside Tax Help', tracked: 0 },
@@ -345,7 +345,7 @@ test('check: a duplicate delivery writes nothing twice and asks nothing twice', 
   assert.equal(asked, 2);
   assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM checks'), 1);
   assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM mentions'), 1);
-  assert.deepEqual(await rows(env, 'SELECT calls, cost_micros FROM usage_daily'), [{ calls: 1, cost_micros: 1266 }]);
+  assert.deepEqual(await rows(env, 'SELECT calls, cost_micros FROM usage_daily'), [{ calls: 1, cost_micros: 127 }]);
   assert.deepEqual(await rows(env, 'SELECT category_checks FROM daily_rollups'), [{ category_checks: 1 }]);
 });
 

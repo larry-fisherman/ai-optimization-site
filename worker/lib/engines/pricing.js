@@ -1,16 +1,17 @@
 // What a check costs, in micro-dollars (millionths of a US dollar).
 //
-// Figures as of 2026-11-15:
+// Figures as of 2026-11-15, Anthropic's as of 2026-11-03:
 //   OpenAI      from the model's page on platform.openai.com
 //   Gemini      from third-party price trackers (not Google's own page): check https://ai.google.dev/pricing
-//   Anthropic   left at a conservative estimate: check https://www.anthropic.com/pricing
+//   Anthropic   list price from Anthropic's model pricing table (2026-11-03), for prompts up to 100K tokens:
+//               claude-haiku-5-5 $0.10 input, $0.50 output per million tokens
 //   Perplexity  its responses report each call's real cost, which is used when present (about 400 micro-dollars
 //               for a 150-word answer); the table figure is only the fallback. https://docs.perplexity.ai
 //
 // input and output: US dollars per million tokens. request: US dollars per call (0 when there is none).
 export const PRICES = {
   anthropic: {
-    'claude-haiku-5-5': { input: 1.00, output: 5.00, request: 0 },
+    'claude-haiku-5-5': { input: 0.10, output: 0.50, request: 0 },
   },
   openai: {
     'gpt-5.4-nano': { input: 0.20, output: 1.25, request: 0 },

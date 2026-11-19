@@ -394,7 +394,7 @@ test('pricing: a dated id is priced as its table model (exact id first, then the
   // The figures as dated in pricing.js.
   assert.deepEqual(PRICES.openai['gpt-5.4-nano'], { input: 0.20, output: 1.25, request: 0 });
   assert.deepEqual(PRICES.gemini['gemini-3.5-flash-lite'], { input: 0.30, output: 2.50, request: 0 });
-  assert.deepEqual(PRICES.anthropic['claude-haiku-5-5'], { input: 1.00, output: 5.00, request: 0 });
+  assert.deepEqual(PRICES.anthropic['claude-haiku-5-5'], { input: 0.10, output: 0.50, request: 0 });
 });
 
 test('clients: model is the id the provider returned; pricedAs is the configured id when only a date was added', async () => {

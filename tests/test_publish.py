@@ -254,6 +254,8 @@ class Guardrails(unittest.TestCase):
         # Links in emails sent without a request (the monthly report) use SITE_URL: each environment its own site.
         self.assertEqual(prod['SITE_URL'], 'https://legibletechnologies.com')
         self.assertEqual(staging['SITE_URL'], 'https://ai-optimization-site-staging.kmaehren.workers.dev')
+        for env_vars in (prod, staging):
+            self.assertEqual(env_vars['NAMES_MODEL'], 'claude-haiku-5-5')
 
     def test_no_coupon_vars(self):
         cfg = json.loads(strip_jsonc(read(os.path.join(ROOT, 'wrangler.jsonc'))))

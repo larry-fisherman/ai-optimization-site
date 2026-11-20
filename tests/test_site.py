@@ -11,7 +11,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BASE = 'https://legibletechnologies.com'
 TOKEN = re.compile(r'PLACEHOLDER_[A-Z0-9_]+')
 NOINDEX_PAGES = {'pricing-thanks.html', 'login.html', 'dashboard.html'}  # left out of the sitemap
-NAV = ['/industries', '/packages', '/resources', '/about', '/contact']
+NAV = ['/industries', '/packages', '/ai-visibility-audit', '/resources', '/about', '/contact']
 
 
 def read(rel):
@@ -97,17 +97,21 @@ class SharedChrome(unittest.TestCase):
     def test_footer_year(self):
         self.assertIn('data-year', block(read('index.html'), 'footer'))
 
-    def test_header_free_check(self):
+    def test_header_sign_in(self):
         header = block(read('index.html'), 'header')
         ctas = re.findall(r'<a class="[^"]*\bsite-header__cta\b[^"]*" href="([^"]+)"[^>]*>([^<]+)</a>', header)
-        self.assertEqual(ctas, [('/ai-visibility-audit#preview', 'Free AI check')])
+        self.assertEqual(ctas, [('/login', 'Sign in')])
         items = re.findall(r'<li class="site-nav__cta-item"><a href="([^"]+)">([^<]+)</a></li>', header)
-        self.assertEqual(items, [('/ai-visibility-audit#preview', 'Free AI check')])
+        self.assertEqual(items, [('/login', 'Sign in')])
+        self.assertIn('data-track-label="Header: Sign in"', header)
+        nav = re.search(r'<ul class="site-nav__list"[^>]*>(.*?)</ul>', header, re.S).group(1)
+        self.assertIn(('/ai-visibility-audit', 'Free AI check'), re.findall(r'<li><a href="([^"]+)">([^<]+)</a></li>', nav))
 
     def test_footer_paths(self):
         footer = block(read('index.html'), 'footer')
         self.assertIn('href="/ai-visibility-audit#preview"', footer)
         self.assertIn('href="/packages"', footer)
+        self.assertIn('href="/login"', footer)
 
 
 class Booking(unittest.TestCase):

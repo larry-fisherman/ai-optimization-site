@@ -9,12 +9,14 @@
 // dashboard, for the browser checks).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chartPoints, chartSummary, chartGeometry, daysBetween, joinList, VIEW } from '../../js/app/chart.js';
+import { chartPoints, chartSummary, chartGeometry, daysBetween, joinList, VIEW, searchDayList, searchMarker } from '../../js/app/chart.js';
 import {
   stateFromParams, stateQuery, rangeDates, todayUtc, formatDay, formatTime, planLabel, engineLabel, inPlanOrder,
   countLines, cellText, answerResult, kindLabel, usageLines, namesNote, mentionCount, gridWindowNote, lastCheckLine,
   brandOptionText, RANGES, DEFAULT_RANGE, stateUrl, truncate, OPTION_MAX, isOverview, overviewOutcome, requestGate,
   returnFocusOnClose, monthLabel, descriptionReview, notesNote, reportTitle, reportList, reportText,
+  VIEWS, DEFAULT_VIEW, modeCounts, cardLines, notCountedLine, searchDaysText, searchDaysLine, viewCell, viewNote, answerMode,
+  isOwnDomain, sourceItems,
 } from '../../js/app/views.js';
 
 const ENGINES = [
@@ -74,14 +76,18 @@ test('chart: geometry stacks named under not named inside the plot and scales to
   assert.equal(chartGeometry([{ day: 'a', named: 0, notNamed: 0, checks: 0 }]).max, 1); // never divides by zero
 });
 
-test('views: the address state holds only a well-formed brand id and a known range', () => {
-  assert.deepEqual(stateFromParams(new URLSearchParams('brand=12&range=90d')), { brand: '12', range: '90d' });
-  assert.deepEqual(stateFromParams(new URLSearchParams('brand=x1&range=5y&t=abc')), { brand: null, range: DEFAULT_RANGE });
-  assert.deepEqual(stateFromParams(new URLSearchParams('brand=0')), { brand: null, range: DEFAULT_RANGE });
-  assert.equal(stateQuery({ brand: null, range: DEFAULT_RANGE }), '');
-  assert.equal(stateQuery({ brand: '7', range: '12m' }), 'brand=7&range=12m');
-  assert.equal(stateQuery({ brand: '7;x', range: 'bad' }), '');
+test('views: the address state holds only a well-formed brand id, a known range and a known view', () => {
+  assert.deepEqual(stateFromParams(new URLSearchParams('brand=12&range=90d')), { brand: '12', range: '90d', view: 'search' });
+  assert.deepEqual(stateFromParams(new URLSearchParams('brand=x1&range=5y&t=abc&view=raw')), { brand: null, range: DEFAULT_RANGE, view: DEFAULT_VIEW });
+  assert.deepEqual(stateFromParams(new URLSearchParams('brand=0')), { brand: null, range: DEFAULT_RANGE, view: DEFAULT_VIEW });
+  assert.deepEqual(stateFromParams(new URLSearchParams('view=plain')), { brand: null, range: DEFAULT_RANGE, view: 'plain' });
+  assert.equal(stateQuery({ brand: null, range: DEFAULT_RANGE, view: DEFAULT_VIEW }), '');
+  assert.equal(stateQuery({ brand: '7', range: '12m', view: 'search' }), 'brand=7&range=12m');
+  assert.equal(stateQuery({ brand: '7', range: '12m', view: 'all' }), 'brand=7&range=12m&view=all');
+  assert.equal(stateQuery({ brand: '7;x', range: 'bad', view: 'x' }), '');
   assert.deepEqual(RANGES, ['7d', '30d', '90d', '12m']);
+  assert.deepEqual(VIEWS, ['search', 'plain', 'all']);
+  assert.equal(DEFAULT_VIEW, 'search');
 });
 
 test('views: range to dates, inclusive, ending today in UTC', () => {
@@ -242,4 +248,127 @@ test('reportTitle, reportList and reportText: the monthly reports list and one r
   assert.equal(reportText({ id: 7, text: 'The report.' }, 7), 'The report.');
   assert.equal(reportText({ id: 7, text: 'The report.' }, '7'), 'The report.');
   for (const [data, id] of [[{ id: 8, text: 'Another.' }, 7], [{ id: 7, text: '' }, 7], [{ id: 7 }, 7], [null, 7]]) assert.equal(reportText(data, id), null);
+});
+
+// --- Phase 7b Part B: web search days ---
+
+test('chart: searchDayList marks the days with answered search checks, for the chosen engines, in order', () => {
+  const daily = [
+    { day: '2026-11-17', engine: 'openai', categoryChecks: 2, searchCategoryChecks: 0, searchBrandChecks: 1 },
+    { day: '2026-11-16', engine: 'anthropic', categoryChecks: 2, searchCategoryChecks: 2, searchBrandChecks: 1 },
+    { day: '2026-11-15', engine: 'anthropic', categoryChecks: 2, searchCategoryChecks: 0, searchBrandChecks: 0 },
+    { day: '2026-10-01', engine: 'anthropic', searchCategoryChecks: 5 }, // outside the window
+    { day: '2026-11-18', engine: 'anthropic', categoryChecks: 1 }, // a row without the search fields
+  ];
+  const window = { from: '2026-11-15', to: '2026-11-18' };
+  assert.deepEqual(searchDayList(daily, window), ['2026-11-16', '2026-11-17']);
+  assert.deepEqual(searchDayList(daily, window, ['anthropic']), ['2026-11-16']);
+  assert.deepEqual(searchDayList([], window), []);
+  // the marker: a triangle under the bar, between the axis and the date labels, never too thin to see
+  const g = chartGeometry(chartPoints(daily, window));
+  const pts = searchMarker(g.bars[1], g.baseline);
+  assert.equal(pts.length, 3);
+  assert.ok(pts.every(([, y]) => y > g.baseline && y < VIEW.height - 20));
+  assert.ok(pts[2][0] - pts[1][0] >= 3);
+  // the summary says how many days are marked, as a count
+  const points = chartPoints(daily, window);
+  assert.match(chartSummary(points, ['Claude'], 2), /2 days with live web search checks are marked with a triangle under the bar\./);
+  assert.match(chartSummary(points, ['Claude'], 1), /1 day with live web search checks is marked/);
+  assert.doesNotMatch(chartSummary(points, ['Claude']), /triangle/);
+});
+
+const TOTAL = { categoryChecks: 30, named: 12, brandChecks: 6, recognised: 5, failed: 1, skipped: 0,
+  searchCategoryChecks: 8, searchNamed: 5, searchBrandChecks: 2, searchRecognised: 2, cited: 3 };
+
+test('views: engine cards split live web search from built-in knowledge, with the cited count; counts only', () => {
+  assert.deepEqual(modeCounts(TOTAL), {
+    search: { categoryChecks: 8, named: 5, brandChecks: 2, recognised: 2 },
+    plain: { categoryChecks: 22, named: 7, brandChecks: 4, recognised: 3 },
+    cited: 3, searchAnswers: 10,
+  });
+  assert.deepEqual(cardLines(TOTAL), {
+    groups: [
+      { heading: 'Questions about your field', lines: ['With live web search: named in 5 of 8 checks', 'From built-in knowledge: named in 7 of 22 checks'] },
+      { heading: 'Questions about your brand', lines: ['With live web search: recognised in 2 of 2 checks', 'From built-in knowledge: recognised in 3 of 4 checks'] },
+    ],
+    cited: 'Your site cited as a source in 3 of 10 search answers',
+    notCounted: 'Not counted: 1 failed check',
+  });
+  // a totals row from before web search days (no search fields): all built-in knowledge
+  const old = cardLines({ categoryChecks: 3, named: 1, brandChecks: 1, recognised: 1, failed: 0, skipped: 0 });
+  assert.deepEqual(old.groups[0].lines, ['With live web search: no checks in this period', 'From built-in knowledge: named in 1 of 3 checks']);
+  assert.equal(old.groups[1].lines[1], 'From built-in knowledge: recognised in 1 of 1 check');
+  assert.equal(old.cited, 'Your site cited as a source: no search answers in this period');
+  assert.equal(old.notCounted, '');
+  assert.equal(cardLines({ ...TOTAL, searchCategoryChecks: 1, searchBrandChecks: 0, cited: 1 }).cited, 'Your site cited as a source in 1 of 1 search answer');
+  assert.equal(notCountedLine({ failed: 2, skipped: 1 }), 'Not counted: 2 failed checks and 1 skipped check');
+  for (const l of [...cardLines(TOTAL).groups.flatMap(g => g.lines), cardLines(TOTAL).cited]) assert.doesNotMatch(l, /%|percent/);
+  // the configured weekdays in words
+  assert.equal(searchDaysText([1, 5]), 'Mondays and Fridays');
+  assert.equal(searchDaysText([0, 3, 6]), 'Sundays, Wednesdays and Saturdays');
+  assert.equal(searchDaysText([]), '');
+  assert.equal(searchDaysText([9, 'x']), '');
+  assert.match(searchDaysLine([1, 5]), /^With live web search: the checks on Mondays and Fridays \(UTC\)/);
+  assert.match(searchDaysLine([1, 5]), /From built-in knowledge: the checks on the other days\.$/);
+  assert.match(searchDaysLine(undefined), /no live web search checks are scheduled/);
+});
+
+test('views: the table’s view picks each mode’s share of a cell, and the day it opens', () => {
+  const row = {
+    checked: 30, positive: 12, failed: 1, skipped: 0, latest: { day: '2026-11-17', positive: false },
+    search: { checked: 8, positive: 6, cited: 2, latest: { day: '2026-11-16', positive: true } },
+    plain: { checked: 22, positive: 6, latest: { day: '2026-11-17', positive: false } },
+  };
+  assert.deepEqual(viewCell(row, 'category', 'search'),
+    { result: 'Named', days: '6 of 8 days named', tone: 'positive', open: true, day: '2026-11-16', cited: 'your site cited on 2 days' });
+  assert.deepEqual(viewCell(row, 'category', 'plain'),
+    { result: 'Not named', days: '6 of 22 days named', tone: 'negative', open: true, day: '2026-11-17', cited: '' });
+  assert.deepEqual(viewCell(row, 'category', 'all'),
+    { result: 'Not named', days: '12 of 30 days named', tone: 'negative', open: true, day: '2026-11-17', cited: '' });
+  assert.equal(viewCell({ ...row, search: { ...row.search, cited: 1 } }, 'brand', 'search').cited, 'your site cited on 1 day');
+  assert.equal(viewCell(row, 'brand', 'search').result, 'Recognised');
+  // answers of the other mode only: said so, nothing to open
+  const plainOnly = { ...row, search: { checked: 0, positive: 0, cited: 0, latest: null } };
+  assert.deepEqual(viewCell(plainOnly, 'category', 'search'),
+    { result: 'No web search answer', days: 'in this period', tone: 'none', open: false, day: null, cited: '' });
+  assert.equal(viewCell({ ...row, plain: { checked: 0, positive: 0, latest: null } }, 'category', 'plain').result, 'No built-in answer');
+  // no answer at all: as before (failed, paused, No data), whatever the view
+  const failed = { checked: 0, positive: 0, failed: 3, skipped: 0, latest: null, search: { checked: 0, positive: 0, cited: 0, latest: null }, plain: { checked: 0, positive: 0, latest: null } };
+  assert.equal(viewCell(failed, 'category', 'search').result, 'Check failed');
+  assert.equal(viewCell(undefined, 'category', 'plain').result, 'No data');
+  assert.equal(viewCell(undefined, 'category', 'all').result, 'No data');
+  // a grid row from an older API answer without the mode shares
+  assert.equal(viewCell({ checked: 2, positive: 1, failed: 0, skipped: 0, latest: { day: 'd', positive: true } }, 'category', 'search').result, 'No web search answer');
+  assert.match(viewNote('search'), /^With live web search: /);
+  assert.match(viewNote('plain'), /^From built-in knowledge: /);
+  assert.match(viewNote('all'), /^All checks/);
+});
+
+test('views: each answer’s mode, and its sources as text with the customer’s own site marked', () => {
+  assert.equal(answerMode({ status: 'ok', mode: 'search' }), 'With live web search');
+  assert.equal(answerMode({ status: 'ok', mode: 'plain' }), 'From built-in knowledge');
+  assert.equal(answerMode({ status: 'failed', mode: null }), 'From built-in knowledge'); // rows from before web search days
+  assert.equal(answerMode({ status: null, mode: null }), '');
+  assert.equal(answerMode(null), '');
+  assert.equal(isOwnDomain('www.sampleledger.example', 'sampleledger.example'), true);
+  assert.equal(isOwnDomain('blog.sampleledger.example.', 'www.SampleLedger.example'), true);
+  assert.equal(isOwnDomain('evilsampleledger.example', 'sampleledger.example'), false);
+  assert.equal(isOwnDomain('sampleledger.example', ''), false);
+  assert.equal(isOwnDomain('', 'sampleledger.example'), false);
+  const many = Array.from({ length: 25 }, (_, i) => ({ url: `https://s${i}.example/`, domain: `s${i}.example`, title: `T${i}` }));
+  assert.equal(sourceItems(many, 'x.example').length, 20);
+  assert.deepEqual(sourceItems([
+    { url: 'https://www.sampleledger.example/a', domain: 'www.sampleledger.example', title: 'Services' },
+    { url: 'https://directory.example/b', domain: 'directory.example', title: 'directory.example' },
+    { url: 'https://x.example/', domain: '', title: 'Only a title' },
+    { url: 'https://y.example/', domain: '', title: '' },
+    null,
+  ], 'sampleledger.example'), [
+    { text: 'www.sampleledger.example: Services (your site)', own: true },
+    { text: 'directory.example', own: false },
+    { text: 'Only a title', own: false },
+  ]);
+  assert.deepEqual(sourceItems(undefined, 'a.example'), []);
+  // text only: no item carries a URL
+  assert.ok(sourceItems(many, 'x.example').every(i => !i.text.includes('https://')));
 });

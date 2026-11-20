@@ -10,20 +10,31 @@
 //   label ("ChatGPT (via API)") where there is room, the short one ("ChatGPT") in the table's column headers,
 //   with the footnote under the table.
 // - Counts, never rates.
-// - The view lives in the query string so a reload keeps it: `brand` (an id) and `range` (7d, 30d, 90d, 12m),
-//   read once through URLSearchParams and written only with history.replaceState. Nothing else goes there.
+// - The view lives in the query string so a reload keeps it: `brand` (an id), `range` (7d, 30d, 90d, 12m) and
+//   `view` (the prompt table's search, plain or all), read once through URLSearchParams and written only with
+//   history.replaceState. Nothing else goes there.
+// - Two kinds of result, labelled the same way everywhere (Phase 7b): "With live web search" (the SEARCH_DAYS
+//   checks) and "From built-in knowledge" (the other days). Sources a search answer listed are shown as text
+//   (domain and title), never as links: they come from model output.
 // - Each section renders inside its own try: one that throws shows its own error and the others still load.
 //
 // The pure helpers are exported for the Node tests (worker/test/app-chart-views.test.mjs); initDashboard and the
 // render functions need a browser DOM.
 import { api } from './api.js';
-import { chartPoints, formatDay, historyChart, joinList } from './chart.js';
+import { chartPoints, formatDay, historyChart, joinList, searchDayList } from './chart.js';
 
 export { formatDay };
 export const PLANS = Object.freeze({ starter: 'Starter', growth: 'Growth', pro: 'Pro', enterprise: 'Enterprise' });
 export const RANGES = Object.freeze(['7d', '30d', '90d', '12m']);
 export const DEFAULT_RANGE = '30d';
 export const OPTION_MAX = 60;
+// The prompt table's views: live web search answers (the default), built-in knowledge answers, or all checks.
+export const VIEWS = Object.freeze(['search', 'plain', 'all']);
+export const DEFAULT_VIEW = 'search';
+export const SEARCH_LABEL = 'With live web search';
+export const PLAIN_LABEL = 'From built-in knowledge';
+export const VIEW_LABELS = Object.freeze({ search: SEARCH_LABEL, plain: PLAIN_LABEL, all: 'All checks' });
+const WEEKDAYS = Object.freeze(['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']);
 const RANGE_DAYS = Object.freeze({ '7d': 7, '30d': 30, '90d': 90 });
 const BRAND_ID = /^[1-9][0-9]{0,15}$/;
 const DAY_MS = 86400000;
@@ -34,22 +45,25 @@ const DRILL_FAILED = 'Sorry, the answers didn’t load. Try again, or refresh th
 
 // ---------- pure helpers ----------
 
-// { brand, range } from the page's query string. Only these two keys are read; anything not a well-formed id or
-// a known range is dropped.
+// { brand, range, view } from the page's query string. Only these three keys are read; anything not a
+// well-formed id, a known range or a known view is dropped.
 export function stateFromParams(params) {
   const brand = params.get('brand');
   const range = params.get('range');
+  const view = params.get('view');
   return {
     brand: brand !== null && BRAND_ID.test(brand) ? brand : null,
     range: RANGES.includes(range) ? range : DEFAULT_RANGE,
+    view: VIEWS.includes(view) ? view : DEFAULT_VIEW,
   };
 }
 
-// The query string for a state ('' for the default view). Only `brand` and `range`.
+// The query string for a state ('' for the default view). Only `brand`, `range` and `view`.
 export function stateQuery(state) {
   const query = new URLSearchParams();
   if (state.brand !== null && BRAND_ID.test(String(state.brand))) query.set('brand', String(state.brand));
   if (RANGES.includes(state.range) && state.range !== DEFAULT_RANGE) query.set('range', state.range);
+  if (VIEWS.includes(state.view) && state.view !== DEFAULT_VIEW) query.set('view', state.view);
   return query.toString();
 }
 
@@ -98,6 +112,73 @@ export function inPlanOrder(rows, engines) {
   return (rows || []).filter(r => order.includes(r.engine)).sort((a, b) => order.indexOf(a.engine) - order.indexOf(b.engine));
 }
 
+// "1 failed check and 2 skipped checks" as "Not counted: …", or '' when there are none.
+export function notCountedLine(t) {
+  const problems = [];
+  if (t.failed) problems.push(t.failed === 1 ? '1 failed check' : `${t.failed} failed checks`);
+  if (t.skipped) problems.push(t.skipped === 1 ? '1 skipped check' : `${t.skipped} skipped checks`);
+  return problems.length ? 'Not counted: ' + joinList(problems) : '';
+}
+
+const num = v => Number(v) || 0;
+
+// A totals (or daily) row split by mode: the search share is counted in its own columns, the plain share is the
+// rest (rows from before web search days were all plain). Counts only.
+export function modeCounts(t) {
+  const s = {
+    categoryChecks: num(t.searchCategoryChecks), named: num(t.searchNamed),
+    brandChecks: num(t.searchBrandChecks), recognised: num(t.searchRecognised),
+  };
+  return {
+    search: s,
+    plain: {
+      categoryChecks: Math.max(0, num(t.categoryChecks) - s.categoryChecks), named: Math.max(0, num(t.named) - s.named),
+      brandChecks: Math.max(0, num(t.brandChecks) - s.brandChecks), recognised: Math.max(0, num(t.recognised) - s.recognised),
+    },
+    cited: num(t.cited),
+    searchAnswers: s.categoryChecks + s.brandChecks,
+  };
+}
+
+const ofChecks = (n, m, verb) => (m ? `${verb} in ${n} of ${m} ${m === 1 ? 'check' : 'checks'}` : 'no checks in this period');
+
+// An engine card's lines: for each kind of question, one line with live web search and one from built-in
+// knowledge; then how many search answers listed the customer's own site among their sources.
+// { groups: [{ heading, lines: [text] }], cited: text, notCounted: text }.
+export function cardLines(t) {
+  const m = modeCounts(t);
+  return {
+    groups: [
+      { heading: 'Questions about your field', lines: [
+        `${SEARCH_LABEL}: ${ofChecks(m.search.named, m.search.categoryChecks, 'named')}`,
+        `${PLAIN_LABEL}: ${ofChecks(m.plain.named, m.plain.categoryChecks, 'named')}`,
+      ] },
+      { heading: 'Questions about your brand', lines: [
+        `${SEARCH_LABEL}: ${ofChecks(m.search.recognised, m.search.brandChecks, 'recognised')}`,
+        `${PLAIN_LABEL}: ${ofChecks(m.plain.recognised, m.plain.brandChecks, 'recognised')}`,
+      ] },
+    ],
+    cited: m.searchAnswers
+      ? `Your site cited as a source in ${m.cited} of ${m.searchAnswers} search ${m.searchAnswers === 1 ? 'answer' : 'answers'}`
+      : 'Your site cited as a source: no search answers in this period',
+    notCounted: notCountedLine(t),
+  };
+}
+
+// The configured search weekdays (getUTCDay numbers) as words: [1, 5] -> 'Mondays and Fridays'; '' for none.
+export function searchDaysText(days) {
+  const names = (Array.isArray(days) ? days : []).filter(d => Number.isInteger(d) && d >= 0 && d <= 6).map(d => `${WEEKDAYS[d]}s`);
+  return joinList(names);
+}
+
+// The line above the engine cards that says when each kind of check runs.
+export function searchDaysLine(days) {
+  const when = searchDaysText(days);
+  return when
+    ? `${SEARCH_LABEL}: the checks on ${when} (UTC), when each assistant looks things up online. ${PLAIN_LABEL}: the checks on the other days.`
+    : `${PLAIN_LABEL}: no live web search checks are scheduled at the moment.`;
+}
+
 // "Named in 12 of 30 checks" / "Recognised in 4 of 5 checks", from a totals row.
 export function countLines(t) {
   const lines = [];
@@ -107,10 +188,8 @@ export function countLines(t) {
   lines.push(t.brandChecks
     ? `Recognised in ${t.recognised} of ${t.brandChecks} checks of questions about your brand`
     : 'No checks of questions about your brand in this period');
-  const problems = [];
-  if (t.failed) problems.push(t.failed === 1 ? '1 failed check' : `${t.failed} failed checks`);
-  if (t.skipped) problems.push(t.skipped === 1 ? '1 skipped check' : `${t.skipped} skipped checks`);
-  if (problems.length) lines.push('Not counted: ' + joinList(problems));
+  const missed = notCountedLine(t);
+  if (missed) lines.push(missed);
   return lines;
 }
 
@@ -139,6 +218,63 @@ export function cellText(row, kind) {
     tone: positive ? 'positive' : 'negative',
     open: true,
   };
+}
+
+// One cell for the table's view: 'all' is cellText as before; 'search' and 'plain' read that mode's share of the
+// row (failed and skipped checks are not split by mode, so a cell with no answer at all still says why). Adds
+// `day`, the day the cell opens (that view's latest answer), and `cited`, for the search view: on how many days the
+// answer listed the customer's own site as a source ('' when none).
+export function viewCell(row, kind, view) {
+  if (view !== 'search' && view !== 'plain') {
+    const c = cellText(row, kind);
+    return { ...c, day: c.open ? row.latest.day : null, cited: '' };
+  }
+  const part = row && row[view];
+  if (part && num(part.checked) && part.latest) {
+    const c = cellText({ checked: num(part.checked), positive: num(part.positive), failed: 0, skipped: 0, latest: part.latest }, kind);
+    const cited = view === 'search' && num(part.cited) ? `your site cited on ${num(part.cited) === 1 ? '1 day' : `${num(part.cited)} days`}` : '';
+    return { ...c, day: part.latest.day, cited };
+  }
+  if (!row || !num(row.checked)) {
+    const c = cellText(row, kind);
+    return { ...c, day: null, cited: '' };
+  }
+  return { result: view === 'search' ? 'No web search answer' : 'No built-in answer', days: 'in this period', tone: 'none', open: false, day: null, cited: '' };
+}
+
+// The note above the table for the chosen view.
+export function viewNote(view) {
+  if (view === 'search') return `${SEARCH_LABEL}: the answers from the days each assistant looked things up online. Closest to what the apps show people today, and where changes to your website show up.`;
+  if (view === 'plain') return `${PLAIN_LABEL}: the answers from the other days, when each assistant answered without looking anything up. These change slowly, mainly when a new model version is released.`;
+  return 'All checks: both kinds of answer counted together.';
+}
+
+// How one answer was made: its mode as the label customers see. Rows from before web search days have no mode
+// and were all answered from built-in knowledge. '' when there is no check.
+export function answerMode(answer) {
+  if (!answer || answer.status === null || answer.status === undefined) return '';
+  return answer.mode === 'search' ? SEARCH_LABEL : PLAIN_LABEL;
+}
+
+const bareDomain = d => String(d ?? '').trim().toLowerCase().replace(/\.$/, '').replace(/^www\./, '');
+
+// Is a source's domain the customer's own: the brand's domain or a subdomain of it (as the pipeline's cited check).
+export function isOwnDomain(domain, brandDomain) {
+  const own = bareDomain(brandDomain);
+  const d = bareDomain(domain);
+  return !!own && !!d && (d === own || d.endsWith(`.${own}`));
+}
+
+// The sources a search answer listed, as text lines: "domain: title" (the title left out when empty or the same
+// as the domain), "(your site)" after the customer's own. At most 20, as the API sends. Never a link.
+export function sourceItems(citations, brandDomain) {
+  return (Array.isArray(citations) ? citations : []).slice(0, 20).filter(c => c && (c.domain || c.title)).map(c => {
+    const domain = typeof c.domain === 'string' ? c.domain : '';
+    const title = typeof c.title === 'string' ? c.title : '';
+    const own = isOwnDomain(domain, brandDomain);
+    const base = domain && title && title !== domain ? `${domain}: ${title}` : domain || title;
+    return { text: own ? `${base} (your site)` : base, own };
+  });
 }
 
 // The result line for one engine's answer on one day.
@@ -312,6 +448,7 @@ export function initDashboard(root) {
   const pageGate = requestGate();
   const drillGate = requestGate();
   let drillOpener = null;
+  let shownGrid = null; // { overview, data } of the table on screen, so the view toggle redraws it without a request
 
   signout.addEventListener('click', async () => {
     signout.disabled = true;
@@ -462,12 +599,19 @@ export function initDashboard(root) {
     $('[data-app-period]').textContent = periodLine(data.window);
     $('[data-app-last-check]').textContent = lastCheckLine(data.lastCheckAt);
 
+    $('[data-app-search-days]').textContent = searchDaysLine(data.searchDays);
     const totals = inPlanOrder(data.totals, data.engines);
     $('[data-app-cards]').replaceChildren(...data.engines.map(engine => {
       const card = make('div', 'dash__card');
       card.appendChild(make('h3', 'dash__card-title', engineLabel(engine)));
       const t = totals.find(r => r.engine === engine.id) || { categoryChecks: 0, named: 0, brandChecks: 0, recognised: 0, failed: 0, skipped: 0 };
-      for (const line of countLines(t)) card.appendChild(make('p', 'dash__card-line', line));
+      const lines = cardLines(t);
+      for (const group of lines.groups) {
+        card.appendChild(make('p', 'dash__card-kind', group.heading));
+        for (const line of group.lines) card.appendChild(make('p', 'dash__card-line', line));
+      }
+      card.appendChild(make('p', 'dash__card-line dash__card-cited', lines.cited));
+      if (lines.notCounted) card.appendChild(make('p', 'dash__card-line', lines.notCounted));
       // The team's review of how this engine describes the brand, beside the Recognised result.
       const review = data.notes && Array.isArray(data.notes.descriptions) ? data.notes.descriptions.find(d => d.engine === engine.id) : null;
       if (review) {
@@ -528,14 +672,16 @@ export function initDashboard(root) {
 
   function drawChart(data, ids) {
     const points = chartPoints(data.daily, data.window, ids);
+    const searched = searchDayList(data.daily, data.window, ids);
     const shown = data.engines.filter(e => !ids.length || ids.includes(e.id)).map(e => engineLabel(e));
-    $('[data-app-chart]').replaceChildren(historyChart(points, shown));
+    $('[data-app-chart]').replaceChildren(historyChart(points, shown, searched));
     $('[data-app-chart-rows]').replaceChildren(...points.map(p => {
       const tr = make('tr');
       const th = make('th', '', formatDay(p.day));
       th.scope = 'row';
       tr.appendChild(th);
       for (const v of [p.named, p.notNamed, p.checks]) tr.appendChild(make('td', 'dash__num', String(v)));
+      tr.appendChild(make('td', '', searched.includes(p.day) ? 'Yes' : 'No'));
       return tr;
     }));
   }
@@ -568,8 +714,13 @@ export function initDashboard(root) {
   }
 
   function renderGrid(sec, overview, data) {
+    shownGrid = { overview, data };
     section(sec, readOnlyNote(overview), true);
     $('[data-app-grid-window]').textContent = gridWindowNote(data.window);
+    renderViewToggle();
+    $('[data-app-grid-view-note]').textContent = viewNote(state.view);
+    const ownBrand = overview.brands.find(b => b.id === overview.brand);
+    const brandDomain = ownBrand ? ownBrand.domain : '';
 
     const head = $('[data-app-grid-head]');
     const first = make('th', '', 'Prompt');
@@ -592,19 +743,21 @@ export function initDashboard(root) {
       tr.appendChild(th);
       for (const engine of data.engines) {
         const row = cells[`${prompt.id}:${engine.id}`];
-        const c = cellText(row, prompt.kind);
+        const c = viewCell(row, prompt.kind, state.view);
         const td = make('td', `dash__cell--${c.tone}`);
-        if (!c.open) {
+        if (!c.open || !c.day) {
           td.appendChild(make('span', 'dash__cell-result', c.result));
           if (c.days) td.appendChild(make('span', 'dash__cell-days', c.days));
         } else {
           const b = make('button', 'dash__cell-button');
           b.type = 'button';
-          b.appendChild(make('span', 'visually-hidden', `${engineLabel(engine)}, latest result: `));
+          b.appendChild(make('span', 'visually-hidden', `${engineLabel(engine)}, ${VIEW_LABELS[state.view].toLowerCase()}, latest result: `));
           b.appendChild(make('span', 'dash__cell-result', c.result));
           b.appendChild(make('span', 'dash__cell-days', c.days));
-          b.appendChild(make('span', 'visually-hidden', `. Show the answers from ${formatDay(row.latest.day)}.`));
-          b.addEventListener('click', () => openDrill(overview.brand, prompt, row.latest.day, b));
+          if (c.cited) b.appendChild(make('span', 'dash__cell-days dash__cell-cited', c.cited));
+          b.appendChild(make('span', 'visually-hidden', `. Show the answers from ${formatDay(c.day)}.`));
+          const day = c.day;
+          b.addEventListener('click', () => openDrill(overview.brand, prompt, day, b, brandDomain));
           td.appendChild(b);
         }
         tr.appendChild(td);
@@ -613,7 +766,36 @@ export function initDashboard(root) {
     }));
   }
 
-  async function openDrill(brand, prompt, day, opener) {
+  // The table's view toggle: three pressed-state buttons, the chosen one kept in the address as `view`. A change
+  // redraws the table on screen from the data already loaded.
+  function renderViewToggle() {
+    const box = $('[data-app-view]');
+    const legend = box.querySelector('legend');
+    const buttons = VIEWS.map(view => {
+      const b = make('button', 'button button--pill button--sm', VIEW_LABELS[view]);
+      b.type = 'button';
+      b.setAttribute('aria-pressed', view === state.view ? 'true' : 'false');
+      b.addEventListener('click', () => {
+        if (state.view === view) return;
+        state.view = view;
+        writeState(state);
+        closeDrill(false);
+        const grid = shownGrid;
+        if (!grid) return;
+        try {
+          renderGrid(sections.grid, grid.overview, grid.data);
+          const pressed = $('[data-app-view]').querySelector('[aria-pressed="true"]');
+          if (pressed) pressed.focus();
+        } catch (err) {
+          sectionError(sections.grid, GRID_FAILED, err);
+        }
+      });
+      return b;
+    });
+    box.replaceChildren(legend, ...buttons);
+  }
+
+  async function openDrill(brand, prompt, day, opener, brandDomain) {
     const ticket = drillGate.begin();
     drillOpener = opener;
     const title = $('[data-app-drill-title]');
@@ -641,7 +823,7 @@ export function initDashboard(root) {
       return;
     }
     try {
-      renderAnswers(answers, data);
+      renderAnswers(answers, data, brandDomain);
       drillState.textContent = '';
     } catch (err) {
       console.error(err);
@@ -650,13 +832,15 @@ export function initDashboard(root) {
     }
   }
 
-  function renderAnswers(answers, data) {
+  function renderAnswers(answers, data, brandDomain) {
     const kind = data.prompt.kind;
     const ordered = inPlanOrder(data.answers, data.engines);
     answers.replaceChildren(...data.engines.map(engine => {
       const a = ordered.find(x => x.engine === engine.id) || null;
       const item = make('div', 'dash__answer');
       item.appendChild(make('h4', 'dash__answer-title', engineLabel(engine)));
+      const mode = answerMode(a);
+      if (mode) item.appendChild(make('p', 'dash__answer-mode', mode));
       item.appendChild(make('p', '', answerResult(a, kind)));
       if (a && a.model) item.appendChild(make('p', 'dash__note', `Model: ${a.model}`));
       if (a && typeof a.answer === 'string' && a.answer) {
@@ -667,6 +851,16 @@ export function initDashboard(root) {
         item.appendChild(text);
       } else if (a && a.status === 'ok') {
         item.appendChild(make('p', 'dash__note', 'No answer text was stored for this check.'));
+      }
+      // The sources a search answer listed, as text only (domain and title), the customer's own site marked.
+      if (a && a.mode === 'search' && a.status === 'ok') {
+        const sources = sourceItems(a.citations, brandDomain);
+        item.appendChild(make('p', 'dash__note', sources.length ? 'Sources this answer listed (shown as text, not links):' : 'This answer listed no sources.'));
+        if (sources.length) {
+          const list = make('ul', 'dash__list dash__sources');
+          for (const src of sources) list.appendChild(make('li', src.own ? 'dash__source--own' : '', src.text));
+          item.appendChild(list);
+        }
       }
       if (a && Array.isArray(a.otherNames) && a.otherNames.length) {
         item.appendChild(make('p', 'dash__note', 'Other names in this answer:'));

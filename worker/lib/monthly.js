@@ -5,6 +5,9 @@ import { canRun, enginesFor, RUN_STATUSES } from './plans.js';
 import { engineById } from './engines/index.js';
 import { escapeHtml } from './report.js';
 import { sendEmail } from './resend.js';
+import {
+  C, FONT, DEFAULT_SITE_URL, siteUrl, dashboardUrl, emailHtml, textFooter, h1, h2, eyebrow, p, list, button, fallbackLink, panel, divider,
+} from './email-layout.js';
 
 export const NOTE_STATUSES = Object.freeze(['correct', 'outdated', 'incorrect']);
 export const NOTE_KINDS = Object.freeze(['readability', 'recommendation', 'description']);
@@ -82,7 +85,7 @@ export function skipReason(env, context) {
 const NOTES_SQL = 'SELECT kind, position, engine, status, text FROM team_notes WHERE brand_id = ? AND month = ? ORDER BY kind, position';
 
 // One batch: per-engine counts and the days with an answer (daily_rollups), per prompt and engine counts
-// (GROUP BY over checks), the brand's prompts, the most frequent other names, and the team's notes.
+// (GROUP BY over checks; the search share and the own-site citations beside the all-mode counts), the brand's prompts, the most frequent other names, and the team's notes.
 export async function queryReport(env, context, month) {
   const db = env.DB;
   const engines = enginesFor(env, context);
@@ -91,11 +94,16 @@ export async function queryReport(env, context, month) {
   const b = context.brand_id;
   const [rollups, days, cells, prompts, names, notes] = await db.batch([
     db.prepare(`SELECT engine, SUM(category_checks) AS category_checks, SUM(named) AS named, SUM(brand_checks) AS brand_checks,
-        SUM(recognised) AS recognised, SUM(failed) AS failed, SUM(skipped) AS skipped FROM daily_rollups
+        SUM(recognised) AS recognised, SUM(failed) AS failed, SUM(skipped) AS skipped,
+        SUM(search_category_checks) AS search_category_checks, SUM(search_named) AS search_named,
+        SUM(search_brand_checks) AS search_brand_checks, SUM(search_recognised) AS search_recognised, SUM(cited) AS cited FROM daily_rollups
       WHERE brand_id = ? AND engine IN (${inE}) AND day >= ? AND day <= ? GROUP BY engine`).bind(b, ...engines, from, to),
     db.prepare(`SELECT MIN(day) AS first, MAX(day) AS last, COUNT(DISTINCT day) AS days FROM daily_rollups
       WHERE brand_id = ? AND engine IN (${inE}) AND day >= ? AND day <= ? AND category_checks + brand_checks > 0`).bind(b, ...engines, from, to),
-    db.prepare(`SELECT prompt_id, engine, SUM(status = 'ok') AS checked, SUM(status = 'ok' AND COALESCE(named, recognised, 0) = 1) AS positive
+    db.prepare(`SELECT prompt_id, engine, SUM(status = 'ok') AS checked, SUM(status = 'ok' AND COALESCE(named, recognised, 0) = 1) AS positive,
+        SUM(status = 'ok' AND mode = 'search') AS search_checked,
+        SUM(status = 'ok' AND mode = 'search' AND COALESCE(named, recognised, 0) = 1) AS search_positive,
+        SUM(status = 'ok' AND mode = 'search' AND cited = 1) AS search_cited
       FROM checks WHERE brand_id = ? AND account_id = ? AND run_date >= ? AND run_date <= ? AND engine IN (${inE})
       GROUP BY prompt_id, engine`).bind(b, context.account_id, from, to, ...engines),
     db.prepare('SELECT id, kind, text FROM prompts WHERE brand_id = ? ORDER BY id').bind(b),
@@ -130,6 +138,10 @@ export function cellResult(kind, checked, positive) {
 // The snapshot from its query results. Pure. Returns null when the month has no answered check.
 // input: { context, engines: [id], month, rollups, days, cells, prompts, names } (as queryReport returns).
 // It is what data_json stores: { month, monthLabel, brand, period, engines, totals, rows, otherNames }.
+// Web search days (Phase 7b): each total also has searchCategoryChecks, searchNamed, searchBrandChecks,
+// searchRecognised and cited, and each cell has search { checked, positive, cited }. The built-in knowledge share is
+// the rest (rows from before 0008 have no mode and were plain). A snapshot stored before this has none of these
+// fields and renders as it did (hasModes).
 export function assembleReport(input) {
   const { context, month } = input;
   const days = input.days;
@@ -142,6 +154,8 @@ export function assembleReport(input) {
       engine: e.id, label: e.label,
       categoryChecks: r.category_checks || 0, named: r.named || 0, brandChecks: r.brand_checks || 0,
       recognised: r.recognised || 0, failed: r.failed || 0, skipped: r.skipped || 0,
+      searchCategoryChecks: r.search_category_checks || 0, searchNamed: r.search_named || 0,
+      searchBrandChecks: r.search_brand_checks || 0, searchRecognised: r.search_recognised || 0, cited: r.cited || 0,
     };
   });
   const cells = new Map(input.cells.map(c => [`${c.prompt_id}:${c.engine}`, c]));
@@ -152,7 +166,8 @@ export function assembleReport(input) {
       const c = cells.get(`${p.id}:${e.id}`);
       const checked = c ? c.checked || 0 : 0;
       const positive = c ? c.positive || 0 : 0;
-      return { engine: e.id, checked, positive, result: cellResult(p.kind, checked, positive) };
+      const search = { checked: c ? c.search_checked || 0 : 0, positive: c ? c.search_positive || 0 : 0, cited: c ? c.search_cited || 0 : 0 };
+      return { engine: e.id, checked, positive, result: cellResult(p.kind, checked, positive), search };
     }),
   }));
   return {
@@ -200,24 +215,95 @@ export async function buildReport(env, brandId, month, context) {
 
 // --- Render (step 5) ---
 //
-// The customer's email, in the style of renderReport (worker/lib/report.js): inline styles, every value through
-// escapeHtml, plain text alongside. DRAFT wording for the owner to approve (O17). Counts only, no rates.
+// The customer's email, in the shared layout (worker/lib/email-layout.js): every value through escapeHtml, a
+// plain-text part that reads on its own. DRAFT wording for the owner to approve (O17). Counts only, no rates.
+// It reads only the snapshot's counts (checked, positive) and labels, so a snapshot stored before this layout
+// renders the same way. A snapshot with the web search fields (hasModes) shows two kinds of result, labelled as on
+// the dashboard: "With live web search" (the main result) and "From built-in knowledge"; one without them (a draft
+// built before web search days), or a month with no answered search check, renders exactly as before, with the
+// disclaimer of that time (showsModes).
 
-export const MONTHLY_DISCLAIMER = 'How these results are made: each engine is asked through its API, without live web search, so its answers may differ from what the engine’s own app shows. “Named” and “recognised” are simple text checks on each answer. These are observations of what the assistants answered this month, not a guarantee of what they will answer.';
+export const MONTHLY_DISCLAIMER = 'How these results are made: on Mondays and Fridays (UTC) each assistant is asked with live web search, so its answers reflect what it finds online; on the other days it answers from its built-in knowledge. Either way, its answers may differ from what its own app shows a person. “Named” and “recognised” are simple text checks on each answer. These are observations of what the assistants answered this month, not a guarantee of what they will answer.';
+// The disclaimer of the reports built before web search days, kept for their stored drafts.
+export const MONTHLY_DISCLAIMER_PLAIN = 'How these results are made: each engine is asked through its API, without live web search, so its answers may differ from what the engine’s own app shows. “Named” and “recognised” are simple text checks on each answer. These are observations of what the assistants answered this month, not a guarantee of what they will answer.';
+export const SEARCH_LABEL = 'With live web search';
+export const PLAIN_LABEL = 'From built-in knowledge';
+export const CITED_TITLE = 'Where your site was cited';
 export const CHATGPT_NOTE = 'ChatGPT results come from OpenAI’s API, which can answer differently from the ChatGPT app.';
 export const NAMES_NOTE = 'The names the assistants gave in their answers to questions about your field, with how many answers gave each. The assistants chose these names; Legible does not.';
 export const RECOMMENDATIONS_NOTE = 'These are the Legible team’s suggestions. They are not a prediction of what changing them would do.';
-export const DEFAULT_SITE_URL = 'https://legibletechnologies.com';
-// The sign-in page the email points at: SITE_URL (one per environment in wrangler.jsonc) plus /login. The queue
-// consumer has no request to take an origin from, so it is a var.
-export const loginUrl = env => `${String((env && env.SITE_URL) || DEFAULT_SITE_URL).replace(/\/+$/, '')}/login`;
-export const MONTHLY_FOOT = 'Legible Technologies. You receive this summary once a month as part of your Legible plan. Questions: contact@legibletechnologies.com';
+export { DEFAULT_SITE_URL };
+// The sign-in page: SITE_URL (one per environment in wrangler.jsonc) plus /login. The queue consumer has no
+// request to take an origin from, so it is a var. The report links the dashboard (SITE_URL + /dashboard), which
+// sends a signed-out reader to this page.
+export const loginUrl = env => `${siteUrl(env)}/login`;
+export const MONTHLY_TITLE = 'Your monthly AI visibility summary';
+export const MONTHLY_FOOT = 'You receive this summary once a month as part of your Legible plan.';
+export const DASHBOARD_LINE = 'Your dashboard shows these results day by day.';
 export const monthlySubject = data => `Your Legible monthly summary: ${data.monthLabel}, ${data.brand.name}`;
+// At most this many dots in a row; above it the row is drawn to scale and says so.
+export const DOT_CAP = 20;
 
-// The visibility summary: templated sentences from the counts.
+// Whether a snapshot has the web search fields (built after web search days began).
+export const hasModes = data => Array.isArray(data.totals) && data.totals.some(t => t && typeof t.searchCategoryChecks === 'number');
+// Whether the report shows the two kinds of result: the snapshot has the fields and the month has at least one
+// answered live web search check. A month with none (SEARCH_DAYS empty, or before web search days began) renders as
+// before, with the disclaimer that says so, since the two-mode copy would not be true of it.
+export const showsModes = data => hasModes(data)
+  && data.totals.some(t => (Number(t.searchCategoryChecks) || 0) + (Number(t.searchBrandChecks) || 0) > 0);
+
+// A totals row split by mode: the search share as counted, the built-in knowledge share the rest.
+export function modeTotals(t) {
+  const n = v => Number(v) || 0;
+  const search = { categoryChecks: n(t.searchCategoryChecks), named: n(t.searchNamed), brandChecks: n(t.searchBrandChecks), recognised: n(t.searchRecognised) };
+  return {
+    search,
+    plain: {
+      categoryChecks: Math.max(0, n(t.categoryChecks) - search.categoryChecks), named: Math.max(0, n(t.named) - search.named),
+      brandChecks: Math.max(0, n(t.brandChecks) - search.brandChecks), recognised: Math.max(0, n(t.recognised) - search.recognised),
+    },
+    cited: n(t.cited),
+    searchAnswers: search.categoryChecks + search.brandChecks,
+  };
+}
+
+// A cell's two shares: { search: { checked, positive, cited }, plain: { checked, positive } }.
+export function cellModes(c) {
+  const s = c.search || { checked: 0, positive: 0, cited: 0 };
+  return {
+    search: { checked: s.checked || 0, positive: s.positive || 0, cited: s.cited || 0 },
+    plain: { checked: Math.max(0, (c.checked || 0) - (s.checked || 0)), positive: Math.max(0, (c.positive || 0) - (s.positive || 0)) },
+  };
+}
+
+export const citedLine = m => (m.searchAnswers
+  ? `Your site cited as a source in ${m.cited} of ${plural(m.searchAnswers, 'search answer', 'search answers')}`
+  : 'Your site cited as a source: no search answers this month');
+
+// The prompts and engines whose search answers cited the customer's own site this month, with counts, in table
+// order: [{ prompt, cells: [{ engine, label, cited, checked }] }]. Empty when there are none (or no web search data).
+export function citedRows(data) {
+  if (!showsModes(data)) return [];
+  return data.rows.map(row => ({
+    prompt: row.prompt,
+    cells: row.cells.map((c, k) => ({ engine: c.engine, label: data.engines[k].label, ...cellModes(c).search }))
+      .filter(c => c.cited > 0).map(c => ({ engine: c.engine, label: c.label, cited: c.cited, checked: c.checked })),
+  })).filter(r => r.cells.length);
+}
+
+// The visibility summary: templated sentences from the counts (the text part's "At a glance").
 export function summaryLines(data) {
   const p = data.period;
   const lines = [`This summary covers ${data.brand.name} for ${data.monthLabel}: checks ran on ${plural(p.days, 'day', 'days')}, from ${dayLabel(p.first)} to ${dayLabel(p.last)} (UTC).`];
+  if (showsModes(data)) {
+    const of = (n, m, verb, obj, what) => (m ? `${verb} ${obj} in ${n} of ${plural(m, 'check', 'checks')} of ${what}` : `no checks of ${what}`);
+    for (const t of data.totals) {
+      const m = modeTotals(t);
+      const both = x => `${of(x.named, x.categoryChecks, 'named', data.brand.name, 'questions about your field')}; ${of(x.recognised, x.brandChecks, 'recognised', 'it', 'questions about the brand itself')}`;
+      lines.push(`${t.label}, ${SEARCH_LABEL.toLowerCase()}: ${both(m.search)}. ${PLAIN_LABEL}: ${both(m.plain)}. ${citedLine(m)}.${notCounted(t)}`);
+    }
+    return lines;
+  }
   for (const t of data.totals) {
     const field = t.categoryChecks
       ? `named ${data.brand.name} in ${t.named} of ${plural(t.categoryChecks, 'check', 'checks')} of questions about your field`
@@ -225,75 +311,233 @@ export function summaryLines(data) {
     const brand = t.brandChecks
       ? `recognised it in ${t.recognised} of ${plural(t.brandChecks, 'check', 'checks')} of questions about the brand itself`
       : 'had no checks of questions about the brand itself';
-    const missed = [];
-    if (t.failed) missed.push(plural(t.failed, 'failed check', 'failed checks'));
-    if (t.skipped) missed.push(plural(t.skipped, 'skipped check', 'skipped checks'));
-    lines.push(`${t.label} ${field}, and ${brand}.${missed.length ? ` Not counted: ${missed.join(' and ')}.` : ''}`);
+    lines.push(`${t.label} ${field}, and ${brand}.${notCounted(t)}`);
   }
   return lines;
 }
 
-export function renderMonthly(data, siteLogin = loginUrl()) {
+function notCounted(t) {
+  const missed = [];
+  if (t.failed) missed.push(plural(t.failed, 'failed check', 'failed checks'));
+  if (t.skipped) missed.push(plural(t.skipped, 'skipped check', 'skipped checks'));
+  return missed.length ? ` Not counted: ${missed.join(' and ')}.` : '';
+}
+
+// The filled and empty dots for "n of m": one dot per check up to DOT_CAP; above it, DOT_CAP dots to scale,
+// never showing none when n > 0 or all when n < m.
+export function dotCounts(n, m) {
+  if (!(m > 0)) return { filled: 0, empty: 0, scaled: false };
+  if (m <= DOT_CAP) return { filled: n, empty: m - n, scaled: false };
+  let filled = Math.round((n / m) * DOT_CAP);
+  if (n > 0 && filled === 0) filled = 1;
+  if (n < m && filled === DOT_CAP) filled = DOT_CAP - 1;
+  return { filled, empty: DOT_CAP - filled, scaled: true };
+}
+
+// One cell of the results table as a mark, a word and the day counts. The words are cellResult's.
+export function cellMark(kind, checked, positive) {
+  const brand = kind === 'brand';
+  if (!checked) return { mark: '–', word: 'No answer this month', days: '', level: 'none' };
+  const days = `${positive} of ${plural(checked, 'day', 'days')}`;
+  if (positive === checked) return { mark: '✓', word: brand ? 'Recognised' : 'Named', days, level: 'all' };
+  if (positive) return { mark: '◐', word: brand ? 'Recognised on some days' : 'Named on some days', days, level: 'some' };
+  return { mark: '✗', word: brand ? 'Not recognised' : 'Not named', days, level: 'no' };
+}
+const cellText = (kind, c) => {
+  const m = cellMark(kind, c.checked, c.positive);
+  return `${m.mark} ${m.word}${m.days ? ` (${m.days})` : ''}${c.review ? `; Legible team review: ${c.review}` : ''}`;
+};
+export const LEGEND = '✓ on every day it was checked · ◐ on some days · ✗ on none of them · – no answer this month. Day counts are in brackets.';
+export const LEGEND_MODES = `✓ on every day it was checked · ◐ on some days · ✗ on none of them · – no answer this month. The large mark is the result ${SEARCH_LABEL.toLowerCase()} (Mondays and Fridays); the line beneath it is the result ${PLAIN_LABEL.toLowerCase()} (the other days).`;
+
+// A cell with web search data, as text: the search result first, then built-in knowledge.
+function modeCellText(kind, c) {
+  const { search, plain } = cellModes(c);
+  const sm = cellMark(kind, search.checked, search.positive);
+  const pm = cellMark(kind, plain.checked, plain.positive);
+  const part = (m, none) => (m.level === 'none' ? `– ${none}` : `${m.mark} ${m.word} (${m.days})`);
+  const cited = search.cited ? `, your site cited on ${plural(search.cited, 'day', 'days')}` : '';
+  return `${SEARCH_LABEL.toLowerCase()} ${part(sm, 'No web search answer')}${cited}; ${PLAIN_LABEL.toLowerCase()} ${part(pm, 'No built-in answer')}${c.review ? `; Legible team review: ${c.review}` : ''}`;
+}
+
+// A cell with web search data, as HTML: the search result as the main mark and word, its day count and own-site
+// citations, then the built-in knowledge result beneath in smaller text. Shaded when search named or recognised
+// the brand on every day it was checked.
+function modeCell(kind, c, last, label) {
+  const S = 'font-family:' + FONT;
+  const cellStyle = `padding:12px 10px;border-top:1px solid ${C.line};${S};font-size:14px;line-height:20px;vertical-align:top;text-align:left`;
+  const { search, plain } = cellModes(c);
+  const sm = cellMark(kind, search.checked, search.positive);
+  const pm = cellMark(kind, plain.checked, plain.positive);
+  const pos = sm.level === 'all';
+  const quiet = l => l === 'no' || l === 'none';
+  const word = search.checked ? sm.word : 'No web search answer';
+  const small = (inner, extra = '') => `<br><span class="em-muted" style="font-size:13px;line-height:18px;color:${C.muted}${extra}">${inner}</span>`;
+  return `<td class="rt-c em-line${pos ? ' em-pos' : ''}${last ? ' rt-last' : ''}"${pos ? ` bgcolor="${C.positive}"` : ''} style="${cellStyle}${pos ? `;background-color:${C.positive}` : ''}">`
+    + `<span class="rt-lbl em-muted" style="display:none;mso-hide:all;max-height:0;overflow:hidden;font-weight:600;color:${C.muted}">${escapeHtml(label)}: </span>`
+    + `<span class="em-${quiet(sm.level) ? 'muted' : 'mark'}" style="font-weight:700;color:${quiet(sm.level) ? C.muted : C.blue700}">${escapeHtml(sm.mark)}</span> `
+    + `<span class="em-text" style="font-weight:600;color:${C.charcoal}">${escapeHtml(word)}</span>`
+    + (search.checked ? small(escapeHtml(sm.days)) : '')
+    + (search.cited ? small(escapeHtml(`Your site cited on ${plural(search.cited, 'day', 'days')}`)) : '')
+    + `<br><span class="em-muted em-line" style="display:inline-block;margin-top:6px;padding-top:4px;border-top:1px dotted ${C.line};font-size:12px;line-height:17px;color:${C.muted}">${escapeHtml(`Built-in: ${pm.mark} ${plain.checked ? pm.days : 'no answer'}`)}</span>`
+    + (c.review ? small(`Team review: ${escapeHtml(c.review)}`) : '')
+    + '</td>';
+}
+const KIND_LABEL = { brand: 'About your brand', category: 'About your field' };
+
+export function renderMonthly(data, dashboard = dashboardUrl()) {
+  const b = data.brand.name;
+  const S = 'font-family:' + FONT;
+  const heading = `${b}${data.brand.domain ? ` (${data.brand.domain})` : ''}, ${data.monthLabel}`;
+  const period = `Checks ran on ${plural(data.period.days, 'day', 'days')}, from ${dayLabel(data.period.first)} to ${dayLabel(data.period.last)} (UTC).`;
+  const hasChatGpt = data.engines.some(e => e.id === 'openai');
   const html = [];
-  const text = [];
-  const h2 = t => { html.push(`<h2 style="font-size:16px;margin:20px 0 6px">${escapeHtml(t)}</h2>`); text.push('', t.toUpperCase()); };
-  const para = s => { html.push(`<p style="margin:0 0 8px">${escapeHtml(s)}</p>`); text.push(s); };
-  const note = s => { html.push(`<p style="margin:0 0 8px;color:#555;font-size:13px">${escapeHtml(s)}</p>`); text.push(s); };
-  const list = (items, ordered) => {
-    const tag = ordered ? 'ol' : 'ul';
-    html.push(`<${tag} style="margin:0 0 8px;padding-left:20px">${items.map(i => `<li>${escapeHtml(i)}</li>`).join('')}</${tag}>`);
-    text.push(...items.map((i, n) => (ordered ? `${n + 1}. ${i}` : `- ${i}`)));
+  const text = [MONTHLY_TITLE, heading, ''];
+
+  // Header.
+  html.push(eyebrow(`Monthly summary · ${data.monthLabel}`), h1(MONTHLY_TITLE),
+    p(heading, { strong: true, margin: '0 0 4px' }), p(period, { muted: true, small: true, margin: '0 0 8px' }));
+
+  // At a glance: one card per assistant, in plan order.
+  html.push(h2('At a glance'));
+  text.push('AT A GLANCE', ...summaryLines(data));
+  let scaled = false;
+  const dots = (n, m) => {
+    const d = dotCounts(n, m);
+    scaled = scaled || d.scaled;
+    if (!d.filled && !d.empty) return '';
+    return `<p aria-hidden="true" style="margin:6px 0 0;${S};font-size:13px;line-height:14px;letter-spacing:2px;mso-line-height-rule:exactly"><span class="em-mark" style="color:${C.blue}">${'●'.repeat(d.filled)}</span><span style="color:${C.emptyDot}">${'○'.repeat(d.empty)}</span></p>`;
   };
-  const cell = 'style="border:1px solid #ccc;padding:6px;text-align:left;vertical-align:top"';
+  const half = (label, count, n, m, side) => `<td class="em-col${side ? ' em-col-gap' : ''}" valign="top" width="50%" style="width:50%;${side ? 'padding-left:10px' : 'padding-right:10px'}">
+<p class="em-muted" style="margin:0 0 4px;${S};font-size:13px;line-height:18px;color:${C.muted}">${escapeHtml(label)}</p>
+<p class="em-text" style="margin:0;${S};font-size:16px;line-height:22px;font-weight:700;color:${C.charcoal}">${escapeHtml(count)}</p>${dots(n, m)}</td>`;
+  const modes = showsModes(data);
+  const small = (inner, margin = '4px 0 0') => `<p class="em-muted" style="margin:${margin};${S};font-size:13px;line-height:18px;color:${C.muted}">${escapeHtml(inner)}</p>`;
+  // With web search data: in each half, the live web search result in bold with its dots, then the built-in
+  // knowledge result beneath it in smaller text; under both, how many search answers cited the customer's site.
+  const modeHalf = (label, verb, s, pl, side) => `<td class="em-col${side ? ' em-col-gap' : ''}" valign="top" width="50%" style="width:50%;${side ? 'padding-left:10px' : 'padding-right:10px'}">
+<p class="em-muted" style="margin:0 0 6px;${S};font-size:13px;line-height:18px;color:${C.muted}">${escapeHtml(label)}</p>
+<p class="em-text" style="margin:0 0 2px;${S};font-size:13px;line-height:18px;font-weight:600;color:${C.charcoal}">${escapeHtml(SEARCH_LABEL)}</p><p class="em-text" style="margin:0;${S};font-size:16px;line-height:22px;font-weight:700;color:${C.charcoal}">${escapeHtml(s.m ? `${verb} in ${s.n} of ${plural(s.m, 'check', 'checks')}` : 'No checks this month')}</p>${dots(s.n, s.m)}
+${small(`${PLAIN_LABEL}: ${pl.m ? `${verb.toLowerCase()} in ${pl.n} of ${plural(pl.m, 'check', 'checks')}` : 'no checks this month'}`, '8px 0 0')}</td>`;
+  for (const t of data.totals) {
+    if (modes) {
+      const m = modeTotals(t);
+      const missed = notCounted(t).trim();
+      html.push(`<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" class="em-tint em-line" bgcolor="${C.tint}" style="background-color:${C.tint};border:1px solid ${C.line};border-radius:10px;margin:0 0 12px"><tr><td style="padding:16px 18px">
+<p class="em-text" style="margin:0 0 12px;${S};font-size:17px;line-height:22px;font-weight:700;color:${C.charcoal}">${escapeHtml(t.label)}</p>
+<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0"><tr>
+${modeHalf('Questions about your field', 'Named', { n: m.search.named, m: m.search.categoryChecks }, { n: m.plain.named, m: m.plain.categoryChecks }, false)}
+${modeHalf(`Questions about ${b}`, 'Recognised', { n: m.search.recognised, m: m.search.brandChecks }, { n: m.plain.recognised, m: m.plain.brandChecks }, true)}
+</tr></table>
+<p class="em-text em-line" style="margin:12px 0 0;padding-top:10px;border-top:1px solid ${C.line};${S};font-size:14px;line-height:20px;font-weight:600;color:${C.charcoal}">${escapeHtml(citedLine(m))}</p>${missed ? small(missed, '8px 0 0') : ''}
+</td></tr></table>`);
+      continue;
+    }
+    const named = t.categoryChecks ? `Named in ${t.named} of ${plural(t.categoryChecks, 'check', 'checks')}` : 'No checks this month';
+    const recognised = t.brandChecks ? `Recognised in ${t.recognised} of ${plural(t.brandChecks, 'check', 'checks')}` : 'No checks this month';
+    const missed = notCounted(t).trim();
+    html.push(`<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" class="em-tint em-line" bgcolor="${C.tint}" style="background-color:${C.tint};border:1px solid ${C.line};border-radius:10px;margin:0 0 12px"><tr><td style="padding:16px 18px">
+<p class="em-text" style="margin:0 0 12px;${S};font-size:17px;line-height:22px;font-weight:700;color:${C.charcoal}">${escapeHtml(t.label)}</p>
+<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0"><tr>
+${half('Questions about your field', named, t.named, t.categoryChecks, false)}
+${half(`Questions about ${b}`, recognised, t.recognised, t.brandChecks, true)}
+</tr></table>${missed ? `<p class="em-muted" style="margin:12px 0 0;${S};font-size:13px;line-height:18px;color:${C.muted}">${escapeHtml(missed)}</p>` : ''}
+</td></tr></table>`);
+  }
+  const dotWhat = modes ? 'live web search check' : 'check';
+  html.push(p(scaled
+    ? `Each filled dot is a ${dotWhat} whose answer named or recognised ${b}. Rows with more than ${DOT_CAP} checks are drawn to scale; the counts above are exact.`
+    : `Each filled dot is a ${dotWhat} whose answer named or recognised ${b}; each empty dot is one that did not.`, { muted: true, small: true }));
 
-  h2('Visibility summary');
-  for (const line of summaryLines(data)) para(line);
-
-  h2('Per-assistant answers');
-  html.push('<table style="border-collapse:collapse;font-size:14px;margin:0 0 8px">');
-  html.push(`<thead><tr><th ${cell}>Prompt</th>${data.engines.map(e => `<th ${cell}>${escapeHtml(e.label)}</th>`).join('')}</tr></thead><tbody>`);
-  data.rows.forEach((row, i) => {
-    const kind = row.prompt.kind === 'brand' ? 'question about the brand itself' : 'question about your field';
-    const cells = row.cells.map(c => (c.review ? `${c.result}; Legible team review: ${c.review}` : c.result));
-    html.push(`<tr><th ${cell}>${escapeHtml(row.prompt.text)}<br><span style="font-weight:normal;color:#555;font-size:12px">${escapeHtml(kind)}</span></th>${cells.map(c => `<td ${cell}>${escapeHtml(c)}</td>`).join('')}</tr>`);
-    text.push(`Prompt ${i + 1} (${kind}): ${row.prompt.text}`);
-    row.cells.forEach((c, k) => text.push(`  ${data.engines[k].label}: ${cells[k]}`));
+  // Question by question: prompts as rows, assistants as columns; stacked on narrow screens.
+  html.push(h2('Question by question'));
+  text.push('', 'QUESTION BY QUESTION');
+  const cellStyle = `padding:12px 10px;border-top:1px solid ${C.line};${S};font-size:14px;line-height:20px;vertical-align:top;text-align:left`;
+  const head = `<tr class="rt-head"><th class="em-tint em-text em-line" bgcolor="${C.tint}" style="${cellStyle};border-top:0;background-color:${C.tint};font-size:13px;font-weight:700;color:${C.charcoal};width:34%">Question</th>${data.engines.map(e => `<th class="em-tint em-text em-line" bgcolor="${C.tint}" style="${cellStyle};border-top:0;background-color:${C.tint};font-size:13px;font-weight:700;color:${C.charcoal}">${escapeHtml(e.label)}</th>`).join('')}</tr>`;
+  const body = data.rows.map((row, i) => {
+    const kind = row.prompt.kind === 'brand' ? 'brand' : 'category';
+    text.push(`Question ${i + 1}, ${KIND_LABEL[kind].toLowerCase()}: ${row.prompt.text}`);
+    const cells = row.cells.map((c, k) => {
+      if (modes) {
+        text.push(`  ${data.engines[k].label}: ${modeCellText(kind, c)}`);
+        return modeCell(kind, c, k === row.cells.length - 1, data.engines[k].label);
+      }
+      const m = cellMark(kind, c.checked, c.positive);
+      text.push(`  ${data.engines[k].label}: ${cellText(kind, c)}`);
+      const pos = m.level === 'all';
+      const last = k === row.cells.length - 1 ? ' rt-last' : '';
+      return `<td class="rt-c em-line${pos ? ' em-pos' : ''}${last}"${pos ? ` bgcolor="${C.positive}"` : ''} style="${cellStyle}${pos ? `;background-color:${C.positive}` : ''}">`
+        + `<span class="rt-lbl em-muted" style="display:none;mso-hide:all;max-height:0;overflow:hidden;font-weight:600;color:${C.muted}">${escapeHtml(data.engines[k].label)}: </span>`
+        + `<span class="em-${m.level === 'no' || m.level === 'none' ? 'muted' : 'mark'}" style="font-weight:700;color:${m.level === 'no' || m.level === 'none' ? C.muted : C.blue700}">${escapeHtml(m.mark)}</span> `
+        + `<span class="em-text" style="font-weight:600;color:${C.charcoal}">${escapeHtml(m.word)}</span>`
+        + (m.days ? `<br><span class="em-muted" style="font-size:13px;color:${C.muted}">${escapeHtml(m.days)}</span>` : '')
+        + (c.review ? `<br><span class="em-muted" style="font-size:13px;color:${C.muted}">Team review: ${escapeHtml(c.review)}</span>` : '')
+        + '</td>';
+    });
+    return `<tr><td class="rt-q em-line" style="${cellStyle}"><span class="em-text" style="font-weight:600;color:${C.charcoal}">${escapeHtml(row.prompt.text)}</span><br><span class="em-muted" style="font-size:13px;color:${C.muted}">${escapeHtml(KIND_LABEL[kind])}</span></td>${cells.join('')}</tr>`;
   });
-  html.push('</tbody></table>');
-  if (data.engines.some(e => e.id === 'openai')) note(CHATGPT_NOTE);
+  html.push(`<table role="presentation" class="rt em-line" width="100%" cellspacing="0" cellpadding="0" border="0" style="border:1px solid ${C.line};border-radius:10px;border-collapse:separate;margin:0 0 10px">${head}${body.join('')}</table>`);
+  const legend = modes ? LEGEND_MODES : LEGEND;
+  html.push(p(`Key: ${legend}`, { muted: true, small: true }));
+  text.push(`Key: ${legend}`);
+
   if (data.notes.descriptions.length) {
-    para(`The Legible team’s review of how each assistant describes ${data.brand.name}:`);
-    list(data.notes.descriptions.map(d => `${d.label}: ${d.review}. ${d.text}`), false);
+    const intro = `The Legible team read how each assistant describes ${b}:`;
+    html.push(p(intro, { margin: '18px 0 10px' }), list(data.notes.descriptions.map(d => `${d.label}: ${d.review}. ${d.text}`)));
+    text.push('', intro, ...data.notes.descriptions.map(d => `- ${d.label}: ${d.review}. ${d.text}`));
   }
 
-  h2('Other names the assistants gave');
-  note(NAMES_NOTE);
-  if (data.otherNames.length) {
-    list(data.otherNames.map(n => `${n.name}${n.tracked ? ' (a competitor you listed)' : ''}: in ${plural(n.count, 'answer', 'answers')}`), false);
-  } else para('No other names were given this month.');
+  // Where the customer's own site was cited: only when some search answer cited it.
+  const cited = citedRows(data);
+  if (cited.length) {
+    const note = `How many of each assistant’s live web search answers listed a page of ${data.brand.domain || 'your website'} among their sources, question by question.`;
+    html.push(h2(CITED_TITLE), p(note, { muted: true, small: true }));
+    text.push('', CITED_TITLE.toUpperCase(), note);
+    const rows = cited.map(r => `<tr><td class="em-line" style="padding:10px 0;border-top:1px solid ${C.line};${S};font-size:15px;line-height:21px"><span class="em-text" style="font-weight:600;color:${C.charcoal}">${escapeHtml(r.prompt.text)}</span>${r.cells.map(c => `<br><span class="em-muted" style="font-size:14px;color:${C.muted}">${escapeHtml(`${c.label}: in ${c.cited} of ${plural(c.checked, 'search answer', 'search answers')}`)}</span>`).join('')}</td></tr>`).join('');
+    html.push(`<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin:0 0 8px">${rows}</table>`);
+    for (const r of cited) text.push(`- ${r.prompt.text}`, ...r.cells.map(c => `  ${c.label}: in ${c.cited} of ${plural(c.checked, 'search answer', 'search answers')}`));
+  }
 
+  // Other names.
+  html.push(h2('Other names the assistants gave'), p(NAMES_NOTE, { muted: true, small: true }));
+  text.push('', 'OTHER NAMES THE ASSISTANTS GAVE', NAMES_NOTE);
+  if (data.otherNames.length) {
+    const rows = data.otherNames.map(n => `<tr><td class="em-line" style="padding:9px 0;border-top:1px solid ${C.line};${S};font-size:15px;line-height:21px"><span class="em-text" style="color:${C.charcoal}">${escapeHtml(n.name)}</span>${n.tracked ? `<br><span class="em-muted" style="font-size:13px;color:${C.muted}">A competitor you listed</span>` : ''}</td><td class="em-line em-muted" align="right" valign="top" style="padding:9px 0 9px 12px;border-top:1px solid ${C.line};${S};font-size:14px;line-height:21px;white-space:nowrap;color:${C.muted}">${escapeHtml(`in ${plural(n.count, 'answer', 'answers')}`)}</td></tr>`).join('');
+    html.push(`<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin:0 0 8px">${rows}</table>`);
+    text.push(...data.otherNames.map(n => `- ${n.name}${n.tracked ? ' (a competitor you listed)' : ''}: in ${plural(n.count, 'answer', 'answers')}`));
+  } else {
+    html.push(p('No other names were given this month.'));
+    text.push('No other names were given this month.');
+  }
+
+  // The team's sections, when there are any.
   if (data.notes.readability.length) {
-    h2('Site readability findings');
-    list(data.notes.readability, false);
+    html.push(h2('Site readability findings'), list(data.notes.readability, true));
+    text.push('', 'SITE READABILITY FINDINGS', ...data.notes.readability.map((t, n) => `${n + 1}. ${t}`));
   }
   if (data.notes.recommendations.length) {
-    h2('Prioritised recommendations');
-    list(data.notes.recommendations, true);
-    note(RECOMMENDATIONS_NOTE);
+    html.push(h2('Prioritised recommendations'), list(data.notes.recommendations, true), p(RECOMMENDATIONS_NOTE, { muted: true, small: true }));
+    text.push('', 'PRIORITISED RECOMMENDATIONS', ...data.notes.recommendations.map((t, n) => `${n + 1}. ${t}`), RECOMMENDATIONS_NOTE);
   }
 
-  const heading = `${data.brand.name}${data.brand.domain ? ` (${data.brand.domain})` : ''}, ${data.monthLabel}`;
-  const dashboard = 'Your dashboard shows the results day by day. Sign in at';
-  const out = [
-    '<div style="font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:1.5;color:#111;max-width:640px">',
-    `<p style="padding:10px 12px;background:#f3f4f6;border-radius:6px"><strong>${escapeHtml(MONTHLY_DISCLAIMER)}</strong></p>`,
-    `<p>Your Legible monthly summary: ${escapeHtml(heading)}</p>`,
-    ...html,
-    `<p style="margin-top:24px">${escapeHtml(dashboard)} <a href="${escapeHtml(siteLogin)}">${escapeHtml(siteLogin)}</a></p>`,
-    `<p style="color:#555;font-size:13px">${escapeHtml(MONTHLY_FOOT)}</p>`,
-    '</div>',
-  ].join('\n');
-  const plain = [MONTHLY_DISCLAIMER, '', `Your Legible monthly summary: ${heading}`, ...text, '', `${dashboard} ${siteLogin}`, '', MONTHLY_FOOT].join('\n');
+  // The dashboard.
+  html.push(divider(), p(DASHBOARD_LINE, { margin: '24px 0 6px' }), button(dashboard, 'Open your dashboard'), fallbackLink(dashboard, 'Or open this address:'));
+  text.push('', 'OPEN YOUR DASHBOARD', DASHBOARD_LINE, dashboard);
+
+  // How these results are made: quiet, near the end.
+  const disclaimer = modes ? MONTHLY_DISCLAIMER : MONTHLY_DISCLAIMER_PLAIN;
+  const split = disclaimer.indexOf(': ');
+  const how = disclaimer.slice(0, split);
+  const rest = disclaimer.slice(split + 2).replace(/^./, ch => ch.toUpperCase());
+  html.push(panel(`<p class="em-text" style="margin:0 0 6px;${S};font-size:14px;line-height:20px;font-weight:700;color:${C.charcoal}">${escapeHtml(how)}</p>`
+    + p(rest, { muted: true, small: true, margin: hasChatGpt ? '0 0 8px' : '0' })
+    + (hasChatGpt ? p(CHATGPT_NOTE, { muted: true, small: true, margin: '0' }) : '')));
+  text.push('', 'HOW THESE RESULTS ARE MADE', disclaimer, ...(hasChatGpt ? [CHATGPT_NOTE] : []));
+
+  const engines = data.engines.map(e => e.label);
+  const preheader = `${b}, ${data.monthLabel}: how ${engines.length > 1 ? `${engines.slice(0, -1).join(', ')} and ${engines.at(-1)}` : engines[0]} answered this month.`;
+  const out = emailHtml({ title: `${MONTHLY_TITLE}: ${heading}`, preheader, tag: data.monthLabel, body: html.join('\n'), why: MONTHLY_FOOT, dashboard });
+  const plain = [...text, '', ...textFooter({ why: MONTHLY_FOOT, dashboard })].join('\n');
   return { subject: monthlySubject(data), html: out, text: plain };
 }
 
@@ -399,7 +643,7 @@ export async function handleReportMessage(env, body, deps = {}) {
   }
   const built = await buildReport(env, brandId, month, context);
   if (built.skip) return built.skip;
-  const mail = renderMonthly(built.data, loginUrl(env));
+  const mail = renderMonthly(built.data, dashboardUrl(env));
   const id = await storeDraft(env, context, month, built.snapshot, mail, now);
   if (!id) return 'duplicate';
   if (sendMode(env) !== 'auto') return 'draft';
@@ -509,7 +753,7 @@ function renderStored(env, row, notes) {
   let snapshot;
   try { snapshot = JSON.parse(row.data_json); } catch { snapshot = null; }
   if (!snapshot || typeof snapshot !== 'object') return null;
-  return renderMonthly(withNotes(snapshot, notes), loginUrl(env));
+  return renderMonthly(withNotes(snapshot, notes), dashboardUrl(env));
 }
 
 const failedBody = (id, row) => ({ status: 409, body: { ok: false, error: 'report_failed', id, reason: row.error ?? null } });

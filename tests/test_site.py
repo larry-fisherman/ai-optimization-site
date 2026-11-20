@@ -806,7 +806,12 @@ class Dashboard(unittest.TestCase):
         src = read('dashboard.html')
         self.assertIn('ChatGPT results come from OpenAI’s API, which can answer differently from the ChatGPT app.', src)
         foot = re.search(r'<div class="dash__foot">(.*?)</div>', src, re.S).group(1)
-        self.assertIn('without live web search', foot)
+        # Both kinds of result, with the labels the dashboard uses (Phase 7b), and what "cited" means.
+        self.assertIn('“With live web search”', foot)
+        self.assertIn('“From built-in knowledge”', foot)
+        self.assertIn('Mondays and Fridays', foot)
+        self.assertIn('“Your site cited as a source”', foot)
+        self.assertNotIn('without live web search', foot)
         self.assertIn('simple text checks', foot)
         self.assertIn('href="/methodology#plans"', foot)
         self.assertIn('email Legible at <a href="mailto:contact@legibletechnologies.com">', src)
@@ -828,7 +833,7 @@ class Dashboard(unittest.TestCase):
                 self.assertNotIn(word, login)
         # Outside the holder, no app file's code reads the sign-in fragment or the whole address. This keeps the #t=
         # token out of every file but token.js: the only part of the address another file may read is the query
-        # string, in views.js only (the dashboard's brand and range; see test_dashboard_address_holds_only_brand_and_range).
+        # string, in views.js only (the dashboard's brand, range and view; see test_dashboard_address_holds_only_brand_range_and_view).
         for name, src in self.app_sources():
             if name.endswith('token.js'):
                 continue
@@ -942,19 +947,19 @@ class Dashboard(unittest.TestCase):
         self.assertIn("""document.querySelector('[data-app="login"]')""", token)
         self.assertLess(token.index('history.replaceState'), token.index('held.token ='))
 
-    def test_dashboard_address_holds_only_brand_and_range(self):
-        # The dashboard keeps its view in the query string so a reload keeps it. Only two keys, brand and range,
-        # are ever read or written there; the address is read once, through URLSearchParams, and written only with
+    def test_dashboard_address_holds_only_brand_range_and_view(self):
+        # The dashboard keeps its view in the query string so a reload keeps it. Only three keys, brand, range and
+        # view (the prompt table's search, plain or all), are ever read or written there; the address is read once, through URLSearchParams, and written only with
         # history.replaceState (no new history entry, no navigation, no page reload carrying a query).
         views = self.code_only(read('js/app/views.js'))
         self.assertEqual(views.count('location.search'), 1)
         self.assertEqual(views.count('new URLSearchParams(window.location.search)'), 1)
-        # The parsed address goes straight into stateFromParams, which reads exactly brand and range from it.
+        # The parsed address goes straight into stateFromParams, which reads exactly brand, range and view from it.
         self.assertIn('stateFromParams(new URLSearchParams(window.location.search))', views)
         body = re.search(r'export function stateFromParams\(params\) \{\n(.*?)\n\}', views, re.S).group(1)
-        self.assertEqual(re.findall(r'\bparams\b[^\s;]*', body), ["params.get('brand')", "params.get('range')"])
+        self.assertEqual(re.findall(r'\bparams\b[^\s;]*', body), ["params.get('brand')", "params.get('range')", "params.get('view')"])
         # The query string is never copied in bulk: no spread of a URLSearchParams and no Object.fromEntries in any
-        # app file, so no key other than brand and range can be passed on (to the API or anywhere else).
+        # app file, so no key other than brand, range and view can be passed on (to the API or anywhere else).
         for name, src in self.app_sources():
             code = self.code_only(src)
             with self.subTest(file=name):
@@ -962,7 +967,7 @@ class Dashboard(unittest.TestCase):
                 self.assertNotRegex(code, r'\.\.\.\s*(?:new\s+URLSearchParams|params\b|query\b)')
         keys = re.findall(r"\.(?:get|set|has|delete|append)\(\s*'([^']*)'", views)
         self.assertTrue(keys)
-        self.assertEqual(set(keys), {'brand', 'range'})
+        self.assertEqual(set(keys), {'brand', 'range', 'view'})
         # every get/set/has/delete/append call in views.js names its key literally, so the list above is complete
         self.assertEqual(re.findall(r"\.(?:get|set|has|delete|append)\(\s*(?!')\S", views), [])
         self.assertEqual(views.count('history.replaceState('), 1)

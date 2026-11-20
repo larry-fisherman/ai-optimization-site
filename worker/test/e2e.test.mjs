@@ -33,8 +33,8 @@ const env = {
   ADMIN_API_TOKEN: 'fake-admin-token',
   TRACKING_ENABLED: 'true',
   DAILY_CHECK_CAP: '60',
-  COST_CAP_USD_STARTER: '15', COST_CAP_USD_GROWTH: '45', COST_CAP_USD_PRO: '110',
-  DAILY_SPEND_CAP_USD: '1',
+  COST_CAP_USD_STARTER: '30', COST_CAP_USD_GROWTH: '80', COST_CAP_USD_PRO: '180',
+  DAILY_SPEND_CAP_USD: '3',
   RAW_RETENTION_DAYS: '90', ROLLUP_RETENTION_DAYS: '730', CANCELLED_RETENTION_DAYS: '30',
   OWNER_NOTIFY_EMAIL: 'owner@legible.test', RESEND_API_KEY: 'fake-resend-key',
   SESSION_SECRET: 'fake-session-secret', TURNSTILE_SECRET: 'fake-turnstile-secret',
@@ -99,10 +99,12 @@ globalThis.fetch = async (url, init) => {
   else throw new Error(`unexpected request to ${new URL(url).host}`);
   const index = promptIndex(prompt);
   assert.ok(index >= 0, 'the engine is asked a prompt from the seed, word for word');
-  net.calls.push({ engine, index });
+  net.calls.push({ engine, index, search: Array.isArray(body.tools) });
   const failure = net.fail(engine, index);
   if (failure) return json({ error: { message: 'unavailable' } }, failure);
   const text = ANSWERS[engine](prompt, index);
+  // Search mode (Phase 7b): the same answers in the live search shapes, with sources.
+  if (Array.isArray(body.tools)) return json(searchReply(engine, text, index));
   // Dated ids, as the providers return them, and the token counts of the measured probes.
   if (engine === 'anthropic') return json({ model: 'claude-haiku-5-5-20261001', content: [{ type: 'text', text }], usage: { input_tokens: 66, output_tokens: 240 } });
   if (engine === 'openai') return json({ model: 'gpt-5.4-nano-2026-03-17', status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text }] }], usage: { input_tokens: 48, output_tokens: 192 } });
@@ -250,7 +252,7 @@ test('day 4: a zero cost cap writes skipped rows with cost_cap and asks no engin
   env.COST_CAP_USD_STARTER = '0';
   await daily('2026-11-19');
   const run = await drain(worker, env, env.RUN_QUEUE);
-  env.COST_CAP_USD_STARTER = '15';
+  env.COST_CAP_USD_STARTER = '30';
   assert.equal(run.deliveries, 16);
   assert.equal(net.calls.length, callsBefore);
   assert.deepEqual(await all("SELECT status, error, COUNT(*) AS n FROM checks WHERE run_date = '2026-11-19' GROUP BY status, error"), [{ status: 'skipped', error: 'cost_cap', n: 15 }]);
@@ -328,9 +330,12 @@ test('the 03:00 cron sends the owner a digest whose text shows the counts', asyn
     'Dead letter (ran out of deliveries): 0',
     'Skipped by a cost cap: 0',
     'Skipped, engine not configured: 0',
-    `Spend: ${spend(5 * (COST.anthropic + COST.openai + COST.gemini))} (estimated from token counts; DAILY_SPEND_CAP_USD is 1)`,
+    `Spend: ${spend(5 * (COST.anthropic + COST.openai + COST.gemini))} (estimated from token counts; DAILY_SPEND_CAP_USD is 3)`,
     // NAMES_MODEL is not set until the name-cleaning test at the end: the 12 category checks used the rule.
     'Other names found by AI: 0 checks; by the rule: 12 checks. Name-cleaning spend: $0.0000 (part of the spend above)',
+    // SEARCH_DAYS is not set until the search-days test at the end, so this Monday ran in plain mode.
+    "Web search checks: 0 (ok 0); citations: 0; checks citing the brand's own site: 0",
+    'Web search spend: none (part of the spend above)',
     'Brands left out by DAILY_CHECK_CAP (60 checks a day), at the current setup: 0',
     'Rows in checks: 75',
     'Database size: not reported here; see the row count above',
@@ -399,7 +404,8 @@ test('sign-in: request a link, verify it once, read the account, sign out', asyn
   assert.deepEqual(mail.to, [SEED.email]);
   assert.equal(mail.subject, 'Your Legible sign-in link');
   assert.ok(mail.text.includes('The link works once and expires in 15 minutes.'));
-  assert.ok(mail.text.includes('If you did not ask for it, you can ignore this email.'));
+  assert.ok(mail.text.includes('If you didn’t ask for this, you can ignore it.'));
+  assert.ok(mail.text.includes('You’ll stay signed in there for 30 days'));
   const token = linkToken(mail);
   assert.deepEqual(await all('SELECT token_hash, used_at FROM login_tokens'), [{ token_hash: await hmacHex('fake-session-secret', token), used_at: null }]);
 
@@ -681,18 +687,21 @@ test('monthly: a month of checks, the 03:00 cron on the 2nd, a draft, the team�
   assert.equal(sent.length, 1);
   assert.deepEqual(sent[0].to, [SEED.email]);
   assert.equal(sent[0].subject, 'Your Legible monthly summary: January 2027, Sample Ledger Co.');
-  assert.ok(sent[0].text.includes('Sign in at https://legibletechnologies.com/login'), 'no SITE_URL in this env: the default');
+  assert.ok(sent[0].text.includes('\nhttps://legibletechnologies.com/dashboard\n'), 'no SITE_URL in this env: the default');
   for (const line of [
     'This summary covers Sample Ledger Co. for January 2027: checks ran on 31 days, from 1 Jan 2027 to 31 Jan 2027 (UTC).',
     'Claude named Sample Ledger Co. in 124 of 124 checks of questions about your field, and recognised it in 31 of 31 checks of questions about the brand itself.',
     'ChatGPT (via API) named Sample Ledger Co. in 0 of 124 checks of questions about your field, and recognised it in 0 of 31 checks of questions about the brand itself.',
     'Gemini named Sample Ledger Co. in 62 of 124 checks of questions about your field, and recognised it in 31 of 31 checks of questions about the brand itself.',
-    '  Claude: Recognised (31 of 31 days); Legible team review: described correctly',
-    '  Gemini: Recognised (31 of 31 days); Legible team review: described with outdated details',
+    '  Claude: ✓ Recognised (31 of 31 days); Legible team review: described correctly',
+    '  Gemini: ✓ Recognised (31 of 31 days); Legible team review: described with outdated details',
     '- Example Books & Tax (a competitor you listed): in 124 answers',
     `1. ${NOTES.recommendations[0]}`,
   ]) assert.ok(sent[0].text.includes(line), line);
-  assert.doesNotMatch(sent[0].text + sent[0].html + sent[0].subject, /\d\s*%|percent|\$|verified|lucas|founder/i);
+  // Counts only: no "%" in what the reader sees (the HTML's markup and <style> hold CSS widths such as 100%).
+  const shown = sent[0].html.replace(/<style[\s\S]*?<\/style>/g, ' ').replace(/<!--[\s\S]*?-->/g, ' ').replace(/<[^>]+>/g, ' ');
+  assert.doesNotMatch(sent[0].text + shown + sent[0].subject, /%|percent/i);
+  assert.doesNotMatch(sent[0].text + sent[0].html + sent[0].subject, /\$|verified|lucas|founder/i);
   // A second release and a replayed queue message both send nothing.
   res = await admin('/api/admin/reports', { action: 'send', id: draft.id });
   assert.equal(res.status, 409);
@@ -757,4 +766,134 @@ test('names: with NAMES_MODEL set, each category answer’s other names come fro
   const NAMES_COST = Math.ceil(400 * 0.10 + 30 * 0.50);
   assert.deepEqual(await all("SELECT DISTINCT cost_micros FROM checks WHERE run_date = ? AND engine = 'openai' AND names_source = 'ai'", day), [{ cost_micros: COST.openai + NAMES_COST }]);
   assert.deepEqual(await all("SELECT calls, cost_micros FROM usage_daily WHERE day = ? AND engine = 'gemini'", day), [{ calls: 5, cost_micros: 5 * COST.gemini + 4 * NAMES_COST }]);
+});
+
+// --- Web search days (Phase 7b) ---
+
+// The search-mode replies, in the shapes the live calls of 2026-11-19 returned and with their measured usage.
+// Every answer cites a directory; the brand prompt's answers also cite the brand's own site (Claude under a
+// subdomain), and ChatGPT's cite a look-alike of it, which must not count.
+const SEARCH_COST = {
+  anthropic: Math.ceil(28933 * 0.10 + 1590 * 0.50 + 10000),
+  openai: Math.ceil(8834 * 0.20 + 277 * 1.25 + 10000),
+  gemini: Math.ceil(31 * 0.30 + 251 * 2.50 + 14000),
+};
+function searchReply(engine, text, index) {
+  const brandPrompt = index === 4;
+  if (engine === 'anthropic') {
+    const cut = Math.floor(text.length / 2);
+    const own = brandPrompt ? [{ type: 'web_search_result_location', url: 'https://www.blog.sampleledger.example/about', title: 'About us', cited_text: 'x' }] : [];
+    return {
+      model: 'claude-haiku-5-5-20261001',
+      content: [
+        { type: 'thinking', thinking: 'Search first.', signature: 'sig' },
+        { type: 'server_tool_use', id: 'srvtoolu_1', name: 'web_search', input: { query: 'bookkeepers Anytown' } },
+        { type: 'web_search_tool_result', tool_use_id: 'srvtoolu_1', content: [] },
+        { type: 'text', text: text.slice(0, cut) },
+        { type: 'text', text: text.slice(cut), citations: [{ type: 'web_search_result_location', url: 'https://directory.test/anytown', title: 'Anytown directory', cited_text: 'x' }, ...own] },
+      ],
+      usage: { input_tokens: 28933, output_tokens: 1590, server_tool_use: { web_search_requests: 1 } },
+    };
+  }
+  if (engine === 'openai') {
+    const source = brandPrompt ? 'https://evilsampleledger.example/?utm_source=openai' : 'https://directory.test/anytown?utm_source=openai';
+    return {
+      model: 'gpt-5.4-nano-2026-03-17', status: 'completed',
+      output: [
+        { type: 'web_search_call', id: 'ws_1', status: 'completed', action: { type: 'search', query: 'bookkeepers Anytown' } },
+        { type: 'message', content: [{ type: 'output_text', text: `${text} ([${new URL(source).hostname}](${source}))`, annotations: [{ type: 'url_citation', url: source, title: 'A source' }] }] },
+      ],
+      usage: { input_tokens: 8834, output_tokens: 277 },
+    };
+  }
+  return {
+    candidates: [{
+      content: { parts: [{ text }] }, finishReason: 'STOP',
+      groundingMetadata: {
+        webSearchQueries: ['bookkeepers Anytown'],
+        groundingChunks: [
+          { web: { uri: 'https://vertexaisearch.cloud.google.com/grounding-api-redirect/1', title: 'directory.test' } },
+          ...(brandPrompt ? [{ web: { uri: 'https://vertexaisearch.cloud.google.com/grounding-api-redirect/2', title: 'sampleledger.example' } }] : []),
+        ],
+      },
+    }],
+    usageMetadata: { promptTokenCount: 31, candidatesTokenCount: 251 }, modelVersion: 'gemini-3.5-flash-lite',
+  };
+}
+
+test('search days: with SEARCH_DAYS "1,5" a Monday asks Claude, ChatGPT and Gemini with web search and keeps citations; the Tuesday is plain', async () => {
+  env.SEARCH_DAYS = '1,5';
+  const monday = '2027-02-08';
+  const tuesday = '2027-02-09';
+  try {
+    // Monday: the same fan-out and 15 check messages (no mode in them); every request searches.
+    let before = net.calls.length;
+    await daily(monday);
+    assert.deepEqual(env.RUN_QUEUE.sent, [{ kind: 'fanout', brandId: 1, day: monday, after: 0 }]);
+    let run = await drain(worker, env, env.RUN_QUEUE);
+    assert.equal(run.deliveries, 16);
+    let calls = net.calls.slice(before);
+    assert.equal(calls.length, 15);
+    assert.ok(calls.every(c => c.search), 'every Monday request carries the search tool');
+
+    const checks = await all('SELECT prompt_id, engine, status, mode, named, recognised, answer, citations_json, cited, cost_micros FROM checks WHERE run_date = ? ORDER BY id', monday);
+    assert.equal(checks.length, 15);
+    assert.ok(checks.every(c => c.status === 'ok' && c.mode === 'search'));
+    const by = engine => checks.filter(c => c.engine === engine).sort((a, b) => a.prompt_id - b.prompt_id);
+    // Named and recognised are the same text checks on the search answers.
+    assert.deepEqual(by('anthropic').map(c => [c.named, c.recognised]), [[1, null], [1, null], [1, null], [1, null], [null, 1]]);
+    assert.deepEqual(by('openai').map(c => [c.named, c.recognised]), [[0, null], [0, null], [0, null], [0, null], [null, 0]]);
+    assert.deepEqual(by('gemini').map(c => [c.named, c.recognised]), [[1, null], [1, null], [0, null], [0, null], [null, 1]]);
+    // Claude's split text blocks are joined as they were; ChatGPT's inline link is reduced to its text.
+    assert.equal(by('anthropic')[0].answer, ANSWERS.anthropic('x'));
+    assert.equal(by('openai')[0].answer, `${ANSWERS.openai('x')} (directory.test)`);
+    // Citations: http(s) URLs, utm_source=openai removed, Gemini's titles as domains; cited only for the brand's own site.
+    const cites = c => JSON.parse(c.citations_json);
+    assert.deepEqual(cites(by('openai')[0]), [{ url: 'https://directory.test/anytown', domain: 'directory.test', title: 'A source' }]);
+    assert.deepEqual(cites(by('anthropic')[4]).map(c => c.domain), ['directory.test', 'blog.sampleledger.example']);
+    assert.deepEqual(cites(by('gemini')[4]).map(c => c.domain), ['directory.test', 'sampleledger.example']);
+    assert.deepEqual(checks.filter(c => c.cited === 1).map(c => `${c.engine}:${c.prompt_id}`).sort(), ['anthropic:5', 'gemini:5']);
+    assert.equal(by('openai')[4].cited, 0, 'a look-alike domain is not the brand site');
+    // Costs: tokens plus the search fee, in each check and in the day's usage, which both caps read.
+    for (const engine of ['anthropic', 'openai', 'gemini']) assert.ok(by(engine).every(c => c.cost_micros === SEARCH_COST[engine]), engine);
+    assert.deepEqual(await all('SELECT engine, calls, cost_micros FROM usage_daily WHERE day = ? ORDER BY engine', monday), [
+      { engine: 'anthropic', calls: 5, cost_micros: 5 * SEARCH_COST.anthropic },
+      { engine: 'gemini', calls: 5, cost_micros: 5 * SEARCH_COST.gemini },
+      { engine: 'openai', calls: 5, cost_micros: 5 * SEARCH_COST.openai },
+    ]);
+    // Name cleaning runs on the search answers (here the list-line rule: NAMES_MODEL is off again).
+    assert.deepEqual(await all('SELECT c.engine, m.name, m.tracked, COUNT(*) AS n FROM mentions m JOIN checks c ON c.id = m.check_id WHERE m.run_date = ? GROUP BY c.engine, m.name, m.tracked ORDER BY c.engine, m.name', monday), [
+      { engine: 'anthropic', name: 'Example Books & Tax', tracked: 1, n: 4 },
+      { engine: 'anthropic', name: 'Harbour Lane Accounts', tracked: 0, n: 4 },
+      { engine: 'openai', name: 'Demo Street Bookkeepers', tracked: 1, n: 4 },
+      { engine: 'openai', name: 'Quayside Tax Help', tracked: 0, n: 4 },
+    ]);
+    assert.deepEqual(await all('SELECT engine, category_checks, named, brand_checks, recognised, search_category_checks, search_named, search_brand_checks, search_recognised, cited FROM daily_rollups WHERE day = ? ORDER BY engine', monday), [
+      { engine: 'anthropic', category_checks: 4, named: 4, brand_checks: 1, recognised: 1, search_category_checks: 4, search_named: 4, search_brand_checks: 1, search_recognised: 1, cited: 1 },
+      { engine: 'gemini', category_checks: 4, named: 2, brand_checks: 1, recognised: 1, search_category_checks: 4, search_named: 2, search_brand_checks: 1, search_recognised: 1, cited: 1 },
+      { engine: 'openai', category_checks: 4, named: 0, brand_checks: 1, recognised: 0, search_category_checks: 4, search_named: 0, search_brand_checks: 1, search_recognised: 0, cited: 0 },
+    ]);
+
+    // Tuesday: plain mode, as before Phase 7b.
+    before = net.calls.length;
+    await daily(tuesday);
+    run = await drain(worker, env, env.RUN_QUEUE);
+    calls = net.calls.slice(before);
+    assert.equal(calls.length, 15);
+    assert.ok(calls.every(c => !c.search), 'no Tuesday request carries a search tool');
+    assert.deepEqual(await all('SELECT mode, COUNT(*) AS n, COUNT(citations_json) AS cites, COUNT(cited) AS cited, SUM(cost_micros) AS micros FROM checks WHERE run_date = ? GROUP BY mode', tuesday), [
+      { mode: 'plain', n: 15, cites: 0, cited: 0, micros: 5 * (COST.anthropic + COST.openai + COST.gemini) },
+    ]);
+    assert.deepEqual(await all('SELECT SUM(search_category_checks + search_brand_checks + cited) AS n FROM daily_rollups WHERE day = ?', tuesday), [{ n: 0 }]);
+
+    // The 03:00 digest on Tuesday reports Monday's search checks.
+    const mailsBefore = net.mail.length;
+    await cron('0 3 * * *', tuesday, 3);
+    const digest = net.mail.slice(mailsBefore).find(m => m.subject === `Legible daily checks: ${monday}`);
+    const spend = micros => `$${(micros / 1e6).toFixed(4)}`;
+    assert.ok(digest.text.includes("Web search checks: 15 (ok 15); citations: 17; checks citing the brand's own site: 2"), digest.text);
+    assert.ok(digest.text.includes(`Web search spend: Claude ${spend(5 * SEARCH_COST.anthropic)}, ChatGPT (via API) ${spend(5 * SEARCH_COST.openai)}, Gemini ${spend(5 * SEARCH_COST.gemini)} (part of the spend above)`), digest.text);
+  } finally {
+    env.SEARCH_DAYS = undefined;
+  }
 });

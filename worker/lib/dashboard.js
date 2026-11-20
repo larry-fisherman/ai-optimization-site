@@ -3,6 +3,11 @@
 // query here is scoped by that account's id. No endpoint takes an account id from the client: a `brand` or
 // `prompt` id that is not the account's answers 404, exactly as one that does not exist.
 //
+// Web search days (Phase 7b): checks.mode is 'search' on the SEARCH_DAYS weekdays and 'plain' on the others (NULL
+// on rows from before migrations/0008, which were all plain). The all-mode counts stay as they were; the search
+// share rides beside them (daily_rollups' search_* and cited, the grid's `search`), and the plain share is the
+// rest. Customers see them as "With live web search" and "From built-in knowledge".
+//
 // D1 calls: at most 3 per request including the session lookup (every read of a step goes in one db.batch), well
 // inside D1 Free's 50 queries per invocation. Rows read are another matter, and are billed: counting is done in
 // SQL on the existing indexes, but the raw tables are large. Worst case per load, for a Pro brand holding all
@@ -18,13 +23,14 @@
 import { jsonResponse } from './http.js';
 import { canRun, limitsFor, enginesFor } from './plans.js';
 import { engineById } from './engines/index.js';
-import { dayOf, isDay } from './pipeline.js';
+import { dayOf, isDay, parseSearchDays } from './pipeline.js';
 
 export const DEFAULT_WINDOW_DAYS = 30;
 export const MAX_WINDOW_DAYS = 731; // 24 months: a longer range is cut to the latest 731 days
 export const RAW_WINDOW_DAYS = 31; // the prompt grid and the other names read raw rows: at most the latest 31 days
 export const TOP_OTHER_NAMES = 15;
 export const MAX_ANSWER = 4000;
+export const MAX_CITATIONS = 20;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const ID = /^[1-9]\d{0,15}$/;
 
@@ -128,11 +134,14 @@ export async function handleOverview(request, env, ctx, account, deps = {}) {
       const inEngines = marks(engineIds);
       const [d, t, m, last, capped, n] = await db.batch([
         // Per day and engine, from daily_rollups (its primary key is brand_id, engine, day).
-        db.prepare(`SELECT day, engine, category_checks, named, brand_checks, recognised, failed, skipped FROM daily_rollups
+        db.prepare(`SELECT day, engine, category_checks, named, brand_checks, recognised, failed, skipped,
+            search_category_checks, search_named, search_brand_checks, search_recognised, cited FROM daily_rollups
           WHERE brand_id = ? AND engine IN (${inEngines}) AND day >= ? AND day <= ? ORDER BY day`).bind(brand.id, ...engineIds, s.from, s.to),
         // The same, summed per engine over the window.
         db.prepare(`SELECT engine, SUM(category_checks) AS category_checks, SUM(named) AS named, SUM(brand_checks) AS brand_checks,
-            SUM(recognised) AS recognised, SUM(failed) AS failed, SUM(skipped) AS skipped FROM daily_rollups
+            SUM(recognised) AS recognised, SUM(failed) AS failed, SUM(skipped) AS skipped,
+            SUM(search_category_checks) AS search_category_checks, SUM(search_named) AS search_named,
+            SUM(search_brand_checks) AS search_brand_checks, SUM(search_recognised) AS search_recognised, SUM(cited) AS cited FROM daily_rollups
           WHERE brand_id = ? AND engine IN (${inEngines}) AND day >= ? AND day <= ? GROUP BY engine`).bind(brand.id, ...engineIds, s.from, s.to),
         // The most frequent other names given by the plan's engines, in the latest 31 days of the window.
         db.prepare(`SELECT m.name, COUNT(*) AS n, MAX(m.tracked) AS tracked FROM mentions m JOIN checks c ON c.id = m.check_id
@@ -152,12 +161,15 @@ export async function handleOverview(request, env, ctx, account, deps = {}) {
       const counts = r => ({
         categoryChecks: r.category_checks, named: r.named, brandChecks: r.brand_checks,
         recognised: r.recognised, failed: r.failed, skipped: r.skipped,
+        searchCategoryChecks: r.search_category_checks || 0, searchNamed: r.search_named || 0,
+        searchBrandChecks: r.search_brand_checks || 0, searchRecognised: r.search_recognised || 0, cited: r.cited || 0,
       });
       daily = d.results
         .sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : order(a.engine) - order(b.engine)))
         .map(r => ({ day: r.day, engine: r.engine, ...counts(r) }));
       const byEngine = new Map(t.results.map(r => [r.engine, r]));
-      const zero = { category_checks: 0, named: 0, brand_checks: 0, recognised: 0, failed: 0, skipped: 0 };
+      const zero = { category_checks: 0, named: 0, brand_checks: 0, recognised: 0, failed: 0, skipped: 0,
+        search_category_checks: 0, search_named: 0, search_brand_checks: 0, search_recognised: 0, cited: 0 };
       totals = engineIds.map(id => ({ engine: id, ...counts(byEngine.get(id) || zero) }));
       otherNames = m.results.map(r => ({ name: r.name, count: r.n, tracked: r.tracked === 1 }));
       const at = last.results[0] && last.results[0].at;
@@ -178,6 +190,8 @@ export async function handleOverview(request, env, ctx, account, deps = {}) {
       namesWindow: names,
       brand: brand ? brand.id : null,
       engines,
+      // The UTC weekdays checks use live web search, as getUTCDay() numbers (0 Sunday to 6 Saturday), from SEARCH_DAYS.
+      searchDays: parseSearchDays(env.SEARCH_DAYS),
       limits: {
         promptsUsed: prompts.length,
         promptsAllowed: limits ? limits.prompts : 0,
@@ -206,8 +220,11 @@ export async function handleOverview(request, env, ctx, account, deps = {}) {
 
 // Without `prompt`: one row per active prompt of the brand and engine of the plan, for the window, counted in
 // SQL from `checks` (on its brand_id, run_date index). D1 calls: the session lookup, the account's brands, one
-// batch for the brand's prompts and the counts. 3 at most.
-// With `prompt=<id>&day=<YYYY-MM-DD>`: that day's answers and other names, one entry per engine of the plan.
+// batch for the brand's prompts and the counts. 3 at most. Each row has the all-mode counts and, beside them,
+// `search` { checked, positive, cited, latest } and `plain` { checked, positive, latest } (failed and skipped
+// stay all-mode only).
+// With `prompt=<id>&day=<YYYY-MM-DD>`: that day's answers and other names, one entry per engine of the plan, each
+// with its `mode` ('search', 'plain', or null for a row from before 0008 or no row) and `citations`.
 // D1 calls: the session lookup and one batch. 2.
 export async function handlePrompts(request, env, ctx, account, deps = {}) {
   const now = deps.now || Date.now();
@@ -228,6 +245,7 @@ export async function handlePrompts(request, env, ctx, account, deps = {}) {
     if (!brand) return jsonResponse({ ...base, prompts: [], rows: [] }, 200);
 
     // latest: the latest day with an ok answer and its result, as 'YYYY-MM-DD' plus '1' or '0', so one MAX finds both.
+    // The same per mode: search (mode 'search') and plain (mode 'plain', or NULL on rows from before 0008).
     const [p, c] = await db.batch([
       db.prepare('SELECT id, kind, text FROM prompts WHERE brand_id = ? AND account_id = ? AND active = 1 ORDER BY id').bind(brand.id, account.id),
       db.prepare(`SELECT prompt_id, engine,
@@ -235,7 +253,14 @@ export async function handlePrompts(request, env, ctx, account, deps = {}) {
           SUM(status = 'ok' AND COALESCE(named, recognised, 0) = 1) AS positive,
           SUM(status = 'failed') AS failed,
           SUM(status = 'skipped') AS skipped,
-          MAX(CASE WHEN status = 'ok' THEN run_date || COALESCE(named, recognised, 0) END) AS latest
+          MAX(CASE WHEN status = 'ok' THEN run_date || COALESCE(named, recognised, 0) END) AS latest,
+          SUM(status = 'ok' AND mode = 'search') AS s_checked,
+          SUM(status = 'ok' AND mode = 'search' AND COALESCE(named, recognised, 0) = 1) AS s_positive,
+          SUM(status = 'ok' AND mode = 'search' AND cited = 1) AS s_cited,
+          MAX(CASE WHEN status = 'ok' AND mode = 'search' THEN run_date || COALESCE(named, recognised, 0) END) AS s_latest,
+          SUM(status = 'ok' AND COALESCE(mode, 'plain') = 'plain') AS p_checked,
+          SUM(status = 'ok' AND COALESCE(mode, 'plain') = 'plain' AND COALESCE(named, recognised, 0) = 1) AS p_positive,
+          MAX(CASE WHEN status = 'ok' AND COALESCE(mode, 'plain') = 'plain' THEN run_date || COALESCE(named, recognised, 0) END) AS p_latest
         FROM checks WHERE brand_id = ? AND account_id = ? AND run_date >= ? AND run_date <= ?
           AND engine IN (${engineIds.length ? marks(engineIds) : "''"})
         GROUP BY prompt_id, engine`).bind(brand.id, account.id, w.from, w.to, ...engineIds),
@@ -252,7 +277,9 @@ export async function handlePrompts(request, env, ctx, account, deps = {}) {
           positive: r ? r.positive : 0,
           failed: r ? r.failed : 0,
           skipped: r ? r.skipped : 0,
-          latest: r && r.latest ? { day: r.latest.slice(0, 10), positive: r.latest.slice(10) === '1' } : null,
+          latest: latestOf(r && r.latest),
+          search: { checked: r ? r.s_checked || 0 : 0, positive: r ? r.s_positive || 0 : 0, cited: r ? r.s_cited || 0 : 0, latest: latestOf(r && r.s_latest) },
+          plain: { checked: r ? r.p_checked || 0 : 0, positive: r ? r.p_positive || 0 : 0, latest: latestOf(r && r.p_latest) },
         });
       }
     }
@@ -261,6 +288,19 @@ export async function handlePrompts(request, env, ctx, account, deps = {}) {
     console.error('dashboard_prompts_failed', errorCode(e));
     return fail('server_error', 500);
   }
+}
+
+const latestOf = v => (v ? { day: v.slice(0, 10), positive: v.slice(10) === '1' } : null);
+
+// A stored citations_json as [{ url, domain, title }] of strings, at most MAX_CITATIONS; [] for anything else.
+// The values come from model output: the page shows them as text only, never as links.
+export function citationsOf(json) {
+  let list;
+  try { list = JSON.parse(json); } catch { return []; }
+  if (!Array.isArray(list)) return [];
+  const str = v => (typeof v === 'string' ? v : '');
+  return list.filter(c => c && typeof c === 'object').slice(0, MAX_CITATIONS)
+    .map(c => ({ url: str(c.url), domain: str(c.domain), title: str(c.title) }));
 }
 
 // One prompt's answers on one day. 400 when `prompt` or `day` is missing or malformed; 404 when the prompt is not
@@ -277,7 +317,7 @@ async function promptDay(request, env, account, q) {
     const [p, c, m] = await db.batch([
       db.prepare('SELECT p.id, p.brand_id, p.kind, p.text FROM prompts p JOIN brands b ON b.id = p.brand_id WHERE p.id = ? AND p.account_id = ? AND b.account_id = ? AND p.active = 1 AND b.active = 1')
         .bind(promptId, account.id, account.id),
-      db.prepare('SELECT id, engine, status, error, answer, named, recognised, model FROM checks WHERE prompt_id = ? AND run_date = ? AND account_id = ?')
+      db.prepare('SELECT id, engine, status, error, answer, named, recognised, model, mode, citations_json FROM checks WHERE prompt_id = ? AND run_date = ? AND account_id = ?')
         .bind(promptId, day, account.id),
       db.prepare('SELECT m.check_id, m.name, m.tracked FROM mentions m WHERE m.check_id IN (SELECT id FROM checks WHERE prompt_id = ? AND run_date = ? AND account_id = ?) ORDER BY m.id')
         .bind(promptId, day, account.id),
@@ -289,7 +329,7 @@ async function promptDay(request, env, account, q) {
     const byEngine = new Map(c.results.map(r => [r.engine, r]));
     const answers = engines.map(e => {
       const r = byEngine.get(e.id);
-      if (!r) return { engine: e.id, status: null, error: null, answer: null, named: null, recognised: null, model: null, otherNames: [] };
+      if (!r) return { engine: e.id, status: null, error: null, answer: null, named: null, recognised: null, model: null, mode: null, citations: [], otherNames: [] };
       return {
         engine: e.id,
         status: r.status,
@@ -298,6 +338,8 @@ async function promptDay(request, env, account, q) {
         named: r.named == null ? null : r.named === 1,
         recognised: r.recognised == null ? null : r.recognised === 1,
         model: r.model ?? null,
+        mode: r.mode === 'search' || r.mode === 'plain' ? r.mode : null,
+        citations: r.citations_json == null ? [] : citationsOf(r.citations_json),
         otherNames: m.results.filter(x => x.check_id === r.id).map(x => ({ name: x.name, tracked: x.tracked === 1 })),
       };
     });

@@ -8,7 +8,8 @@ import {
 } from './stripe.js';
 import { ACCOUNT_STATUSES, RUN_STATUSES, canRun } from './plans.js';
 import { accountEmailKey } from './validate.js';
-import { createLoginToken, sessionSecret, LOGIN_PATH } from './auth.js';
+import { createLoginToken, sessionSecret, sessionTtlDays, LOGIN_PATH, DEFAULT_SESSION_TTL_DAYS } from './auth.js';
+import { C, FONT, dashboardUrl, emailHtml, textFooter, h1, p, button, fallbackLink, link as emailLink } from './email-layout.js';
 import { requireAdmin } from './admin.js';
 
 const MAX_CHECKOUT_BODY = 1024;
@@ -109,25 +110,29 @@ const RUN_MARKS = marks(RUN_STATUSES);
 const TIER_LIST = Object.keys(TIERS);
 const TIER_MARKS = marks(TIER_LIST);
 
-// The welcome email. Draft wording for the owner to approve. Every value is escaped in the HTML part.
-export function renderWelcomeEmail(link, loginPage, tier) {
+// The welcome email, in the shared layout (email-layout.js). Draft wording for the owner to approve. Every
+// value is escaped in the HTML part. `days` is SESSION_TTL_DAYS as in force; the link lives WELCOME_LINK_MINUTES.
+export const WELCOME_WHY = 'You’re receiving this because you subscribed to a Legible plan.';
+export function renderWelcomeEmail(link, loginPage, tier, { days = DEFAULT_SESSION_TTL_DAYS, dashboard = dashboardUrl() } = {}) {
+  const hours = WELCOME_LINK_MINUTES / 60;
+  const stayFor = days === 1 ? '1 day' : `${days} days`;
   const thanks = `Thank you for subscribing to the Legible ${planName(tier)} plan.`;
-  const intro = 'Once your setup is done, your dashboard will show how AI assistants answer the questions we check for you each day. Use this link to sign in:';
-  const once = 'The link works once and is valid for 24 hours. After that, sign in on this page with the email address you used at checkout, and we will email you a new link:';
-  const setup = 'Before the daily checks start, we will set up your brands and the questions to check with you. Until then your dashboard shows that setup is in progress.';
-  const foot = 'Legible Technologies. Questions: contact@legibletechnologies.com';
-  const text = [thanks, '', intro, '', link, '', once, loginPage, '', setup, '', foot].join('\n');
-  const html = [
-    '<div style="font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:1.5;color:#111;max-width:600px">',
-    `<p>${escapeHtml(thanks)}</p>`,
-    `<p>${escapeHtml(intro)}</p>`,
-    `<p><a href="${escapeHtml(link)}">Sign in to your Legible dashboard</a></p>`,
-    `<p>Or copy this address into your browser:<br>${escapeHtml(link)}</p>`,
-    `<p>${escapeHtml(once)}<br><a href="${escapeHtml(loginPage)}">${escapeHtml(loginPage)}</a></p>`,
-    `<p>${escapeHtml(setup)}</p>`,
-    `<p style="color:#555;font-size:13px">${escapeHtml(foot)}</p>`,
-    '</div>',
+  const open = `Use the button below to open your dashboard. This link signs you in on this device, and you’ll stay signed in for ${stayFor}.`;
+  const noPassword = 'There’s no password to remember. If you’re signed out later, or use another device, enter your email on the sign-in page and we’ll send you a fresh link:';
+  const once = `The link in this email works once and is valid for ${hours === 1 ? '1 hour' : `${hours} hours`}.`;
+  const setup = 'Before the daily checks start, we’ll set up your brands and questions with you. Until then, your dashboard shows that setup is in progress.';
+  const text = ['Welcome to Legible', '', thanks, '', open.replace('the button below', 'the link below'), '', link, '', once, '', noPassword, loginPage, '', setup, '', ...textFooter({ why: WELCOME_WHY, dashboard })].join('\n');
+  const body = [
+    h1('Welcome to Legible'),
+    p(thanks, { strong: true, margin: '12px 0 14px' }),
+    p(open),
+    button(link, 'Open your dashboard'),
+    fallbackLink(link),
+    p(once, { muted: true, small: true, margin: '0 0 22px' }),
+    `<p class="em-text" style="margin:0 0 14px;font-family:${FONT};font-size:16px;line-height:25px;color:${C.charcoal}">${escapeHtml(noPassword)}<br>${emailLink(loginPage, loginPage)}</p>`,
+    p(setup, { margin: '0' }),
   ].join('\n');
+  const html = emailHtml({ title: WELCOME_SUBJECT, preheader: `Open your dashboard: you’ll stay signed in on this device for ${stayFor}.`, body, why: WELCOME_WHY, dashboard });
   return { subject: WELCOME_SUBJECT, html, text };
 }
 
@@ -137,7 +142,7 @@ export async function sendWelcome(env, account, origin, now, fetchFn) {
   if (!sessionSecret(env)) return 'not sent: sign-in is not configured (SESSION_SECRET)';
   try {
     const token = await createLoginToken(env, account.id, WELCOME_LINK_MINUTES, now);
-    const mail = renderWelcomeEmail(`${origin}${LOGIN_PATH}#t=${token}`, `${origin}${LOGIN_PATH}`, account.tier);
+    const mail = renderWelcomeEmail(`${origin}${LOGIN_PATH}#t=${token}`, `${origin}${LOGIN_PATH}`, account.tier, { days: sessionTtlDays(env), dashboard: dashboardUrl(env) });
     await sendEmail(env, { to: account.email, subject: mail.subject, html: mail.html, text: mail.text }, fetchFn);
     return 'sent';
   } catch (e) {

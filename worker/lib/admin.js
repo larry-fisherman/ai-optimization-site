@@ -297,8 +297,10 @@ export async function handleAdminAccount(request, env, ctx, deps = {}) {
   }
 }
 
-// POST /api/admin/probe { engine, prompt }: asks one engine once and answers with what came back, its usage
-// and the estimated cost. Stores nothing and logs neither the prompt nor the answer.
+// POST /api/admin/probe { engine, prompt, search? }: asks one engine once and answers with what came back, its usage
+// and the estimated cost. Stores nothing and logs neither the prompt nor the answer. With search: true the engine is
+// asked in web search mode (Phase 7b), as the daily checks ask it on SEARCH_DAYS, and the answer adds mode,
+// citations and searches; the cost then includes the search fee. search must be true or false when given.
 // 200 { ok: false, error: 'unconfigured' } when the engine's key or model var is empty;
 // 502 { ok: false, error: '<engine>_<code>' } when the engine fails.
 export async function handleAdminProbe(request, env, ctx, deps = {}) {
@@ -311,27 +313,31 @@ export async function handleAdminProbe(request, env, ctx, deps = {}) {
   if (!engine) return invalid('invalid_engine', { allowed: ENGINE_IDS });
   const prompt = cleanText(read.body.prompt);
   if (prompt.length < 1 || prompt.length > MAX_PROMPT) return invalid('invalid_prompt');
+  if (read.body.search !== undefined && typeof read.body.search !== 'boolean') return invalid('invalid_search');
+  const search = read.body.search === true;
   if (!configured(env, engine.id)) return jsonResponse({ ok: false, error: 'unconfigured' }, 200);
   const started = Date.now();
   let result;
   try {
-    result = await engine.ask(env, prompt, fetchFn);
+    result = await engine.ask(env, prompt, fetchFn, { search });
   } catch (e) {
     const code = e && typeof e.retryable === 'boolean' && /^[a-z]+_[a-z0-9_]+$/.test(e.message) ? e.message : `${engine.id}_error`;
     console.error('admin_probe_failed', code);
     return jsonResponse({ ok: false, error: code }, 502);
   }
   if (!result) return jsonResponse({ ok: false, error: 'unconfigured' }, 200);
-  return jsonResponse({
+  const out = {
     ok: true,
     engine: engine.id,
     label: engine.label,
     model: result.model,
     answer: result.answer,
     usage: result.usage,
-    costMicros: estimateCostMicros(engine.id, result.pricedAs || result.model, result.usage),
+    costMicros: estimateCostMicros(engine.id, result.pricedAs || result.model, result.usage, search ? result.searches : 0),
     latencyMs: Date.now() - started,
-  }, 200);
+  };
+  if (search) Object.assign(out, { mode: 'search', citations: result.citations || [], searches: result.searches || 0 });
+  return jsonResponse(out, 200);
 }
 
 export const TRIGGER_JOBS = Object.freeze(['daily', 'cleanup', 'digest', 'monthly']);

@@ -87,6 +87,9 @@ html:not(.js) [data-app="dashboard"] .audit-form__fallback { display: block; }
 .dash__card-title { font-size: 1.125rem; font-weight: var(--fw-heading); letter-spacing: -.01em; }
 .dash__card-line { color: var(--fg-soft); font-size: var(--fs-small); }
 .dash__card-line strong { color: var(--fg); font-weight: 500; }
+/* each kind of question, then its "With live web search" and "From built-in knowledge" lines */
+.dash__card-kind { margin-top: var(--space-2xs); color: var(--fg); font-size: var(--fs-small); font-weight: 500; }
+.dash__card-cited { margin-top: var(--space-2xs); padding-top: var(--space-2xs); border-top: 1px solid var(--line); color: var(--fg); }
 
 /* ---------- other names: a plain list with counts ---------- */
 .dash__names { display: grid; border-top: 1px solid var(--line); }
@@ -123,6 +126,14 @@ html:not(.js) [data-app="dashboard"] .audit-form__fallback { display: block; }
 .dash__answer { padding-top: var(--space-m); border-top: 1px solid var(--line); }
 .dash__answer > * + * { margin-top: var(--space-2xs); }
 .dash__answer-title { font-size: 1.125rem; font-weight: var(--fw-heading); }
+/* how the answer was made: "With live web search" or "From built-in knowledge", as a label */
+.dash__answer-mode {
+  display: inline-block; padding: .1rem .55rem; border: 1px solid var(--line-strong); border-radius: var(--radius-s);
+  color: var(--fg); font-size: var(--fs-small);
+}
+/* the sources a search answer listed: text only; the customer's own site in heavier type and labelled "(your site)" */
+.dash__source--own { color: var(--fg); font-weight: 500; }
+.dash__cell-cited { color: var(--fg); }
 .dash__answer-text {
   padding: var(--space-s); border-radius: var(--radius-s); background: var(--night);
   font-size: var(--fs-small); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 24rem; overflow-y: auto;
@@ -151,6 +162,9 @@ html:not(.js) [data-app="dashboard"] .audit-form__fallback { display: block; }
 .chart__not-named { fill: var(--fg-soft); }
 .chart__axis { stroke: var(--line-strong); stroke-width: 1; }
 .chart__grid { stroke: var(--line); stroke-width: 1; }
+/* a live web search day: a triangle under its bar (a shape, so not colour alone), with its key entry */
+.chart__search { fill: var(--fg); }
+.chart__search-key { margin-right: .4em; color: var(--fg); font-size: .8em; }
 .chart__label { fill: var(--fg-soft); font-family: var(--font-mono); font-size: 11px; }
 /* the label size is in viewBox units, so it is scaled with the chart: larger units on narrower screens keep the
    rendered text at about 11 to 14 CSS px (the chart is about 330 px wide at 375, 690 at 768, 1150 at 1440) */
@@ -166,6 +180,7 @@ html:not(.js) [data-app="dashboard"] .audit-form__fallback { display: block; }
   .chart__named, .chart__swatch--named { fill: Highlight; background: Highlight; forced-color-adjust: none; }
   .chart__not-named, .chart__swatch--not-named { fill: CanvasText; background: CanvasText; forced-color-adjust: none; }
   .chart__axis, .chart__grid { stroke: CanvasText; }
+  .chart__search { fill: CanvasText; forced-color-adjust: none; }
   .chart__label { fill: CanvasText; }
 }
 

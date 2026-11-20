@@ -256,6 +256,13 @@ class Guardrails(unittest.TestCase):
         self.assertEqual(staging['SITE_URL'], 'https://ai-optimization-site-staging.kmaehren.workers.dev')
         for env_vars in (prod, staging):
             self.assertEqual(env_vars['NAMES_MODEL'], 'claude-haiku-5-5')
+            # Web search days (Phase 7b): Monday and Friday, UTC weekdays as getUTCDay() numbers.
+            self.assertEqual(env_vars['SEARCH_DAYS'], '1,5')
+            # Spend caps raised for web search days (owner, 2026-11-19): per account per month by plan.
+            self.assertEqual([env_vars[k] for k in ('COST_CAP_USD_STARTER', 'COST_CAP_USD_GROWTH', 'COST_CAP_USD_PRO')], ['30', '80', '180'])
+        # The daily spend cap across all accounts: each environment its own.
+        self.assertEqual(prod['DAILY_SPEND_CAP_USD'], '100')
+        self.assertEqual(staging['DAILY_SPEND_CAP_USD'], '3')
 
     def test_no_coupon_vars(self):
         cfg = json.loads(strip_jsonc(read(os.path.join(ROOT, 'wrangler.jsonc'))))

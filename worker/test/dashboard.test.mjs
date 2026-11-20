@@ -17,6 +17,7 @@ const ENV = {
   ENGINES_GROWTH: 'anthropic,openai,perplexity,gemini',
   ENGINES_PRO: 'anthropic,openai,perplexity,gemini',
   SESSION_SECRET: 'fake-session-secret', SESSION_TTL_DAYS: '30',
+  SEARCH_DAYS: '1,5',
 };
 const ENGINE_LIST = {
   starter: [
@@ -42,19 +43,27 @@ async function addPrompt(db, accountId, brandId, kind, text, active = 1) {
   return (await one(db, 'INSERT INTO prompts (account_id, brand_id, kind, text, active, created_at) VALUES (?, ?, ?, ?, ?, 1) RETURNING id', accountId, brandId, kind, text, active)).id;
 }
 // One check row with its mentions and rollup, as the pipeline stores them.
-async function addCheck(db, { account, brand, prompt, kind, engine, day, status = 'ok', error = null, answer = 'An answer.', positive = 0, names = [], at }) {
+// `mode` is null (a row from before migrations/0008), 'plain' or 'search'; a search check may carry `citations`
+// and `cited` (0 or 1), counted in the rollup's search columns as the pipeline does.
+async function addCheck(db, { account, brand, prompt, kind, engine, day, status = 'ok', error = null, answer = 'An answer.', positive = 0, names = [], at,
+  mode = null, citations = null, cited = null }) {
   const category = kind === 'category';
   const ok = status === 'ok';
-  const id = (await one(db, `INSERT INTO checks (account_id, brand_id, prompt_id, engine, run_date, model, status, error, answer, named, recognised, latency_ms, cost_micros, created_at)
-    VALUES (?, ?, ?, ?, ?, 'model-x', ?, ?, ?, ?, ?, 10, 5, ?) RETURNING id`,
+  const id = (await one(db, `INSERT INTO checks (account_id, brand_id, prompt_id, engine, run_date, model, status, error, answer, named, recognised, latency_ms, cost_micros, created_at, mode, citations_json, cited)
+    VALUES (?, ?, ?, ?, ?, 'model-x', ?, ?, ?, ?, ?, 10, 5, ?, ?, ?, ?) RETURNING id`,
   account, brand, prompt, engine, day, status, error, ok ? answer : null, ok && category ? positive : null, ok && !category ? positive : null,
-  at ?? Date.parse(`${day}T06:00:00Z`))).id;
+  at ?? Date.parse(`${day}T06:00:00Z`), mode, citations === null ? null : JSON.stringify(citations), cited)).id;
   for (const [name, tracked] of names) await run(db, 'INSERT INTO mentions (check_id, brand_id, run_date, name, tracked) VALUES (?, ?, ?, ?, ?)', id, brand, day, name, tracked ? 1 : 0);
-  await run(db, `INSERT INTO daily_rollups (brand_id, engine, day, category_checks, named, brand_checks, recognised, failed, skipped) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  const s = ok && mode === 'search';
+  await run(db, `INSERT INTO daily_rollups (brand_id, engine, day, category_checks, named, brand_checks, recognised, failed, skipped,
+      search_category_checks, search_named, search_brand_checks, search_recognised, cited) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(brand_id, engine, day) DO UPDATE SET category_checks = category_checks + excluded.category_checks, named = named + excluded.named,
-    brand_checks = brand_checks + excluded.brand_checks, recognised = recognised + excluded.recognised, failed = failed + excluded.failed, skipped = skipped + excluded.skipped`,
+    brand_checks = brand_checks + excluded.brand_checks, recognised = recognised + excluded.recognised, failed = failed + excluded.failed, skipped = skipped + excluded.skipped,
+    search_category_checks = search_category_checks + excluded.search_category_checks, search_named = search_named + excluded.search_named,
+    search_brand_checks = search_brand_checks + excluded.search_brand_checks, search_recognised = search_recognised + excluded.search_recognised, cited = cited + excluded.cited`,
   brand, engine, day, ok && category ? 1 : 0, ok && category ? positive : 0, ok && !category ? 1 : 0, ok && !category ? positive : 0,
-  status === 'failed' ? 1 : 0, status === 'skipped' ? 1 : 0);
+  status === 'failed' ? 1 : 0, status === 'skipped' ? 1 : 0,
+  s && category ? 1 : 0, s && category ? positive : 0, s && !category ? 1 : 0, s && !category ? positive : 0, s && cited === 1 ? 1 : 0);
   return id;
 }
 async function signIn(env, accountId) {
@@ -149,7 +158,8 @@ test('overview: the shape, engines in plan order, counts from daily_rollups, oth
   const { res, calls, body } = await counted(env, `/api/dashboard/overview?from=${FROM}&to=${TO}`, cookie);
   assert.equal(res.status, 200);
   assert.equal(calls, 3, 'the session, the account batch, the brand batch');
-  const zero = { categoryChecks: 0, named: 0, brandChecks: 0, recognised: 0, failed: 0, skipped: 0 };
+  const zero = { categoryChecks: 0, named: 0, brandChecks: 0, recognised: 0, failed: 0, skipped: 0,
+    searchCategoryChecks: 0, searchNamed: 0, searchBrandChecks: 0, searchRecognised: 0, cited: 0 };
   assert.deepEqual(body, {
     account: { email: 'a@brand.test', tier: 'starter', status: 'active' },
     setup: true,
@@ -160,6 +170,7 @@ test('overview: the shape, engines in plan order, counts from daily_rollups, oth
     namesWindow: { from: FROM, to: TO, clipped: false },
     brand: ids.brandA,
     engines: ENGINE_LIST.starter,
+    searchDays: [1, 5],
     limits: { promptsUsed: 3, promptsAllowed: 50, brandsUsed: 2, brandsAllowed: 1 },
     brands: [
       { id: ids.brandA, name: 'Sample Ledger Co', domain: 'sampleledgerco.example', competitors: ['Example Books'], prompts: [
@@ -247,6 +258,8 @@ test('prompts: one row per prompt and engine in plan order, counted in SQL; 3 D1
   const { res, calls, body } = await counted(env, `/api/dashboard/prompts?from=${FROM}&to=${TO}`, cookie);
   assert.equal(res.status, 200);
   assert.equal(calls, 3);
+  // world()'s checks have no mode (rows from before 0008): they count as plain, from built-in knowledge.
+  const modes = r => ({ ...r, search: { checked: 0, positive: 0, cited: 0, latest: null }, plain: { checked: r.checked, positive: r.positive, latest: r.latest } });
   const none = { checked: 0, positive: 0, failed: 0, skipped: 0, latest: null };
   assert.deepEqual(body, {
     window: { from: FROM, to: TO, clipped: false },
@@ -263,11 +276,11 @@ test('prompts: one row per prompt and engine in plan order, counted in SQL; 3 D1
       { promptId: ids.p2, engine: 'anthropic', ...none, checked: 1, positive: 1, latest: { day: '2026-11-10', positive: true } },
       { promptId: ids.p2, engine: 'openai', ...none },
       { promptId: ids.p2, engine: 'gemini', ...none },
-    ],
+    ].map(modes),
   });
   // A narrower window counts only its days.
   const one = (await counted(env, `/api/dashboard/prompts?from=2026-11-12&to=2026-11-12`, cookie)).body;
-  assert.deepEqual(one.rows[0], { promptId: ids.p1, engine: 'anthropic', checked: 1, positive: 0, failed: 0, skipped: 0, latest: { day: '2026-11-12', positive: false } });
+  assert.deepEqual(one.rows[0], modes({ promptId: ids.p1, engine: 'anthropic', checked: 1, positive: 0, failed: 0, skipped: 0, latest: { day: '2026-11-12', positive: false } }));
   // The second brand.
   const second = (await counted(env, `/api/dashboard/prompts?brand=${ids.brandA2}`, cookie)).body;
   assert.deepEqual(second.rows.map(r => [r.promptId, r.engine, r.checked]), [[ids.p3, 'anthropic', 0], [ids.p3, 'openai', 0], [ids.p3, 'gemini', 0]]);
@@ -284,10 +297,10 @@ test('prompts drill-down: a day’s answers and other names per engine, plan ord
     day: '2026-11-10',
     engines: ENGINE_LIST.starter,
     answers: [
-      { engine: 'anthropic', status: 'ok', error: null, answer: 'An answer.', named: true, recognised: null, model: 'model-x',
+      { engine: 'anthropic', status: 'ok', error: null, answer: 'An answer.', named: true, recognised: null, model: 'model-x', mode: null, citations: [],
         otherNames: [{ name: 'Example Books', tracked: true }, { name: 'Harbour Lane', tracked: false }] },
-      { engine: 'openai', status: 'ok', error: null, answer: 'An answer.', named: false, recognised: null, model: 'model-x', otherNames: [{ name: 'Harbour Lane', tracked: false }] },
-      { engine: 'gemini', status: 'failed', error: 'gemini_500', answer: null, named: null, recognised: null, model: 'model-x', otherNames: [] },
+      { engine: 'openai', status: 'ok', error: null, answer: 'An answer.', named: false, recognised: null, model: 'model-x', mode: null, citations: [], otherNames: [{ name: 'Harbour Lane', tracked: false }] },
+      { engine: 'gemini', status: 'failed', error: 'gemini_500', answer: null, named: null, recognised: null, model: 'model-x', mode: null, citations: [], otherNames: [] },
     ],
   });
   const long = (await counted(env, `/api/dashboard/prompts?prompt=${ids.p1}&day=2026-11-12`, cookie)).body;
@@ -398,6 +411,114 @@ test('other names come from the plan’s engines only', async () => {
   await addCheck(env.DB, { account: ids.a, brand: ids.brandA, prompt: ids.p1, kind: 'category', engine: 'perplexity', day: '2026-11-15', names: [['Perplexity Only', false], ['Harbour Lane', false]] });
   const body = (await counted(env, `/api/dashboard/overview?from=${FROM}&to=${TO}`, await signIn(env, ids.a))).body;
   assert.deepEqual(body.otherNames, [{ name: 'Harbour Lane', count: 3, tracked: false }, { name: 'Example Books', count: 1, tracked: true }]);
+});
+
+// --- Web search days (Phase 7b Part B) ---
+
+// world() plus search checks: Monday 16 Nov, p1 on Claude named with the brand's own site among 2 sources, on ChatGPT
+// not named with no own source; p2 on Claude recognised with no sources. Account B: a search check with its own source.
+async function searchWorld() {
+  const w = await world();
+  const { env, ids } = w;
+  const base = { account: ids.a, brand: ids.brandA, mode: 'search' };
+  ids.s1 = await addCheck(env.DB, { ...base, prompt: ids.p1, kind: 'category', engine: 'anthropic', day: '2026-11-16', positive: 1, cited: 1,
+    citations: [{ url: 'https://www.sampleledgerco.example/services', domain: 'www.sampleledgerco.example', title: 'Services' }, { url: 'https://directory.example/x', domain: 'directory.example', title: 'A directory' }] });
+  await addCheck(env.DB, { ...base, prompt: ids.p1, kind: 'category', engine: 'openai', day: '2026-11-16', positive: 0, cited: 0,
+    citations: [{ url: 'https://directory.example/y', domain: 'directory.example', title: 'Another page' }] });
+  await addCheck(env.DB, { ...base, prompt: ids.p2, kind: 'brand', engine: 'anthropic', day: '2026-11-16', positive: 1, citations: [] });
+  // A plain check of the same prompt on the Tuesday after.
+  await addCheck(env.DB, { account: ids.a, brand: ids.brandA, prompt: ids.p1, kind: 'category', engine: 'anthropic', day: '2026-11-17', positive: 0, mode: 'plain' });
+  await addCheck(env.DB, { account: ids.b, brand: ids.brandB, prompt: ids.pB, kind: 'category', engine: 'perplexity', day: '2026-11-16', positive: 1, mode: 'search', cited: 1,
+    answer: 'Account B search answer', citations: [{ url: 'https://otherfirm.example/secret', domain: 'otherfirm.example', title: 'B secret source' }] });
+  return w;
+}
+
+test('overview: search counters and cited in totals and daily, the search weekdays; still 3 D1 calls', async () => {
+  const { env, ids } = await searchWorld();
+  const { calls, body } = await counted(env, `/api/dashboard/overview?from=${FROM}&to=${TO}`, await signIn(env, ids.a));
+  assert.equal(calls, 3);
+  assert.deepEqual(body.searchDays, [1, 5]);
+  const claude = body.totals.find(t => t.engine === 'anthropic');
+  assert.deepEqual(claude, { engine: 'anthropic', categoryChecks: 4, named: 2, brandChecks: 2, recognised: 2, failed: 0, skipped: 1,
+    searchCategoryChecks: 1, searchNamed: 1, searchBrandChecks: 1, searchRecognised: 1, cited: 1 });
+  const chatgpt = body.totals.find(t => t.engine === 'openai');
+  assert.deepEqual([chatgpt.searchCategoryChecks, chatgpt.searchNamed, chatgpt.cited], [1, 0, 0]);
+  const monday = body.daily.filter(d => d.day === '2026-11-16');
+  assert.deepEqual(monday.map(d => [d.engine, d.searchCategoryChecks, d.searchBrandChecks, d.cited]), [['anthropic', 1, 1, 1], ['openai', 1, 0, 0]]);
+  const tuesday = body.daily.find(d => d.day === '2026-11-17');
+  assert.deepEqual([tuesday.categoryChecks, tuesday.searchCategoryChecks], [1, 0]);
+  // SEARCH_DAYS empty or invalid: no search days listed.
+  for (const v of ['', 'monday']) {
+    const other = (await counted({ ...env, SEARCH_DAYS: v }, `/api/dashboard/overview?from=${FROM}&to=${TO}`, await signIn(env, ids.a))).body;
+    assert.deepEqual(other.searchDays, [], v);
+  }
+});
+
+test('prompts: each row has its search and plain shares beside the all-mode counts; still 3 D1 calls', async () => {
+  const { env, ids } = await searchWorld();
+  const { calls, body } = await counted(env, `/api/dashboard/prompts?from=${FROM}&to=${TO}`, await signIn(env, ids.a));
+  assert.equal(calls, 3);
+  const row = (p, e) => body.rows.find(r => r.promptId === p && r.engine === e);
+  assert.deepEqual(row(ids.p1, 'anthropic'), {
+    promptId: ids.p1, engine: 'anthropic', checked: 4, positive: 2, failed: 0, skipped: 1, latest: { day: '2026-11-17', positive: false },
+    search: { checked: 1, positive: 1, cited: 1, latest: { day: '2026-11-16', positive: true } },
+    plain: { checked: 3, positive: 1, latest: { day: '2026-11-17', positive: false } },
+  });
+  assert.deepEqual(row(ids.p1, 'openai').search, { checked: 1, positive: 0, cited: 0, latest: { day: '2026-11-16', positive: false } });
+  assert.deepEqual(row(ids.p2, 'anthropic').search, { checked: 1, positive: 1, cited: 0, latest: { day: '2026-11-16', positive: true } });
+  assert.deepEqual(row(ids.p2, 'gemini').search, { checked: 0, positive: 0, cited: 0, latest: null });
+});
+
+test('prompts drill-down: each answer’s mode and its sources, at most 20, as plain strings; still 2 D1 calls', async () => {
+  const { env, ids } = await searchWorld();
+  const cookie = await signIn(env, ids.a);
+  const { calls, body } = await counted(env, `/api/dashboard/prompts?prompt=${ids.p1}&day=2026-11-16`, cookie);
+  assert.equal(calls, 2);
+  assert.deepEqual(body.answers.map(a => [a.engine, a.mode]), [['anthropic', 'search'], ['openai', 'search'], ['gemini', null]]);
+  assert.deepEqual(body.answers[0].citations, [
+    { url: 'https://www.sampleledgerco.example/services', domain: 'www.sampleledgerco.example', title: 'Services' },
+    { url: 'https://directory.example/x', domain: 'directory.example', title: 'A directory' },
+  ]);
+  assert.deepEqual(body.answers[2].citations, []);
+  const plain = (await counted(env, `/api/dashboard/prompts?prompt=${ids.p1}&day=2026-11-17`, cookie)).body;
+  assert.deepEqual([plain.answers[0].mode, plain.answers[0].citations], ['plain', []]);
+  // A search answer with no sources lists none.
+  const brandDay = (await counted(env, `/api/dashboard/prompts?prompt=${ids.p2}&day=2026-11-16`, cookie)).body;
+  assert.deepEqual([brandDay.answers[0].mode, brandDay.answers[0].citations], ['search', []]);
+  // More than 20 stored, malformed entries and non-string values: cut to 20, every value a string.
+  const many = Array.from({ length: 25 }, (_, i) => ({ url: `https://s${i}.example/`, domain: `s${i}.example`, title: i === 0 ? 7 : `Source ${i}` }));
+  await run(env.DB, 'UPDATE checks SET citations_json = ? WHERE id = ?', JSON.stringify([null, 'x', ...many]), ids.s1);
+  const cut = (await counted(env, `/api/dashboard/prompts?prompt=${ids.p1}&day=2026-11-16`, cookie)).body.answers[0].citations;
+  assert.equal(cut.length, 20);
+  assert.deepEqual(cut[0], { url: 'https://s0.example/', domain: 's0.example', title: '' });
+  assert.ok(cut.every(c => typeof c.url === 'string' && typeof c.domain === 'string' && typeof c.title === 'string'));
+  await run(env.DB, "UPDATE checks SET citations_json = 'not json' WHERE id = ?", ids.s1);
+  assert.deepEqual((await counted(env, `/api/dashboard/prompts?prompt=${ids.p1}&day=2026-11-16`, cookie)).body.answers[0].citations, []);
+});
+
+test('cross-account: the search counts, cited counts and sources of another account never show', async () => {
+  const { env, ids } = await searchWorld();
+  const cookieA = await signIn(env, ids.a);
+  const cookieB = await signIn(env, ids.b);
+  const over = (await counted(env, `/api/dashboard/overview?from=${FROM}&to=${TO}`, cookieA)).body;
+  const grid = (await counted(env, `/api/dashboard/prompts?from=${FROM}&to=${TO}`, cookieA)).body;
+  const day = (await counted(env, `/api/dashboard/prompts?prompt=${ids.p1}&day=2026-11-16`, cookieA)).body;
+  for (const body of [over, grid, day]) {
+    const s = JSON.stringify(body);
+    assert.ok(!s.includes('otherfirm.example') && !s.includes('B secret source') && !s.includes('Account B'), s.slice(0, 80));
+  }
+  assert.ok(!over.totals.some(t => t.engine === 'perplexity'));
+  // A cannot read B's search answer by its prompt id; B reads its own, with its source.
+  const res = await get(env, `/api/dashboard/prompts?prompt=${ids.pB}&day=2026-11-16`, cookieA);
+  assert.equal(res.status, 404);
+  const b = (await counted(env, `/api/dashboard/prompts?prompt=${ids.pB}&day=2026-11-16`, cookieB)).body;
+  const perplexity = b.answers.find(a => a.engine === 'perplexity');
+  assert.deepEqual([perplexity.mode, perplexity.citations.map(c => c.title)], ['search', ['B secret source']]);
+  const bOver = (await counted(env, `/api/dashboard/overview?from=${FROM}&to=${TO}`, cookieB)).body;
+  assert.deepEqual(bOver.totals.map(t => [t.engine, t.searchCategoryChecks, t.cited]), [['anthropic', 0, 0], ['openai', 0, 0], ['perplexity', 1, 1], ['gemini', 0, 0]]);
+  const bGrid = (await counted(env, `/api/dashboard/prompts?from=${FROM}&to=${TO}`, cookieB)).body;
+  assert.ok(!JSON.stringify(bGrid).includes('Sample Ledger'));
+  assert.deepEqual(bGrid.rows.find(r => r.engine === 'perplexity').search.cited, 1);
 });
 
 // --- GET /api/dashboard/reports ---

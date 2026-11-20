@@ -11,6 +11,9 @@
 //
 // Built for Workers Free: one check per invocation, about 3 D1 calls and 1 engine call per check (plus 1 name
 // call for a category prompt's answer, worker/lib/names.js), 3 subrequests per fan-out page, counting done in SQL.
+// Web search days (Phase 7b): on the SEARCH_DAYS weekdays (UTC) a check asks its engine with web search and keeps
+// the answer's citations (Claude, ChatGPT, Perplexity and Gemini alike). A search check makes the same D1 calls and
+// subrequests.
 // Nothing here logs a prompt, an answer or a key.
 import { RUN_STATUSES, canRun, limitsFor, enginesFor, capOf, costCapUsd } from './plans.js';
 import { ENGINES, ENGINE_IDS, engineById, configured } from './engines/index.js';
@@ -44,6 +47,43 @@ const errorCode = e => String((e && e.message) || 'error').split(':')[0].slice(0
 const parseList = json => { try { const v = JSON.parse(json); return Array.isArray(v) ? v : []; } catch { return []; } };
 
 export { capOf };
+
+// --- Web search days ---
+
+// SEARCH_DAYS: UTC weekdays as getUTCDay() numbers (0 Sunday to 6 Saturday), comma-separated, e.g. "1,5" for
+// Monday and Friday. Strict: each item is one digit 0 to 6 (spaces around commas allowed); anything else makes the
+// whole value invalid. Empty means no search days; invalid means none too, and is logged. Returns a sorted list.
+export function parseSearchDays(value) {
+  const s = String(value ?? '').trim();
+  if (!s) return [];
+  const items = s.split(',').map(x => x.trim());
+  if (!items.every(x => /^[0-6]$/.test(x))) {
+    console.error('search_days_invalid');
+    return [];
+  }
+  return [...new Set(items.map(Number))].sort((a, b) => a - b);
+}
+
+// 'search' when the run date's UTC weekday is in SEARCH_DAYS, otherwise 'plain', for every engine (Perplexity
+// included: its API searches only when its web_search tool is sent). The day decides: fan-out messages carry no
+// mode. `engine` is kept in the signature so a per-engine rule stays a one-line change.
+export function checkMode(env, engine, day) {
+  const weekday = new Date(`${day}T00:00:00Z`).getUTCDay();
+  return parseSearchDays(env && env.SEARCH_DAYS).includes(weekday) ? 'search' : 'plain';
+}
+
+// Is the brand's own site among the citations? 1 when any citation's domain is the brand's domain or a subdomain
+// of it, 0 when there are citations but none is, null when there are none (and in plain mode). A look-alike
+// ("evilsampleledger.example") is not a subdomain of "sampleledger.example".
+export function citedBrand(citations, brandDomain) {
+  if (!Array.isArray(citations) || !citations.length) return null;
+  const own = String(brandDomain ?? '').trim().toLowerCase().replace(/\.$/, '').replace(/^www\./, '');
+  if (!own) return 0;
+  return citations.some(c => {
+    const d = String((c && c.domain) ?? '').trim().toLowerCase().replace(/\.$/, '').replace(/^www\./, '');
+    return d === own || d.endsWith(`.${own}`);
+  }) ? 1 : 0;
+}
 
 async function sendAll(queue, bodies) {
   for (let i = 0; i < bodies.length; i += SEND_BATCH_MAX) {
@@ -176,13 +216,17 @@ const CHECK_SQL = `SELECT p.id AS prompt_id, p.kind, p.text, p.active AS prompt_
 const loadCheck = (env, promptId, engine, day) => env.DB.prepare(CHECK_SQL)
   .bind(engine, day, engine, day, ...ENGINE_IDS, `${day.slice(0, 8)}01`, day, day, promptId).first();
 
-const INSERT_CHECK = 'INSERT INTO checks (account_id, brand_id, prompt_id, engine, run_date, model, status, error, answer, named, recognised, latency_ms, cost_micros, names_source, names_cost_micros, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)';
+const INSERT_CHECK = 'INSERT INTO checks (account_id, brand_id, prompt_id, engine, run_date, model, status, error, answer, named, recognised, latency_ms, cost_micros, names_source, names_cost_micros, mode, citations_json, cited, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)';
 const INSERT_MENTION = 'INSERT INTO mentions (check_id, brand_id, run_date, name, tracked) VALUES ((SELECT id FROM checks WHERE prompt_id = ? AND engine = ? AND run_date = ?), ?, ?, ?, ?)';
 const UPSERT_USAGE = 'INSERT INTO usage_daily (account_id, engine, day, calls, cost_micros) VALUES (?, ?, ?, 1, ?) ' +
   'ON CONFLICT(account_id, engine, day) DO UPDATE SET calls = calls + 1, cost_micros = cost_micros + excluded.cost_micros';
-const UPSERT_ROLLUP = 'INSERT INTO daily_rollups (brand_id, engine, day, category_checks, named, brand_checks, recognised, failed, skipped) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ' +
+// The search_* counters and cited count ok search-mode checks only; the others count both modes.
+const UPSERT_ROLLUP = 'INSERT INTO daily_rollups (brand_id, engine, day, category_checks, named, brand_checks, recognised, failed, skipped, ' +
+  'search_category_checks, search_named, search_brand_checks, search_recognised, cited) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ' +
   'ON CONFLICT(brand_id, engine, day) DO UPDATE SET category_checks = category_checks + excluded.category_checks, named = named + excluded.named, ' +
-  'brand_checks = brand_checks + excluded.brand_checks, recognised = recognised + excluded.recognised, failed = failed + excluded.failed, skipped = skipped + excluded.skipped';
+  'brand_checks = brand_checks + excluded.brand_checks, recognised = recognised + excluded.recognised, failed = failed + excluded.failed, skipped = skipped + excluded.skipped, ' +
+  'search_category_checks = search_category_checks + excluded.search_category_checks, search_named = search_named + excluded.search_named, ' +
+  'search_brand_checks = search_brand_checks + excluded.search_brand_checks, search_recognised = search_recognised + excluded.search_recognised, cited = cited + excluded.cited';
 
 // Stores one check with its mentions and counts in one batch (one transaction). The check row is a plain
 // INSERT: a second delivery of the same message breaks the unique key, the whole batch rolls back and nothing
@@ -195,6 +239,7 @@ async function storeCheck(env, row, engine, day, outcome, now, replace = null) {
   const db = env.DB;
   const ok = outcome.status === 'ok';
   const category = row.kind === 'category';
+  const searched = ok && outcome.mode === 'search';
   const statements = [];
   if (replace && (replace.status === 'failed' || replace.status === 'skipped')) {
     const column = replace.status; // 'failed' or 'skipped': the two column names, never caller text
@@ -209,7 +254,8 @@ async function storeCheck(env, row, engine, day, outcome, now, replace = null) {
     db.prepare(INSERT_CHECK).bind(
       row.account_id, row.brand_id, row.prompt_id, engine, day, outcome.model ?? null, outcome.status, outcome.error ?? null,
       outcome.answer ?? null, outcome.named ?? null, outcome.recognised ?? null, outcome.latencyMs ?? null, outcome.costMicros ?? 0,
-      outcome.namesSource ?? null, outcome.namesCostMicros ?? null, now,
+      outcome.namesSource ?? null, outcome.namesCostMicros ?? null,
+      outcome.mode ?? null, outcome.citations ? JSON.stringify(outcome.citations) : null, outcome.cited ?? null, now,
     ),
   );
   for (const m of outcome.mentions || []) {
@@ -221,6 +267,9 @@ async function storeCheck(env, row, engine, day, outcome, now, replace = null) {
     ok && category ? 1 : 0, ok && category && outcome.named ? 1 : 0,
     ok && !category ? 1 : 0, ok && !category && outcome.recognised ? 1 : 0,
     outcome.status === 'failed' ? 1 : 0, outcome.status === 'skipped' ? 1 : 0,
+    searched && category ? 1 : 0, searched && category && outcome.named ? 1 : 0,
+    searched && !category ? 1 : 0, searched && !category && outcome.recognised ? 1 : 0,
+    searched && outcome.cited === 1 ? 1 : 0,
   ));
   try {
     await db.batch(statements);
@@ -270,7 +319,10 @@ export async function handleCheck(env, body, message, deps = {}) {
   if (row.done && !replace) return 'duplicate';
   if (!canRun(row.status) || !row.prompt_active || !row.brand_active || !enginesFor(env, row).includes(engine)) return 'stopped';
 
-  const store = async outcome => ((await storeCheck(env, row, engine, day, outcome, now, replace)) ? outcome.status : 'duplicate');
+  // Every row records the mode its day called for, a skipped or failed one included.
+  const mode = checkMode(env, engine, day);
+  const search = mode === 'search';
+  const store = async outcome => ((await storeCheck(env, row, engine, day, { ...outcome, mode }, now, replace)) ? outcome.status : 'duplicate');
   const overAccount = row.month_micros >= costCapUsd(env, row) * 1e6;
   const overDay = row.day_micros >= capOf(env.DAILY_SPEND_CAP_USD) * 1e6;
   if (overAccount || overDay) return store({ status: 'skipped', error: 'cost_cap' });
@@ -286,10 +338,12 @@ export async function handleCheck(env, body, message, deps = {}) {
       .results.map(c => ({ name: c.name, aliases: parseList(c.aliases_json) }))
     : [];
 
+  // A search that fails is retried and then stored as failed like any engine failure: it is never asked again
+  // without search, so a search day's results are all search answers.
   const started = Date.now();
   let result;
   try {
-    result = await client.ask(env, row.text, fetchFn);
+    result = await client.ask(env, row.text, fetchFn, { search });
   } catch (e) {
     const known = e && typeof e.retryable === 'boolean' && /^[a-z]+_[a-z0-9_]+$/.test(e.message);
     const attempts = Number(message && message.attempts) || 1;
@@ -301,7 +355,8 @@ export async function handleCheck(env, body, message, deps = {}) {
   }
   if (!result) return store({ status: 'skipped', error: 'unconfigured' });
   const latencyMs = Date.now() - started;
-  const engineCost = estimateCostMicros(engine, result.pricedAs || result.model, result.usage);
+  const engineCost = estimateCostMicros(engine, result.pricedAs || result.model, result.usage, search ? result.searches : 0);
+  const citations = search ? (Array.isArray(result.citations) ? result.citations : []) : null;
 
   // A category answer's other names: one call to NAMES_MODEL (names.js), falling back to the list-line rule. It
   // never fails or retries the check. Its cost goes into the check's cost and so into usage_daily for this engine,
@@ -318,6 +373,8 @@ export async function handleCheck(env, body, message, deps = {}) {
     costMicros: engineCost + (found ? found.costMicros : 0),
     namesSource: found ? found.source : null,
     namesCostMicros: found ? found.costMicros : null,
+    citations,
+    cited: search ? citedBrand(citations, row.domain) : null,
     mentions: category ? otherNames(result.answer, brand, competitors, found.names) : [],
   });
 }
@@ -341,7 +398,7 @@ export async function handleDeadLetter(env, body, deps = {}) {
   const row = await loadCheck(env, promptId, engine, day);
   if (!row) return 'gone';
   if (row.done) return 'duplicate';
-  return (await storeCheck(env, row, engine, day, { status: 'failed', error: 'dead_letter' }, now)) ? 'failed' : 'duplicate';
+  return (await storeCheck(env, row, engine, day, { status: 'failed', error: 'dead_letter', mode: checkMode(env, engine, day) }, now)) ? 'failed' : 'duplicate';
 }
 
 const isDeadLetterQueue = name => /-dlq(?:-|$)/.test(String(name || ''));
@@ -381,7 +438,7 @@ const megabytes = bytes => `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 // Returns { day, subject, lines, checks } (checks: the rows stored for that day).
 export async function buildDigest(env, now = Date.now(), day = dayOf(now - DAY_MS)) {
   const db = env.DB;
-  const [byStatus, pages, total, spend, names] = await db.batch([
+  const [byStatus, pages, total, spend, names, searched] = await db.batch([
     db.prepare('SELECT engine, status, error, COUNT(*) AS n FROM checks WHERE run_date = ? GROUP BY engine, status, error').bind(day),
     // Whole-number division: the page size is written into the SQL, because a bound number would make it a real.
     db.prepare(`SELECT COALESCE(SUM((n + ${FANOUT_PAGE - 1}) / ${FANOUT_PAGE}), 0) AS pages FROM (SELECT COUNT(DISTINCT prompt_id) AS n FROM checks WHERE run_date = ? GROUP BY brand_id)`)
@@ -390,6 +447,11 @@ export async function buildDigest(env, now = Date.now(), day = dayOf(now - DAY_M
     db.prepare('SELECT engine, SUM(calls) AS calls, SUM(cost_micros) AS micros FROM usage_daily WHERE day = ? GROUP BY engine').bind(day),
     db.prepare(`SELECT SUM(names_source = 'ai') AS ai, SUM(names_source = 'rule') AS rule, COALESCE(SUM(names_cost_micros), 0) AS micros
       FROM checks WHERE run_date = ?`).bind(day),
+    // Search-mode checks by engine: how many, how many ok, their citations, how many cited the brand's own site,
+    // and what they cost (the search fees included).
+    db.prepare(`SELECT engine, COUNT(*) AS n, SUM(status = 'ok') AS ok, COALESCE(SUM(json_array_length(citations_json)), 0) AS citations,
+        COALESCE(SUM(cited = 1), 0) AS cited, COALESCE(SUM(cost_micros), 0) AS micros
+      FROM checks WHERE run_date = ? AND mode = 'search' GROUP BY engine`).bind(day),
   ]);
   let leftOut = null;
   let planned = null;
@@ -433,6 +495,13 @@ export async function buildDigest(env, now = Date.now(), day = dayOf(now - DAY_M
   lines.push(`Spend: ${dollars(spendTotal)} (estimated from token counts; DAILY_SPEND_CAP_USD is ${capOf(env.DAILY_SPEND_CAP_USD)})`);
   const n = names.results[0] || {};
   lines.push(`Other names found by AI: ${n.ai || 0} checks; by the rule: ${n.rule || 0} checks. Name-cleaning spend: ${dollars(n.micros)} (part of the spend above)`);
+  // Web search mode (the SEARCH_DAYS weekdays, every engine).
+  const sum = key => searched.results.reduce((t, r) => t + (Number(r[key]) || 0), 0);
+  lines.push(`Web search checks: ${sum('n')} (ok ${sum('ok')}); citations: ${sum('citations')}; checks citing the brand's own site: ${sum('cited')}`);
+  const searchSpend = [...known, ...[...new Set(searched.results.map(r => r.engine))].filter(id => !known.includes(id)).sort()]
+    .map(id => searched.results.find(r => r.engine === id)).filter(Boolean)
+    .map(r => `${engineById(r.engine) ? engineById(r.engine).label : r.engine} ${dollars(r.micros)}`);
+  lines.push(`Web search spend: ${searchSpend.length ? searchSpend.join(', ') : 'none'} (part of the spend above)`);
   lines.push(leftOut === null
     ? 'Brands left out by DAILY_CHECK_CAP: not available'
     : `Brands left out by DAILY_CHECK_CAP (${Math.floor(capOf(env.DAILY_CHECK_CAP))} checks a day), at the current setup: ${leftOut}`);

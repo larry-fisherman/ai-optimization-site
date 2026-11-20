@@ -9,7 +9,7 @@ import { MAX_BODY_BYTES, parseEmail, accountEmailKey } from './validate.js';
 import { verifyTurnstile } from './turnstile.js';
 import { hashIp } from './limits.js';
 import { sendEmail } from './resend.js';
-import { escapeHtml } from './report.js';
+import { dashboardUrl, emailHtml, textFooter, h1, p, button, fallbackLink } from './email-layout.js';
 import { RUN_STATUSES, READ_STATUSES, canRead } from './plans.js';
 
 // The __Host- prefix makes the browser refuse the cookie unless it is Secure, has Path=/ and no Domain.
@@ -130,23 +130,27 @@ export async function findLoginAccount(db, emailKey) {
   ).bind(emailKey, ...READ_STATUSES, ...RUN_STATUSES).first();
 }
 
-// The sign-in email. Draft wording for the owner to approve. Every value is escaped in the HTML part.
-export function renderLoginEmail(link, minutes) {
-  const life = minutes === 1 ? '1 minute' : `${minutes} minutes`;
-  const intro = 'Use this link to sign in to your Legible dashboard:';
+// The sign-in email, in the shared layout (email-layout.js). Draft wording for the owner to approve. Every
+// value is escaped in the HTML part. `minutes` is LOGIN_LINK_TTL_MIN and `days` SESSION_TTL_DAYS, as in force.
+export const LOGIN_IGNORE = 'If you didn’t ask for this, you can ignore it.';
+export const LOGIN_WHY = 'You’re receiving this because someone asked to sign in to Legible with this email address.';
+const count = (n, one, many) => (n === 1 ? `1 ${one}` : `${n} ${many}`);
+export function renderLoginEmail(link, minutes, { days = DEFAULT_SESSION_TTL_DAYS, dashboard = dashboardUrl() } = {}) {
+  const life = count(minutes, 'minute', 'minutes');
+  const intro = 'Use the button below to sign in to your Legible dashboard on this device.';
+  const stay = `You’ll stay signed in there for ${count(days, 'day', 'days')}, so you won’t need a new link each time you visit.`;
   const once = `The link works once and expires in ${life}.`;
-  const ignore = 'If you did not ask for it, you can ignore this email.';
-  const foot = 'Legible Technologies. Questions: contact@legibletechnologies.com';
-  const text = [intro, '', link, '', once, ignore, '', foot].join('\n');
-  const html = [
-    '<div style="font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:1.5;color:#111;max-width:600px">',
-    `<p>${escapeHtml(intro)}</p>`,
-    `<p><a href="${escapeHtml(link)}">Sign in to Legible</a></p>`,
-    `<p>Or copy this address into your browser:<br>${escapeHtml(link)}</p>`,
-    `<p>${escapeHtml(once)} ${escapeHtml(ignore)}</p>`,
-    `<p style="color:#555;font-size:13px">${escapeHtml(foot)}</p>`,
-    '</div>',
+  const text = ['Sign in to Legible', '', intro.replace('the button below', 'the link below'), stay, '', link, '', once, LOGIN_IGNORE, '', ...textFooter({ why: LOGIN_WHY, dashboard })].join('\n');
+  const body = [
+    h1('Sign in to Legible'),
+    p(intro, { margin: '12px 0 8px' }),
+    p(stay),
+    button(link, 'Sign in to your dashboard'),
+    fallbackLink(link),
+    p(once, { muted: true, small: true, margin: '0 0 4px' }),
+    p(LOGIN_IGNORE, { muted: true, small: true, margin: '0' }),
   ].join('\n');
+  const html = emailHtml({ title: LOGIN_SUBJECT, preheader: `Your sign-in link. It works once and expires in ${life}.`, body, why: LOGIN_WHY, dashboard });
   return { subject: LOGIN_SUBJECT, html, text };
 }
 
@@ -191,7 +195,7 @@ export async function deliverLoginLink(env, deps, emailKey, origin) {
     if (!account) return false;
     const minutes = linkTtlMinutes(env);
     const token = await createLoginToken(env, account.id, minutes, deps.now);
-    const mail = renderLoginEmail(`${origin}${LOGIN_PATH}#t=${token}`, minutes);
+    const mail = renderLoginEmail(`${origin}${LOGIN_PATH}#t=${token}`, minutes, { days: sessionTtlDays(env), dashboard: dashboardUrl(env) });
     await sendEmail(env, { to: account.email, subject: mail.subject, html: mail.html, text: mail.text }, deps.fetch);
     return true;
   } catch (e) {

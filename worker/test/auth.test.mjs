@@ -264,17 +264,29 @@ test('request: an account’s address gets one email with a /login#t= link on th
   const token = tokenIn(mail);
   assert.match(token, TOKEN);
   assert.deepEqual(mail.text.split('\n'), [
-    'Use this link to sign in to your Legible dashboard:',
+    'Sign in to Legible',
+    '',
+    'Use the link below to sign in to your Legible dashboard on this device.',
+    'You’ll stay signed in there for 30 days, so you won’t need a new link each time you visit.',
     '',
     `https://site.test/login#t=${token}`,
     '',
     'The link works once and expires in 15 minutes.',
-    'If you did not ask for it, you can ignore this email.',
+    'If you didn’t ask for this, you can ignore it.',
     '',
-    'Legible Technologies. Questions: contact@legibletechnologies.com',
+    '--',
+    'Legible Technologies',
+    'Your dashboard: https://legibletechnologies.com/dashboard',
+    'Questions: contact@legibletechnologies.com',
+    'You’re receiving this because someone asked to sign in to Legible with this email address.',
   ]);
-  assert.ok(mail.html.includes(`<a href="https://site.test/login#t=${token}">`));
+  // The HTML part: the shared layout, the button and the plain address both carry the link.
+  assert.ok(mail.html.startsWith('<!doctype html>'));
+  assert.equal(mail.html.split(`href="https://site.test/login#t=${token}"`).length - 1, 2, 'the button and the fallback address');
+  assert.ok(mail.html.includes('Sign in to your dashboard</a>'));
+  assert.ok(mail.html.includes('You’ll stay signed in there for 30 days'));
   assert.ok(mail.html.includes('works once and expires in 15 minutes'));
+  assert.ok(!/<script|<link\b|<img\b/i.test(mail.html), 'no script, external CSS or image');
   assert.ok(!/lucas|founder/i.test(mail.text + mail.html + mail.subject));
   // Only the hash is stored, with the 15 minute expiry.
   assert.deepEqual(await rows(env.DB, 'SELECT * FROM login_tokens'), [{ token_hash: await hmacHex('fake-session-secret', token), account_id: id, created_at: NOW, expires_at: NOW + 15 * MIN, used_at: null }]);
@@ -285,11 +297,13 @@ test('request: the email values are escaped and the lifetime follows LOGIN_LINK_
   assert.ok(mail.html.includes('href="https://site.test/login#t=a&quot;b&lt;c&gt;&amp;d"'));
   assert.ok(!mail.html.includes('a"b<c>'));
   assert.ok(mail.text.includes('expires in 1 minute.'));
-  const env = makeEnv({ LOGIN_LINK_TTL_MIN: '30' });
+  const env = makeEnv({ LOGIN_LINK_TTL_MIN: '30', SESSION_TTL_DAYS: '7', SITE_URL: 'https://staging.site.test' });
   const net = makeNet();
   await addAccount(env.DB);
   await requestLink(env, net, 'owner@brand.test');
   assert.ok(net.mail[0].text.includes('expires in 30 minutes.'));
+  assert.ok(net.mail[0].text.includes('stay signed in there for 7 days'), 'the session length follows SESSION_TTL_DAYS');
+  assert.ok(net.mail[0].text.includes('Your dashboard: https://staging.site.test/dashboard'));
   assert.equal(await env.DB.prepare('SELECT expires_at FROM login_tokens').first('expires_at'), NOW + 30 * MIN);
 });
 

@@ -1,32 +1,67 @@
-// ChatGPT (via API): one plain OpenAI Responses call, no tools, so no web search.
+// ChatGPT (via API): one OpenAI Responses call. Plain mode has no tools, so no web search; search mode (Phase 7b)
+// adds OpenAI's web search tool.
 import { BLIND_SYSTEM } from '../anthropic.js';
-import { postJson, finishAnswer, tokenUsage, responsesText, configuredValue, pricedModel } from './http.js';
+import {
+  postJson, finishAnswer, tokenUsage, responsesText, configuredValue, pricedModel, timeoutFor, cleanCitations, stripMarkdownLinks,
+} from './http.js';
+
+export { stripMarkdownLinks };
 
 const ENGINE = 'openai';
 export const OPENAI_URL = 'https://api.openai.com/v1/responses';
 // Small GPT models can spend output tokens on reasoning before they write, so the ceiling is higher than
 // the other engines' and the effort is set low. usage.output_tokens includes the reasoning tokens.
 export const OPENAI_MAX_OUTPUT_TOKENS = 800;
+// Search mode: the search results and the longer answer need more room.
+export const OPENAI_SEARCH_MAX_OUTPUT_TOKENS = 2000;
+
+// OpenAI tags the links it cites with utm_source=openai; the stored URL is the source's own.
+function untagged(url) {
+  try {
+    const u = new URL(url);
+    if (u.searchParams.get('utm_source') !== 'openai') return url;
+    u.searchParams.delete('utm_source');
+    return u.href;
+  } catch {
+    return url;
+  }
+}
 
 // Returns { answer, usage, model, pricedAs } (model: the id the provider answered with; pricedAs: the id to cost it by), or null when the key or OPENAI_MODEL is empty.
+// With { search: true } it also returns citations (the message's url annotations, without utm_source=openai) and
+// searches (the web_search_call items in the output).
 // A response with status "incomplete" (the ceiling was reached) is used as far as it got; no text at all
 // is Error('openai_empty').
-export async function ask(env, prompt, fetchFn = fetch, { timeoutMs } = {}) {
+export async function ask(env, prompt, fetchFn = fetch, { timeoutMs, search = false } = {}) {
   const key = configuredValue(env.OPENAI_API_KEY);
   const model = configuredValue(env.OPENAI_MODEL);
   if (!key || !model) return null;
-  const data = await postJson(ENGINE, OPENAI_URL, { Authorization: `Bearer ${key}` }, {
+  const body = {
     model,
     instructions: BLIND_SYSTEM,
     input: prompt,
-    max_output_tokens: OPENAI_MAX_OUTPUT_TOKENS,
+    max_output_tokens: search ? OPENAI_SEARCH_MAX_OUTPUT_TOKENS : OPENAI_MAX_OUTPUT_TOKENS,
     reasoning: { effort: 'low' },
-  }, fetchFn, timeoutMs);
+  };
+  if (search) body.tools = [{ type: 'web_search' }];
+  const data = await postJson(ENGINE, OPENAI_URL, { Authorization: `Bearer ${key}` }, body, fetchFn, timeoutFor(timeoutMs, search));
   const usage = data.usage || {};
-  return {
-    answer: finishAnswer(ENGINE, responsesText(data)),
+  const out = {
+    answer: finishAnswer(ENGINE, search ? stripMarkdownLinks(responsesText(data)) : responsesText(data)),
     usage: tokenUsage(usage.input_tokens, usage.output_tokens),
     model: typeof data.model === 'string' && data.model ? data.model : model,
     pricedAs: pricedModel(model, data.model),
   };
+  if (!search) return out;
+  const output = Array.isArray(data.output) ? data.output : [];
+  const raw = [];
+  for (const item of output) {
+    if (!item || item.type !== 'message' || !Array.isArray(item.content)) continue;
+    for (const part of item.content) {
+      for (const a of Array.isArray(part && part.annotations) ? part.annotations : []) {
+        if (a && typeof a.url === 'string') raw.push({ url: untagged(a.url), title: a.title });
+      }
+    }
+  }
+  return { ...out, citations: cleanCitations(raw), searches: output.filter(item => item && item.type === 'web_search_call').length };
 }

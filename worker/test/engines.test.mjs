@@ -2,13 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { BLIND_SYSTEM, ANTHROPIC_URL } from '../lib/anthropic.js';
-import { PRICES, DEFAULT_PRICE, priceFor, estimateCostMicros } from '../lib/engines/pricing.js';
+import { PRICES, DEFAULT_PRICE, priceFor, estimateCostMicros, SEARCH_FEES, DEFAULT_SEARCH_FEE } from '../lib/engines/pricing.js';
 import { ask as askAnthropic } from '../lib/engines/anthropic.js';
-import { ask as askOpenai, OPENAI_URL } from '../lib/engines/openai.js';
+import { ask as askOpenai, OPENAI_URL, stripMarkdownLinks } from '../lib/engines/openai.js';
 import { ask as askGemini, geminiUrl } from '../lib/engines/gemini.js';
 import { ask as askPerplexity, PERPLEXITY_URL } from '../lib/engines/perplexity.js';
 import { ENGINES, ENGINE_IDS, engineById, configured } from '../lib/engines/index.js';
-import { ENGINE_TIMEOUT_MS, MAX_ANSWER, pricedModel } from '../lib/engines/http.js';
+import {
+  ENGINE_TIMEOUT_MS, MAX_ANSWER, pricedModel, SEARCH_TIMEOUT_MS, timeoutFor, cleanCitations, MAX_CITATIONS, MAX_CITATION_URL, MAX_CITATION_TITLE,
+} from '../lib/engines/http.js';
 import { handleAdminProbe } from '../lib/admin.js';
 import worker from '../index.js';
 
@@ -426,4 +428,254 @@ test('clients: model is the id the provider returned; pricedAs is the configured
   const out = await res.json();
   assert.equal(out.model, 'gpt-5.4-nano-2026-03-17');
   assert.equal(out.costMicros, Math.ceil(48 * 0.20 + 192 * 1.25));
+});
+
+// --- Web search mode (Phase 7b) ---
+// Response bodies in the shapes the live calls of 2026-11-19 returned, with fake sources and the measured usage.
+
+const SEARCH = {
+  anthropic: () => ({
+    model: 'claude-test-model-20261101',
+    content: [
+      { type: 'thinking', thinking: 'The user wants local bookkeepers.', signature: 'sig' },
+      { type: 'server_tool_use', id: 'srvtoolu_1', name: 'web_search', input: { query: 'bookkeepers Anytown' } },
+      { type: 'web_search_tool_result', tool_use_id: 'srvtoolu_1', content: [
+        { type: 'web_search_result', url: 'https://directory.test/bookkeepers', title: 'Bookkeepers in Anytown', encrypted_content: 'opaque', page_age: '2026-10-01' },
+        { type: 'web_search_result', url: 'https://other.test/firms', title: 'Other firms', encrypted_content: 'opaque' },
+        { type: 'web_search_result', url: 'javascript:void(0)', title: 'Bad', encrypted_content: 'opaque' },
+      ] },
+      { type: 'thinking', thinking: 'Now answer.', signature: 'sig2' },
+      { type: 'text', text: 'Here are some options. ' },
+      { type: 'text', text: 'Sample Ledger Co. offers bookkeeping', citations: [{ type: 'web_search_result_location', url: 'https://www.SampleLedger.example/services', title: 'Services | Sample Ledger Co.', cited_text: 'We keep the books.' }] },
+      { type: 'text', text: ' and Harbour Lane Accounts is nearby.', citations: [
+        { type: 'web_search_result_location', url: 'https://directory.test/bookkeepers', title: 'Bookkeepers in Anytown', cited_text: 'Harbour Lane' },
+        { type: 'web_search_result_location', url: 'https://directory.test/bookkeepers', title: 'Bookkeepers in Anytown', cited_text: 'again' },
+      ] },
+    ],
+    usage: { input_tokens: 28933, output_tokens: 1590, server_tool_use: { web_search_requests: 1 } },
+  }),
+  openai: () => ({
+    model: 'gpt-test-model-2026-11-01', status: 'completed',
+    output: [
+      { type: 'reasoning', summary: [] },
+      { type: 'web_search_call', id: 'ws_1', status: 'completed', action: { type: 'search', query: 'bookkeepers Anytown' } },
+      { type: 'message', role: 'assistant', content: [{
+        type: 'output_text',
+        text: 'Sample Ledger Co. offers bookkeeping ([sampleledger.example](https://sampleledger.example/?utm_source=openai)). Harbour Lane Accounts is another option ([directory.test](https://directory.test/list?city=anytown&utm_source=openai)).',
+        annotations: [
+          { type: 'url_citation', start_index: 37, end_index: 99, url: 'https://sampleledger.example/?utm_source=openai', title: 'Sample Ledger Co.' },
+          { type: 'url_citation', start_index: 140, end_index: 210, url: 'https://directory.test/list?city=anytown&utm_source=openai', title: 'Bookkeepers in Anytown' },
+        ],
+      }] },
+    ],
+    usage: { input_tokens: 8834, output_tokens: 277 },
+  }),
+  perplexity: () => ({
+    model: 'perplexity/test-model',
+    output: [
+      { type: 'search_results', queries: ['bookkeepers Anytown', 'bookkeeping firms Anytown'], results: [
+        { id: 1, date: '2026-11-01', last_updated: '2026-11-10', snippet: 'Bookkeeping for small firms.', url: 'https://openbookkeeping.test/', title: 'Open Bookkeeping' },
+        { id: 2, date: '2026-10-01', snippet: 'A directory.', link: 'https://directory.test/anytown', title: 'Anytown directory' },
+        { id: 3, snippet: 'No address for this one.' },
+        { id: 4, snippet: 'Not a web page.', url: 'ftp://files.test/list' },
+      ] },
+      { type: 'message', content: [{ type: 'output_text', text: 'Try [openbookkeeping.test](https://openbookkeeping.test/) for small-business books.', annotations: [] }] },
+    ],
+    usage: { input_tokens: 140, output_tokens: 1200, cost: { currency: 'USD', input_cost: 0.00014, output_cost: 0.0012, tool_calls_cost: 0.0025, cache_creation_cost: 0.00105, total_cost: 0.00489 } },
+  }),
+  gemini: () => ({
+    candidates: [{
+      content: { role: 'model', parts: [{ text: 'Sample Ledger Co. is a bookkeeping firm in Anytown.' }] },
+      finishReason: 'STOP',
+      groundingMetadata: {
+        webSearchQueries: ['bookkeepers Anytown'],
+        groundingChunks: [
+          { web: { uri: 'https://vertexaisearch.cloud.google.com/grounding-api-redirect/AbC1', title: 'sampleledger.example' } },
+          { web: { uri: 'https://vertexaisearch.cloud.google.com/grounding-api-redirect/XyZ2', title: 'directory.test' } },
+        ],
+        groundingSupports: [{ segment: { startIndex: 0, endIndex: 50 }, groundingChunkIndices: [0] }],
+      },
+    }],
+    usageMetadata: { promptTokenCount: 31, candidatesTokenCount: 251 }, modelVersion: 'gemini-test-model-001',
+  }),
+};
+
+test('search: each client sends its search tool, a longer ceiling where needed, and the 45 s timeout', async () => {
+  const bodies = {};
+  for (const [id, ask] of [['anthropic', askAnthropic], ['openai', askOpenai], ['gemini', askGemini], ['perplexity', askPerplexity]]) {
+    const fetchFn = async (_url, init) => { bodies[id] = JSON.parse(init.body); return json(SEARCH[id]()); };
+    await ask(ENV, PROMPT, fetchFn, { search: true });
+  }
+  assert.deepEqual(bodies.anthropic, {
+    model: 'claude-test-model', max_tokens: 1500, system: BLIND_SYSTEM, messages: [{ role: 'user', content: PROMPT }],
+    tools: [{ type: 'web_search_20250305', name: 'web_search', max_uses: 1 }],
+  });
+  assert.equal(bodies.anthropic.thinking, undefined, 'thinking is left at its default');
+  assert.deepEqual(bodies.openai, {
+    model: 'gpt-test-model', instructions: BLIND_SYSTEM, input: PROMPT, max_output_tokens: 2000, reasoning: { effort: 'low' }, tools: [{ type: 'web_search' }],
+  });
+  assert.deepEqual(bodies.gemini, {
+    systemInstruction: { parts: [{ text: BLIND_SYSTEM }] }, contents: [{ role: 'user', parts: [{ text: PROMPT }] }],
+    generationConfig: { maxOutputTokens: 500 }, tools: [{ google_search: {} }],
+  });
+  // Perplexity searches only when its tool is sent: plain mode (the shared plain test above) sends none.
+  assert.deepEqual(bodies.perplexity, { model: 'perplexity/test-model', instructions: BLIND_SYSTEM, input: PROMPT, max_output_tokens: 500, tools: [{ type: 'web_search' }] });
+  assert.equal(SEARCH_TIMEOUT_MS, 45000);
+  assert.equal(timeoutFor(undefined, true), 45000);
+  assert.equal(timeoutFor(undefined, false), ENGINE_TIMEOUT_MS);
+  assert.equal(timeoutFor(5, true), 5);
+  // The search timeout applies: a hang is still a retryable timeout in search mode, never a plain answer.
+  const hang = (_url, init) => new Promise((_resolve, reject) => init.signal.addEventListener('abort', () => reject(new Error('aborted'))));
+  await assert.rejects(askOpenai(ENV, PROMPT, hang, { search: true, timeoutMs: 5 }), e => e.message === 'openai_timeout' && e.retryable === true);
+});
+
+test('search: Claude joins its text blocks as they are, takes citations from them and then from the search results, and counts its searches', async () => {
+  const out = await askAnthropic(ENV, PROMPT, async () => json(SEARCH.anthropic()), { search: true });
+  assert.deepEqual(Object.keys(out), ['answer', 'usage', 'model', 'pricedAs', 'citations', 'searches']);
+  assert.equal(out.answer, 'Here are some options. Sample Ledger Co. offers bookkeeping and Harbour Lane Accounts is nearby.');
+  assert.deepEqual(out.citations, [
+    { url: 'https://www.sampleledger.example/services', domain: 'sampleledger.example', title: 'Services | Sample Ledger Co.' },
+    { url: 'https://directory.test/bookkeepers', domain: 'directory.test', title: 'Bookkeepers in Anytown' },
+    { url: 'https://other.test/firms', domain: 'other.test', title: 'Other firms' },
+  ]);
+  assert.equal(out.searches, 1);
+  assert.deepEqual(out.usage, { inputTokens: 28933, outputTokens: 1590 });
+  // A search answer with no inline citation still records the sources its search returned.
+  const quiet = SEARCH.anthropic();
+  quiet.content = quiet.content.map(b => (b.type === 'text' ? { type: 'text', text: b.text } : b));
+  assert.deepEqual((await askAnthropic(ENV, PROMPT, async () => json(quiet), { search: true })).citations.map(c => c.domain), ['directory.test', 'other.test']);
+  // Plain mode is unchanged: blocks joined by new lines, no citations or searches.
+  const plain = await askAnthropic(ENV, PROMPT, async () => json(SEARCH.anthropic()));
+  assert.deepEqual(Object.keys(plain), ['answer', 'usage', 'model', 'pricedAs']);
+});
+
+test('search: ChatGPT strips its inline markdown links and utm_source=openai, keeps the URLs as citations and counts its search calls', async () => {
+  const out = await askOpenai(ENV, PROMPT, async () => json(SEARCH.openai()), { search: true });
+  assert.equal(out.answer, 'Sample Ledger Co. offers bookkeeping (sampleledger.example). Harbour Lane Accounts is another option (directory.test).');
+  assert.deepEqual(out.citations, [
+    { url: 'https://sampleledger.example/', domain: 'sampleledger.example', title: 'Sample Ledger Co.' },
+    { url: 'https://directory.test/list?city=anytown', domain: 'directory.test', title: 'Bookkeepers in Anytown' },
+  ]);
+  assert.equal(out.searches, 1);
+  assert.deepEqual(out.usage, { inputTokens: 8834, outputTokens: 277 });
+  // A utm_source other than openai, and the other parameters, are left alone.
+  const other = SEARCH.openai();
+  other.output[2].content[0].annotations = [{ type: 'url_citation', url: 'https://directory.test/?utm_source=newsletter&a=1' }];
+  assert.deepEqual((await askOpenai(ENV, PROMPT, async () => json(other), { search: true })).citations,
+    [{ url: 'https://directory.test/?utm_source=newsletter&a=1', domain: 'directory.test', title: '' }]);
+  assert.equal(stripMarkdownLinks('See [a](https://x.test/1) and [b](http://y.test/(2)) or [c](ftp://z.test/).'), 'See a and b) or [c](ftp://z.test/).');
+});
+
+test('search: Gemini stores each grounding chunk title as the domain and bills its search queries', async () => {
+  const out = await askGemini(ENV, PROMPT, async () => json(SEARCH.gemini()), { search: true });
+  assert.equal(out.answer, 'Sample Ledger Co. is a bookkeeping firm in Anytown.');
+  assert.deepEqual(out.citations, [
+    { url: 'https://vertexaisearch.cloud.google.com/grounding-api-redirect/AbC1', domain: 'sampleledger.example', title: 'sampleledger.example' },
+    { url: 'https://vertexaisearch.cloud.google.com/grounding-api-redirect/XyZ2', domain: 'directory.test', title: 'directory.test' },
+  ]);
+  assert.equal(out.searches, 1);
+  // No grounding (the model chose not to search): no citations and nothing billed for search.
+  const none = SEARCH.gemini();
+  delete none.candidates[0].groundingMetadata;
+  const bare = await askGemini(ENV, PROMPT, async () => json(none), { search: true });
+  assert.deepEqual([bare.citations, bare.searches], [[], 0]);
+});
+
+test('search: Perplexity takes its sources from the search_results item (url or link), strips its markdown links and counts its queries', async () => {
+  const out = await askPerplexity(ENV, PROMPT, async () => json(SEARCH.perplexity()), { search: true });
+  assert.equal(out.answer, 'Try openbookkeeping.test for small-business books.');
+  assert.deepEqual(out.citations, [
+    { url: 'https://openbookkeeping.test/', domain: 'openbookkeeping.test', title: 'Open Bookkeeping' },
+    { url: 'https://directory.test/anytown', domain: 'directory.test', title: 'Anytown directory' },
+  ]);
+  assert.equal(out.searches, 2);
+  assert.equal(out.usage.costMicros, 4890, 'its reported cost, search included, still wins');
+  assert.equal(estimateCostMicros('perplexity', 'perplexity/sonar', out.usage, out.searches), 4890);
+  // Annotations, when present, come first; a search_results item without queries counts as one search.
+  const annotated = await askPerplexity(ENV, PROMPT, async () => json(CASES.perplexity.ok('An answer.')), { search: true });
+  assert.deepEqual(annotated.citations, [{ url: 'https://elsewhere.test/', domain: 'elsewhere.test', title: '' }]);
+  assert.equal(annotated.searches, 1);
+  const topLevel = await askPerplexity(ENV, PROMPT, async () => json({
+    output: [{ type: 'message', content: [{ type: 'output_text', text: 'An answer.' }] }],
+    citations: ['https://cited.test/a'], search_results: [{ url: 'https://found.test/b', title: 'Found' }, { url: 'https://cited.test/a' }],
+    usage: { input_tokens: 1, output_tokens: 1 },
+  }), { search: true });
+  assert.deepEqual(topLevel.citations, [
+    { url: 'https://cited.test/a', domain: 'cited.test', title: '' },
+    { url: 'https://found.test/b', domain: 'found.test', title: 'Found' },
+  ]);
+  assert.equal(topLevel.searches, 1);
+  // Plain mode sends no tool and keeps the answer's text as it came.
+  const plainBody = [];
+  const plain = await askPerplexity(ENV, PROMPT, async (_u, init) => { plainBody.push(JSON.parse(init.body)); return json(SEARCH.perplexity()); });
+  assert.equal(plainBody[0].tools, undefined);
+  assert.equal(plain.answer, 'Try [openbookkeeping.test](https://openbookkeeping.test/) for small-business books.');
+  // In plain mode (the probe without search) the shape is unchanged.
+  assert.deepEqual(Object.keys(await askPerplexity(ENV, PROMPT, async () => json(CASES.perplexity.ok('An answer.')))), ['answer', 'usage', 'model', 'pricedAs']);
+});
+
+test('citations: only http(s) URLs of at most 2,000 characters, no credentials, no repeats, at most 20', () => {
+  const long = `https://long.test/${'a'.repeat(MAX_CITATION_URL - 'https://long.test/'.length)}`;
+  assert.equal(long.length, 2000);
+  const out = cleanCitations([
+    { url: 'javascript:alert(1)' }, { url: 'data:text/html,hi' }, { url: 'ftp://files.test/x' }, { url: '/relative/path' },
+    { url: 'https://user:pass@creds.test/' }, { url: `${long}b` }, { url: 42 }, null, { url: '' },
+    { url: long }, { url: 'HTTP://WWW.Upper.Test/Path', title: `  A\n title  ${'t'.repeat(400)}` }, { url: 'http://www.upper.test/Path' },
+  ]);
+  assert.deepEqual(out.map(c => c.url), [long, 'http://www.upper.test/Path']);
+  assert.equal(out[1].domain, 'upper.test');
+  assert.equal(out[1].title.length, MAX_CITATION_TITLE);
+  assert.ok(out[1].title.startsWith('A title t'));
+  const many = Array.from({ length: 25 }, (_, i) => ({ url: `https://s${i}.test/` }));
+  assert.equal(MAX_CITATIONS, 20);
+  assert.deepEqual(cleanCitations(many).map(c => c.domain), many.slice(0, 20).map((_, i) => `s${i}.test`));
+  // Gemini: the domain comes from the title, lowercased and without "www.".
+  assert.deepEqual(cleanCitations([{ url: 'https://redirect.test/1', title: 'WWW.Example.Test' }], { domainFromTitle: true }),
+    [{ url: 'https://redirect.test/1', domain: 'example.test', title: 'WWW.Example.Test' }]);
+});
+
+test('search pricing: tokens plus the engine fee per search; worked figures from the live usage', () => {
+  assert.deepEqual(SEARCH_FEES, { anthropic: 0.010, openai: 0.010, gemini: 0.014, perplexity: 0 });
+  // Claude: 28,933 in and 1,590 out at $0.10 / $0.50 per million, plus one search at $10 per 1,000.
+  assert.equal(estimateCostMicros('anthropic', 'claude-haiku-5-5', { inputTokens: 28933, outputTokens: 1590 }, 1), Math.ceil(28933 * 0.10 + 1590 * 0.50 + 10000));
+  assert.equal(estimateCostMicros('anthropic', 'claude-haiku-5-5', { inputTokens: 28933, outputTokens: 1590 }, 1), 13689);
+  // ChatGPT: 8,834 in and 277 out at $0.20 / $1.25, plus one search call at $10 per 1,000.
+  assert.equal(estimateCostMicros('openai', 'gpt-5.4-nano', { inputTokens: 8834, outputTokens: 277 }, 1), 12114);
+  // Gemini: 31 in and 251 out at $0.30 / $2.50, plus one query at $14 per 1,000.
+  assert.equal(estimateCostMicros('gemini', 'gemini-3.5-flash-lite', { inputTokens: 31, outputTokens: 251 }, 1), 14637);
+  // No searches costs what plain mode costs; a reported cost (Perplexity) wins; an unknown engine gets the dearest fee.
+  assert.equal(estimateCostMicros('openai', 'gpt-5.4-nano', { inputTokens: 8834, outputTokens: 277 }, 0), estimateCostMicros('openai', 'gpt-5.4-nano', { inputTokens: 8834, outputTokens: 277 }));
+  assert.equal(estimateCostMicros('perplexity', 'perplexity/sonar', { inputTokens: 1, outputTokens: 1, costMicros: 360 }, 1), 360);
+  assert.equal(estimateCostMicros('nope', 'x', { inputTokens: 0, outputTokens: 0 }, 2), Math.ceil(DEFAULT_PRICE.request * 1e6 + 2 * DEFAULT_SEARCH_FEE * 1e6));
+  for (const fee of Object.values(SEARCH_FEES)) assert.ok(DEFAULT_SEARCH_FEE >= fee);
+  for (const bad of [-1, NaN, undefined, null, 'x']) assert.equal(estimateCostMicros('gemini', 'gemini-3.5-flash-lite', { inputTokens: 31, outputTokens: 251 }, bad), 637);
+});
+
+test('probe: search: true asks in search mode and adds mode, citations and searches; the cost includes the search fee', async () => {
+  const env = { ...ENV, OPENAI_MODEL: 'gpt-5.4-nano' };
+  const bodies = [];
+  const res = await probe(env, { engine: 'openai', prompt: PROMPT, search: true }, async (_url, init) => { bodies.push(JSON.parse(init.body)); return json({ ...SEARCH.openai(), model: 'gpt-5.4-nano-2026-03-17' }); });
+  assert.equal(res.status, 200);
+  const out = await res.json();
+  assert.deepEqual(Object.keys(out), ['ok', 'engine', 'label', 'model', 'answer', 'usage', 'costMicros', 'latencyMs', 'mode', 'citations', 'searches']);
+  assert.deepEqual(bodies[0].tools, [{ type: 'web_search' }]);
+  assert.equal(out.mode, 'search');
+  assert.deepEqual(out.citations.map(c => c.url), ['https://sampleledger.example/', 'https://directory.test/list?city=anytown']);
+  assert.equal(out.searches, 1);
+  assert.equal(out.costMicros, 12114);
+  // Without it (or with false) the probe is plain, as before; anything else for search is refused.
+  for (const body of [{ engine: 'openai', prompt: PROMPT }, { engine: 'openai', prompt: PROMPT, search: false }]) {
+    bodies.length = 0;
+    const plain = await (await probe(env, body, async (_url, init) => { bodies.push(JSON.parse(init.body)); return json(CASES.openai.ok('An answer.')); })).json();
+    assert.equal(bodies[0].tools, undefined);
+    assert.equal(plain.mode, undefined);
+    assert.equal(plain.citations, undefined);
+  }
+  let called = 0;
+  for (const search of ['true', 1, null, {}]) {
+    const bad = await probe(env, { engine: 'openai', prompt: PROMPT, search }, async () => { called += 1; return json({}); });
+    assert.equal(bad.status, 400);
+    assert.equal((await bad.json()).error, 'invalid_search');
+  }
+  assert.equal(called, 0);
 });

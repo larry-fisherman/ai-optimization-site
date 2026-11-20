@@ -1,5 +1,10 @@
 // Shared by the four engine clients: one JSON POST with a timeout, and errors that never carry a key or a prompt.
 export const ENGINE_TIMEOUT_MS = 20000;
+// Web search mode (Phase 7b): a search and the longer answer take more time.
+export const SEARCH_TIMEOUT_MS = 45000;
+export const MAX_CITATIONS = 20;
+export const MAX_CITATION_URL = 2000;
+export const MAX_CITATION_TITLE = 300;
 export const MAX_ANSWER = 4000;
 // About 150 words (BLIND_SYSTEM asks for that) with room to spare.
 export const MAX_OUTPUT_TOKENS = 500;
@@ -74,3 +79,40 @@ export function pricedModel(configuredModel, returned) {
   if (id.startsWith(configuredModel) && /^(?:-\d{4}-\d{2}-\d{2}|-\d{8})?$/.test(id.slice(configuredModel.length))) return configuredModel;
   return id;
 }
+
+// The timeout for a call: the caller's, else 45 s in search mode and 20 s in plain mode.
+export const timeoutFor = (timeoutMs, search) => timeoutMs ?? (search ? SEARCH_TIMEOUT_MS : ENGINE_TIMEOUT_MS);
+
+// A hostname as stored: lowercased, without a trailing dot or a leading "www.".
+export const hostDomain = host => String(host ?? '').trim().toLowerCase().replace(/\.$/, '').replace(/^www\./, '');
+
+// A search answer's sources, as stored: [{ url, domain, title }], at most MAX_CITATIONS, in the order given,
+// without repeats of a URL. A URL must be http(s), at most MAX_CITATION_URL characters and carry no credentials;
+// anything else is dropped. domain is the URL's hostname (hostDomain), or, with `domainFromTitle` (Gemini, whose
+// URLs are opaque Google redirects and whose titles are the source's domain), the title the same way. title is
+// trimmed to MAX_CITATION_TITLE characters ('' when there is none). `raw` items: { url, title }.
+export function cleanCitations(raw, { domainFromTitle = false } = {}) {
+  const out = [];
+  const seen = new Set();
+  for (const item of Array.isArray(raw) ? raw : []) {
+    if (out.length >= MAX_CITATIONS) break;
+    const given = item && typeof item.url === 'string' ? item.url.trim() : '';
+    if (!given || given.length > MAX_CITATION_URL) continue;
+    let u;
+    try { u = new URL(given); } catch { continue; }
+    if ((u.protocol !== 'http:' && u.protocol !== 'https:') || u.username || u.password || !u.hostname) continue;
+    const url = u.href;
+    if (url.length > MAX_CITATION_URL || seen.has(url)) continue;
+    const title = typeof item.title === 'string' ? item.title.replace(/\s+/g, ' ').trim().slice(0, MAX_CITATION_TITLE) : '';
+    seen.add(url);
+    out.push({ url, domain: domainFromTitle ? hostDomain(title).slice(0, 253) : hostDomain(u.hostname), title });
+  }
+  return out;
+}
+
+// A search answer that cites inline as markdown links (ChatGPT, Perplexity), e.g. "Sample Ledger Co.
+// ([sampleledger.example](https://...))": the stored answer keeps each link's text only; the URLs are kept as citations.
+export const stripMarkdownLinks = text => String(text ?? '').replace(/\[([^\]\n]*)\]\((?:https?:\/\/)[^)\s]*\)/g, '$1');
+
+// A number of searches as billed: a whole number of at least 0 (anything else is 0).
+export const searchCount = v => (Number.isFinite(v) && v > 0 ? Math.round(v) : 0);

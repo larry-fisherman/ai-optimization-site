@@ -234,20 +234,34 @@ test('checkout.session.completed: the account is created, the customer gets a we
   assert.equal(welcome.subject, WELCOME_SUBJECT);
   const token = welcome.text.match(/^https:\/\/staging\.site\.test\/login#t=([A-Za-z0-9_-]{43})$/m)[1];
   assert.deepEqual(welcome.text.split('\n'), [
+    'Welcome to Legible',
+    '',
     'Thank you for subscribing to the Legible Growth plan.',
     '',
-    'Once your setup is done, your dashboard will show how AI assistants answer the questions we check for you each day. Use this link to sign in:',
+    'Use the link below to open your dashboard. This link signs you in on this device, and you’ll stay signed in for 30 days.',
     '',
     `https://staging.site.test/login#t=${token}`,
     '',
-    'The link works once and is valid for 24 hours. After that, sign in on this page with the email address you used at checkout, and we will email you a new link:',
+    'The link in this email works once and is valid for 24 hours.',
+    '',
+    'There’s no password to remember. If you’re signed out later, or use another device, enter your email on the sign-in page and we’ll send you a fresh link:',
     'https://staging.site.test/login',
     '',
-    'Before the daily checks start, we will set up your brands and the questions to check with you. Until then your dashboard shows that setup is in progress.',
+    'Before the daily checks start, we’ll set up your brands and questions with you. Until then, your dashboard shows that setup is in progress.',
     '',
-    'Legible Technologies. Questions: contact@legibletechnologies.com',
+    '--',
+    'Legible Technologies',
+    'Your dashboard: https://legibletechnologies.com/dashboard', // no SITE_URL in this env: the production site
+    'Questions: contact@legibletechnologies.com',
+    'You’re receiving this because you subscribed to a Legible plan.',
   ]);
-  assert.ok(welcome.html.includes(`<a href="https://staging.site.test/login#t=${token}">`));
+  // The HTML part: the shared layout; the button and the plain address both carry the link.
+  assert.ok(welcome.html.startsWith('<!doctype html>'));
+  assert.equal(welcome.html.split(`href="https://staging.site.test/login#t=${token}"`).length - 1, 2, 'the button and the fallback address');
+  assert.ok(welcome.html.includes('Open your dashboard</a>'));
+  assert.ok(welcome.html.includes('you’ll stay signed in for 30 days'));
+  assert.ok(welcome.html.includes('There’s no password to remember.'));
+  assert.ok(!/<script|<link\b|<img\b/i.test(welcome.html), 'no script, external CSS or image');
   assert.ok(!/lucas|founder/i.test(welcome.subject + welcome.text + welcome.html));
   // The link: only its hash stored, for this account, valid for 24 hours.
   const link = await w.env.DB.prepare('SELECT token_hash, account_id, created_at, expires_at, used_at FROM login_tokens').first();
@@ -268,10 +282,13 @@ test('checkout.session.completed: the account is created, the customer gets a we
 });
 
 test('the welcome email escapes its values', () => {
-  const mail = renderWelcomeEmail('https://site.test/login#t=a"b<c>', 'https://site.test/login', 'pro');
+  const mail = renderWelcomeEmail('https://site.test/login#t=a"b<c>', 'https://site.test/login?x="<y>', 'pro', { days: 7, dashboard: 'https://site.test/dashboard' });
   assert.ok(mail.html.includes('href="https://site.test/login#t=a&quot;b&lt;c&gt;"'));
-  assert.ok(!mail.html.includes('a"b<c>'));
-  assert.ok(mail.text.startsWith('Thank you for subscribing to the Legible Pro plan.'));
+  assert.ok(mail.html.includes('href="https://site.test/login?x=&quot;&lt;y&gt;"'));
+  assert.ok(!mail.html.includes('a"b<c>') && !mail.html.includes('"<y>'));
+  assert.ok(mail.text.startsWith('Welcome to Legible\n\nThank you for subscribing to the Legible Pro plan.'));
+  assert.ok(mail.text.includes('you’ll stay signed in for 7 days'), 'the session length follows SESSION_TTL_DAYS');
+  assert.ok(mail.html.includes('href="https://site.test/dashboard"'));
 });
 
 test('a replay sends nothing and creates nothing; no email in the event: no account and no welcome, the owner is told', async () => {

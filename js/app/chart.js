@@ -2,7 +2,8 @@
 // category checks where the brand was named (bottom) and not named (top). Built with createElementNS and
 // textContent, sized by viewBox, coloured by class (css/dashboard.css .chart__*): no style attributes, no
 // HTML strings, no animation. The same numbers go in a table beside it (views.js), so the chart itself is one
-// image with a summary label.
+// image with a summary label. Days with live web search checks (Phase 7b) are marked by a small triangle under
+// their bar: a shape, not a colour, with its own entry in the key (dashboard.html) and a column in the table.
 //
 // The data preparation (chartPoints, chartSummary, chartGeometry) is pure and exported for the Node tests in
 // worker/test/app-chart-views.test.mjs; historyChart needs a browser DOM.
@@ -51,8 +52,34 @@ export function chartPoints(daily, window, engineIds = []) {
   return [...byDay.values()];
 }
 
-// The chart's accessible name: what it shows, for which engines and dates, and the totals as counts.
-export function chartSummary(points, engineLabels) {
+// The days of the window with at least one answered live web search check (search_category_checks or
+// search_brand_checks above 0) for the chosen engines (all the rows' engines when `engineIds` is empty), in order.
+// Taken from the counts, not from SEARCH_DAYS, so a day is marked only when its bar holds search answers.
+export function searchDayList(daily, window, engineIds = []) {
+  const keep = engineIds.length ? new Set(engineIds) : null;
+  const inWindow = new Set(daysBetween(window.from, window.to));
+  const found = new Set();
+  for (const row of daily || []) {
+    if (keep && !keep.has(row.engine)) continue;
+    if (!inWindow.has(row.day)) continue;
+    if ((Number(row.searchCategoryChecks) || 0) + (Number(row.searchBrandChecks) || 0) > 0) found.add(row.day);
+  }
+  return [...inWindow].filter(day => found.has(day));
+}
+
+// The triangle under a bar that marks a search day, as the three points of an SVG polygon, in viewBox units:
+// centred on the bar, between the axis and the date labels, at least 3 units wide so it shows on a 12-month chart.
+export function searchMarker(bar, baseline) {
+  const width = Math.max(3, Math.min(10, bar.named.width));
+  const mid = bar.named.x + bar.named.width / 2;
+  const top = baseline + 4;
+  const bottom = top + 8;
+  return [[round(mid), top], [round(mid - width / 2), bottom], [round(mid + width / 2), bottom]];
+}
+
+// The chart's accessible name: what it shows, for which engines and dates, and the totals as counts. `searchDays`,
+// when given, is how many days are marked as live web search days.
+export function chartSummary(points, engineLabels, searchDays = 0) {
   const checks = points.reduce((n, p) => n + p.checks, 0);
   const named = points.reduce((n, p) => n + p.named, 0);
   const who = engineLabels.length ? joinList(engineLabels) : 'no engines';
@@ -60,7 +87,10 @@ export function chartSummary(points, engineLabels) {
   const total = checks
     ? `named in ${named} of ${checks} category checks`
     : 'no category checks in this period';
-  return `Bar chart of category checks per day, named and not named, ${span}, ${who}: ${total}. The same numbers are in the table below the chart.`;
+  const marked = searchDays > 0
+    ? ` ${searchDays === 1 ? '1 day' : `${searchDays} days`} with live web search checks ${searchDays === 1 ? 'is' : 'are'} marked with a triangle under the bar.`
+    : '';
+  return `Bar chart of category checks per day, named and not named, ${span}, ${who}: ${total}.${marked} The same numbers are in the table below the chart.`;
 }
 
 // "A", "A and B", "A, B and C".
@@ -129,14 +159,16 @@ function label(text, x, y, anchor, baseline) {
   return t;
 }
 
-// The <svg>. `days` are chartPoints() output; `engines` the labels of the engines included.
-export function historyChart(days, engines) {
+// The <svg>. `days` are chartPoints() output; `engines` the labels of the engines included; `searchDays` the
+// days to mark as live web search days (searchDayList() output).
+export function historyChart(days, engines, searchDays = []) {
+  const marked = new Set(searchDays);
   const g = chartGeometry(days);
   const svg = el('svg');
   svg.setAttribute('class', 'chart');
   svg.setAttribute('viewBox', `0 0 ${VIEW.width} ${VIEW.height}`);
   svg.setAttribute('role', 'img');
-  svg.setAttribute('aria-label', chartSummary(days, engines));
+  svg.setAttribute('aria-label', chartSummary(days, engines, days.filter(d => marked.has(d.day)).length));
   svg.setAttribute('focusable', 'false');
   const art = el('g');
   art.setAttribute('aria-hidden', 'true');
@@ -148,6 +180,12 @@ export function historyChart(days, engines) {
   for (const bar of g.bars) {
     if (bar.named.height > 0) art.append(rect(bar.named, 'chart__named'));
     if (bar.notNamed.height > 0) art.append(rect(bar.notNamed, 'chart__not-named'));
+    if (marked.has(bar.day)) {
+      const mark = el('polygon');
+      mark.setAttribute('class', 'chart__search');
+      mark.setAttribute('points', searchMarker(bar, g.baseline).map(pt => pt.join(',')).join(' '));
+      art.append(mark);
+    }
   }
   if (days.length) {
     // Only the first and last dates, so they never collide, even at the phone font size.

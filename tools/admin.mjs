@@ -12,6 +12,7 @@
 //   node tools/admin.mjs show --account-id <id>     # the same, by account id (when an address has several accounts)
 //   node tools/admin.mjs show --customer-id <id>    # the same, by Stripe customer id
 //   node tools/admin.mjs probe <engine> "<prompt>"  # ask one engine once (anthropic, openai, perplexity, gemini); stores nothing
+//   node tools/admin.mjs probe <engine> "<prompt>" --search   # the same with web search, as on SEARCH_DAYS; adds the citations
 //   node tools/admin.mjs trigger daily [YYYY-MM-DD]   # enqueue the day's checks now (only when TRACKING_ENABLED is "true");
 //                                                     # the day is today (default) or yesterday, UTC
 //   node tools/admin.mjs trigger daily [YYYY-MM-DD] --retry   # the same, and re-run that day's failed and skipped checks
@@ -30,6 +31,8 @@
 import { readFileSync } from 'node:fs';
 
 const TIMEOUT_MS = 30000;
+// A web search probe can take the engine's whole 45-second search timeout, so it waits longer.
+const SEARCH_TIMEOUT_MS = 60000;
 const USAGE = [
   'Usage:',
   '  node tools/admin.mjs setup <file.json>',
@@ -37,7 +40,7 @@ const USAGE = [
   '  node tools/admin.mjs notes <file.json>',
   '  node tools/admin.mjs show --account-id <id>',
   '  node tools/admin.mjs show --customer-id <id>',
-  '  node tools/admin.mjs probe <engine> "<prompt>"',
+  '  node tools/admin.mjs probe <engine> "<prompt>" [--search]',
   '  node tools/admin.mjs trigger daily [YYYY-MM-DD] [--retry]',
   '  node tools/admin.mjs trigger cleanup',
   '  node tools/admin.mjs trigger digest [YYYY-MM-DD]',
@@ -62,7 +65,9 @@ if (!command || command === '--help' || command === '-h') {
 const byFlag = command === 'show' && (arg === '--account-id' || arg === '--customer-id');
 const retryFlag = command === 'trigger' && rest.includes('--retry');
 const triggerArgs = rest.filter(a => a !== '--retry');
-const extraOk = command === 'trigger' ? triggerArgs.length <= 1 && rest.length - triggerArgs.length <= 1 : rest.length === (byFlag || command === 'probe' ? 1 : 0);
+const searchFlag = command === 'probe' && rest.length === 2 && rest[1] === '--search';
+const extraOk = command === 'trigger' ? triggerArgs.length <= 1 && rest.length - triggerArgs.length <= 1
+  : rest.length === (byFlag || command === 'probe' ? 1 : 0) || searchFlag;
 const backfillOk = command === 'backfill' && (arg === undefined || arg === '--welcome') && rest.length === 0;
 const reportCommand = ['report-list', 'report-preview', 'report-send'].includes(command);
 const reportOk = reportCommand && rest.length === 0 && (command === 'report-list' ? arg === undefined || /^\d{4}-\d{2}$/.test(arg) : /^[1-9]\d*$/.test(arg || ''));
@@ -106,7 +111,7 @@ if (command === 'setup' || command === 'notes') {
   body = arg === '--welcome' ? { welcome: true } : {};
   path = '/api/admin/backfill-accounts';
 } else if (command === 'probe') {
-  body = { engine: arg, prompt: rest[0] };
+  body = searchFlag ? { engine: arg, prompt: rest[0], search: true } : { engine: arg, prompt: rest[0] };
   path = '/api/admin/probe';
 } else if (reportCommand) {
   if (command === 'report-list') body = arg === undefined ? { action: 'list' } : { action: 'list', month: arg };
@@ -131,10 +136,10 @@ try {
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
     redirect: 'error', // a followed redirect would resend the request as a GET, and the token to another host
-    signal: AbortSignal.timeout(TIMEOUT_MS),
+    signal: AbortSignal.timeout(searchFlag ? SEARCH_TIMEOUT_MS : TIMEOUT_MS),
   });
 } catch (e) {
-  if (e.name === 'TimeoutError' || e.name === 'AbortError') die(`No answer from ${base.origin}${path} within ${TIMEOUT_MS / 1000} seconds.`);
+  if (e.name === 'TimeoutError' || e.name === 'AbortError') die(`No answer from ${base.origin}${path} within ${(searchFlag ? SEARCH_TIMEOUT_MS : TIMEOUT_MS) / 1000} seconds.`);
   if (/redirect/i.test(`${e.message} ${e.cause?.message || ''}`)) {
     die(`${base.origin} answered with a redirect, which this tool does not follow. Set LEGIBLE_BASE_URL to the final address (for example with or without "www.").`);
   }

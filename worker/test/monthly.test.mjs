@@ -6,7 +6,8 @@ import { createD1 } from './_d1.mjs';
 import { fakeQueue, countD1 } from './_queue.mjs';
 import { handleAdminAccounts, handleAdminNotes, handleAdminReports, handleAdminTrigger } from '../lib/admin.js';
 import {
-  buildReport, assembleReport, withNotes, rawExpired, loginUrl, renderMonthly, cellResult, MONTHLY_DISCLAIMER, isMonth, previousMonth, monthOf,
+  buildReport, assembleReport, withNotes, rawExpired, loginUrl, renderMonthly, cellResult, MONTHLY_DISCLAIMER, MONTHLY_DISCLAIMER_PLAIN, isMonth, previousMonth, monthOf,
+  hasModes, citedRows,
   enqueueMonthly, handleReportMessage, handleReportNotice, NOTICE_DELAY_SECONDS,
 } from '../lib/monthly.js';
 import { handleQueue, CRON_CLEANUP } from '../lib/pipeline.js';
@@ -146,17 +147,24 @@ test('notes: bad input is refused and nothing is written; an unknown brand answe
 
 const run = (env, sql, ...args) => env.DB.prepare(sql).bind(...args).run();
 // One check row with its mentions and rollup, as the pipeline stores them.
-async function addCheck(env, { account = 1, brand = 1, prompt, kind, engine, day, status = 'ok', positive = 0, names = [] }) {
+// `mode` null is a row from before migrations/0008 (plain); a 'search' check may carry `cited` (0 or 1), counted in the
+// rollup's search columns as the pipeline does.
+async function addCheck(env, { account = 1, brand = 1, prompt, kind, engine, day, status = 'ok', positive = 0, names = [], mode = null, cited = null }) {
   const category = kind === 'category';
   const ok = status === 'ok';
-  const res = await run(env, `INSERT INTO checks (account_id, brand_id, prompt_id, engine, run_date, model, status, error, answer, named, recognised, latency_ms, cost_micros, created_at)
-    VALUES (?, ?, ?, ?, ?, 'model-x', ?, ?, ?, ?, ?, 10, 5, ?)`, account, brand, prompt, engine, day, status, ok ? null : `${engine}_500`, ok ? 'An answer.' : null,
-  ok && category ? positive : null, ok && !category ? positive : null, Date.parse(`${day}T06:00:00Z`));
+  const res = await run(env, `INSERT INTO checks (account_id, brand_id, prompt_id, engine, run_date, model, status, error, answer, named, recognised, latency_ms, cost_micros, created_at, mode, citations_json, cited)
+    VALUES (?, ?, ?, ?, ?, 'model-x', ?, ?, ?, ?, ?, 10, 5, ?, ?, ?, ?)`, account, brand, prompt, engine, day, status, ok ? null : `${engine}_500`, ok ? 'An answer.' : null,
+  ok && category ? positive : null, ok && !category ? positive : null, Date.parse(`${day}T06:00:00Z`), mode, mode === 'search' && ok ? '[]' : null, cited);
   for (const [name, tracked] of names) await run(env, 'INSERT INTO mentions (check_id, brand_id, run_date, name, tracked) VALUES (?, ?, ?, ?, ?)', res.meta.last_row_id, brand, day, name, tracked ? 1 : 0);
-  await run(env, `INSERT INTO daily_rollups (brand_id, engine, day, category_checks, named, brand_checks, recognised, failed, skipped) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  const s = ok && mode === 'search';
+  await run(env, `INSERT INTO daily_rollups (brand_id, engine, day, category_checks, named, brand_checks, recognised, failed, skipped,
+      search_category_checks, search_named, search_brand_checks, search_recognised, cited) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(brand_id, engine, day) DO UPDATE SET category_checks = category_checks + excluded.category_checks, named = named + excluded.named,
-    brand_checks = brand_checks + excluded.brand_checks, recognised = recognised + excluded.recognised, failed = failed + excluded.failed, skipped = skipped + excluded.skipped`,
-  brand, engine, day, ok && category ? 1 : 0, ok && category ? positive : 0, ok && !category ? 1 : 0, ok && !category ? positive : 0, status === 'failed' ? 1 : 0, status === 'skipped' ? 1 : 0);
+    brand_checks = brand_checks + excluded.brand_checks, recognised = recognised + excluded.recognised, failed = failed + excluded.failed, skipped = skipped + excluded.skipped,
+    search_category_checks = search_category_checks + excluded.search_category_checks, search_named = search_named + excluded.search_named,
+    search_brand_checks = search_brand_checks + excluded.search_brand_checks, search_recognised = search_recognised + excluded.search_recognised, cited = cited + excluded.cited`,
+  brand, engine, day, ok && category ? 1 : 0, ok && category ? positive : 0, ok && !category ? 1 : 0, ok && !category ? positive : 0, status === 'failed' ? 1 : 0, status === 'skipped' ? 1 : 0,
+  s && category ? 1 : 0, s && category ? positive : 0, s && !category ? 1 : 0, s && !category ? positive : 0, s && cited === 1 ? 1 : 0);
 }
 
 // A Starter brand set up on 20 November: 11 days of checks (a partial month) on its three engines, plus a day of
@@ -187,6 +195,9 @@ test('buildReport: a partial month of a Starter brand, engines in plan order, co
   const { data } = await buildReport({ ...env, DB: db }, 1, '2026-11');
   assert.equal(db.counter.calls, 2, 'the brand with its account, one batch of aggregates');
   const zero = { failed: 0, skipped: 0 };
+  // partialMonth's checks have no mode (from before web search days): the search share is all zeros.
+  const noSearch = { searchCategoryChecks: 0, searchNamed: 0, searchBrandChecks: 0, searchRecognised: 0, cited: 0 };
+  const search = { checked: 0, positive: 0, cited: 0 };
   assert.deepEqual(data, {
     month: '2026-11',
     monthLabel: 'November 2026',
@@ -194,20 +205,20 @@ test('buildReport: a partial month of a Starter brand, engines in plan order, co
     period: { first: '2026-11-20', last: '2026-11-30', days: 11 },
     engines: [{ id: 'anthropic', label: 'Claude' }, { id: 'openai', label: 'ChatGPT (via API)' }, { id: 'gemini', label: 'Gemini' }],
     totals: [
-      { engine: 'anthropic', label: 'Claude', categoryChecks: 11, named: 11, brandChecks: 11, recognised: 11, ...zero },
-      { engine: 'openai', label: 'ChatGPT (via API)', categoryChecks: 11, named: 0, brandChecks: 11, recognised: 0, ...zero },
-      { engine: 'gemini', label: 'Gemini', categoryChecks: 10, named: 5, brandChecks: 11, recognised: 11, failed: 1, skipped: 0 },
+      { engine: 'anthropic', label: 'Claude', categoryChecks: 11, named: 11, brandChecks: 11, recognised: 11, ...zero, ...noSearch },
+      { engine: 'openai', label: 'ChatGPT (via API)', categoryChecks: 11, named: 0, brandChecks: 11, recognised: 0, ...zero, ...noSearch },
+      { engine: 'gemini', label: 'Gemini', categoryChecks: 10, named: 5, brandChecks: 11, recognised: 11, failed: 1, skipped: 0, ...noSearch },
     ],
     rows: [
       { prompt: { id: 1, kind: 'category', text: 'Which bookkeepers would you recommend in Anytown?' }, cells: [
-        { engine: 'anthropic', checked: 11, positive: 11, result: 'Named (11 of 11 days)', review: null },
-        { engine: 'openai', checked: 11, positive: 0, result: 'Not named (0 of 11 days)', review: null },
-        { engine: 'gemini', checked: 10, positive: 5, result: 'Named on some days (5 of 10 days)', review: null },
+        { engine: 'anthropic', checked: 11, positive: 11, result: 'Named (11 of 11 days)', search, review: null },
+        { engine: 'openai', checked: 11, positive: 0, result: 'Not named (0 of 11 days)', search, review: null },
+        { engine: 'gemini', checked: 10, positive: 5, result: 'Named on some days (5 of 10 days)', search, review: null },
       ] },
       { prompt: { id: 2, kind: 'brand', text: 'What do you know about Sample Ledger Co.?' }, cells: [
-        { engine: 'anthropic', checked: 11, positive: 11, result: 'Recognised (11 of 11 days)', review: 'described correctly' },
-        { engine: 'openai', checked: 11, positive: 0, result: 'Not recognised (0 of 11 days)', review: null },
-        { engine: 'gemini', checked: 11, positive: 11, result: 'Recognised (11 of 11 days)', review: 'described with outdated details' },
+        { engine: 'anthropic', checked: 11, positive: 11, result: 'Recognised (11 of 11 days)', search, review: 'described correctly' },
+        { engine: 'openai', checked: 11, positive: 0, result: 'Not recognised (0 of 11 days)', search, review: null },
+        { engine: 'gemini', checked: 11, positive: 11, result: 'Recognised (11 of 11 days)', search, review: 'described with outdated details' },
       ] },
     ],
     otherNames: [{ name: 'Harbour Lane', count: 22, tracked: false }, { name: 'Example Books & Tax', count: 11, tracked: true }],
@@ -277,7 +288,11 @@ test('month helpers', () => {
 
 // --- The email (renderMonthly) ---
 
-test('renderMonthly: sections in the sample report’s order, full engine labels, every value escaped, counts only', async () => {
+// What a reader sees in the HTML part: the markup and the <style> blocks removed (CSS widths such as 100% are layout,
+// not figures shown to the customer).
+const visible = html => html.replace(/<style[\s\S]*?<\/style>/g, ' ').replace(/<!--[\s\S]*?-->/g, ' ').replace(/<[^>]+>/g, ' ');
+
+test('renderMonthly: both parts, sections in order with the disclaimer near the end, engines in plan order, every value escaped, counts only', async () => {
   const env = makeEnv();
   await partialMonth(env);
   await handleAdminNotes(adminReq('/api/admin/notes', { ...NOTES, readability: ['<script>alert(1)</script> & more'] }), env, {}, { now: NOW });
@@ -285,24 +300,58 @@ test('renderMonthly: sections in the sample report’s order, full engine labels
   const { data } = await buildReport(env, 1, '2026-11');
   const mail = renderMonthly(data);
   assert.equal(mail.subject, 'Your Legible monthly summary: November 2026, Sample <b>Ledger</b> & Co.');
+  // Both parts: a whole HTML document in the shared layout, and a text part that starts with the title.
+  assert.ok(mail.html.startsWith('<!doctype html>') && mail.html.includes('<meta name="color-scheme" content="light dark">'));
+  assert.ok(mail.text.startsWith('Your monthly AI visibility summary\nSample <b>Ledger</b> & Co. (sampleledger.example), November 2026\n'));
+  assert.ok(!/<script|<link\b|<img\b/i.test(mail.html.replace('&lt;script&gt;', '')), 'no script, external CSS or image');
+  // Escaping, including the preheader and the title.
   assert.ok(!mail.html.includes('<script>') && !mail.html.includes('<b>Ledger'), 'nothing from the data is HTML');
   assert.ok(mail.html.includes('&lt;script&gt;alert(1)&lt;/script&gt; &amp; more'));
   assert.ok(mail.html.includes('Sample &lt;b&gt;Ledger&lt;/b&gt; &amp; Co.'));
-  const order = ['VISIBILITY SUMMARY', 'PER-ASSISTANT ANSWERS', 'OTHER NAMES THE ASSISTANTS GAVE', 'SITE READABILITY FINDINGS', 'PRIORITISED RECOMMENDATIONS'];
+  // Sections in order in both parts; "How these results are made" after the results, not first.
+  const order = ['AT A GLANCE', 'QUESTION BY QUESTION', 'OTHER NAMES THE ASSISTANTS GAVE', 'SITE READABILITY FINDINGS', 'PRIORITISED RECOMMENDATIONS', 'OPEN YOUR DASHBOARD', 'HOW THESE RESULTS ARE MADE'];
   const at = order.map(h => mail.text.indexOf(h));
   assert.ok(at.every((x, i) => x > 0 && (i === 0 || x > at[i - 1])), JSON.stringify(at));
-  assert.ok(mail.text.startsWith(MONTHLY_DISCLAIMER));
-  assert.ok(mail.html.includes('<th style="border:1px solid #ccc;padding:6px;text-align:left;vertical-align:top">ChatGPT (via API)</th>'));
+  const htmlOrder = ['At a glance', 'Question by question', 'Other names the assistants gave', 'Site readability findings', 'Prioritised recommendations', 'Open your dashboard', 'How these results are made'];
+  const hat = htmlOrder.map(h => mail.html.indexOf(`${h}</`));
+  assert.ok(hat.every((x, i) => x > 0 && (i === 0 || x > hat[i - 1])), JSON.stringify(hat));
+  // The disclaimer, word for word in the text part and in the HTML part. These checks have no mode (a month with no
+  // live web search answer), so the report reads as before web search days, with the disclaimer that says so.
+  assert.ok(mail.text.includes(MONTHLY_DISCLAIMER_PLAIN));
+  assert.ok(mail.text.indexOf(MONTHLY_DISCLAIMER_PLAIN) > mail.text.indexOf('QUESTION BY QUESTION'));
+  assert.ok(mail.html.includes(MONTHLY_DISCLAIMER_PLAIN.slice(MONTHLY_DISCLAIMER_PLAIN.indexOf(': ') + 3)));
+  assert.ok(!mail.text.includes('WHERE YOUR SITE WAS CITED') && !mail.text.includes('With live web search'));
   assert.ok(mail.text.includes('ChatGPT results come from OpenAI’s API, which can answer differently from the ChatGPT app.'));
+  assert.ok(mail.html.includes('ChatGPT results come from OpenAI’s API, which can answer differently from the ChatGPT app.'));
+  // Engines in plan order, with full labels: the cards and the table's columns.
+  const cols = ['>Claude</th>', '>ChatGPT (via API)</th>', '>Gemini</th>'].map(h => mail.html.indexOf(h));
+  assert.ok(cols.every((x, i) => x > 0 && (i === 0 || x > cols[i - 1])), JSON.stringify(cols));
+  const cards = ['>Claude</p>', '>ChatGPT (via API)</p>', '>Gemini</p>'].map(h => mail.html.indexOf(h));
+  assert.ok(cards.every((x, i) => x > 0 && (i === 0 || x > cards[i - 1])) && cards[2] < cols[0], JSON.stringify(cards));
+  // The counts: cards, sentences, cells with marks and words.
+  assert.ok(mail.html.includes('Named in 5 of 10 checks') && mail.html.includes('Recognised in 11 of 11 checks'));
+  assert.ok(mail.html.includes('Not counted: 1 failed check.'));
   assert.ok(mail.text.includes('This summary covers Sample <b>Ledger</b> & Co. for November 2026: checks ran on 11 days, from 20 Nov 2026 to 30 Nov 2026 (UTC).'));
   assert.ok(mail.text.includes('Gemini named Sample <b>Ledger</b> & Co. in 5 of 10 checks of questions about your field, and recognised it in 11 of 11 checks of questions about the brand itself. Not counted: 1 failed check.'));
-  assert.ok(mail.text.includes('  Gemini: Recognised (11 of 11 days); Legible team review: described with outdated details'));
+  assert.ok(mail.text.includes('  Claude: ✓ Named (11 of 11 days)'));
+  assert.ok(mail.text.includes('  ChatGPT (via API): ✗ Not named (0 of 11 days)'));
+  assert.ok(mail.text.includes('  Gemini: ◐ Named on some days (5 of 10 days)'));
+  assert.ok(mail.text.includes('  Gemini: ✓ Recognised (11 of 11 days); Legible team review: described with outdated details'));
+  assert.ok(mail.html.includes('Team review: described with outdated details'));
+  assert.ok(mail.text.includes('Key: ✓ on every day it was checked'));
   assert.ok(mail.text.includes('- Harbour Lane: in 22 answers'));
   assert.ok(mail.text.includes('- Example Books & Tax (a competitor you listed): in 11 answers'));
+  assert.ok(mail.text.includes('The assistants chose these names; Legible does not.'));
+  assert.ok(mail.text.includes('1. <script>alert(1)</script> & more'), 'findings numbered');
   assert.ok(mail.text.includes('1. State the service, the customer and the area in the first sentence.'));
+  // The dashboard: a button and its plain address, SITE_URL + /dashboard.
+  assert.ok(mail.html.includes('Open your dashboard</a>'));
+  assert.equal(mail.html.split('href="https://legibletechnologies.com/dashboard"').length - 1, 3, 'the button, the address under it, the footer');
+  assert.ok(mail.text.includes('OPEN YOUR DASHBOARD\nYour dashboard shows these results day by day.\nhttps://legibletechnologies.com/dashboard'));
   // The site's claims rules: counts, not rates; no dollar amount; no "verified"; no founder name.
+  for (const part of [mail.subject, mail.text, visible(mail.html)]) assert.doesNotMatch(part, /%|percent/i);
   for (const part of [mail.subject, mail.html, mail.text]) {
-    assert.doesNotMatch(part, /\d\s*%|percent|\$|verified|lucas|founder|guaranteed/i);
+    assert.doesNotMatch(part, /\$|verified|lucas|founder|guaranteed/i);
   }
   // The preview's disclaimer is untouched.
   assert.ok(DISCLAIMER.startsWith('This is an automated preview, not a measurement.'));
@@ -315,8 +364,131 @@ test('renderMonthly: without notes there are no findings or recommendations sect
   const { data } = await buildReport(env, 1, '2026-11');
   const mail = renderMonthly(data);
   assert.ok(!mail.text.includes('SITE READABILITY FINDINGS') && !mail.text.includes('PRIORITISED RECOMMENDATIONS'));
-  assert.ok(!mail.text.includes('ChatGPT'));
-  assert.ok(!mail.text.includes('Legible team review'));
+  assert.ok(!mail.html.includes('Site readability findings') && !mail.html.includes('Prioritised recommendations'));
+  assert.ok(!mail.text.includes('ChatGPT') && !mail.html.includes('ChatGPT'));
+  assert.ok(!mail.text.includes('Legible team review') && !mail.html.includes('Team review'));
+  assert.ok(mail.text.includes(MONTHLY_DISCLAIMER_PLAIN));
+});
+
+test('renderMonthly: four engines in plan order (Growth and Pro)', () => {
+  const snapshot = assembleReport({
+    context: { brand_id: 7, name: 'Northside Books', domain: 'northsidebooks.example', account_id: 3, email: 'n@brand.test' },
+    engines: ['anthropic', 'openai', 'perplexity', 'gemini'], month: '2026-02',
+    rollups: [], days: { first: '2026-02-27', last: '2026-02-28', days: 2 },
+    cells: [{ prompt_id: 1, engine: 'perplexity', checked: 2, positive: 1 }],
+    prompts: [{ id: 1, kind: 'category', text: 'Asked' }], names: [],
+  });
+  const mail = renderMonthly(withNotes(snapshot, []), 'https://staging.site.test/dashboard');
+  const cols = ['>Claude</th>', '>ChatGPT (via API)</th>', '>Perplexity</th>', '>Gemini</th>'].map(h => mail.html.indexOf(h));
+  assert.ok(cols.every((x, i) => x > 0 && (i === 0 || x > cols[i - 1])), JSON.stringify(cols));
+  assert.ok(mail.text.includes('  Perplexity: ◐ Named on some days (1 of 2 days)'));
+  assert.ok(mail.text.includes('  Claude: – No answer this month'));
+  assert.ok(mail.text.includes('No other names were given this month.'));
+  assert.ok(mail.html.includes('href="https://staging.site.test/dashboard"'));
+});
+
+// --- Web search days (Phase 7b Part B) ---
+
+// partialMonth with its Monday and Friday checks (20, 23, 27 and 30 November) on Claude, and ChatGPT's for prompt 1,
+// made live web search checks, as the pipeline would have stored them: prompt 1 on Claude cites the brand's site on
+// 3 of those days, on ChatGPT never; prompt 2 on Claude once. The rollups' search columns are counted again after.
+async function searchMonth(env) {
+  await partialMonth(env);
+  const toSearch = (prompt, engine, day, cited) => run(env, "UPDATE checks SET mode = 'search', citations_json = '[]', cited = ? WHERE prompt_id = ? AND engine = ? AND run_date = ?", cited, prompt, engine, day);
+  for (const [i, d] of ['20', '23', '27', '30'].entries()) {
+    const day = `2026-11-${d}`;
+    await toSearch(1, 'anthropic', day, i < 3 ? 1 : 0);
+    await toSearch(1, 'openai', day, 0);
+    await toSearch(2, 'anthropic', day, i === 0 ? 1 : null);
+  }
+  const count = where => `(SELECT COUNT(*) FROM checks c JOIN prompts p ON p.id = c.prompt_id WHERE c.brand_id = daily_rollups.brand_id AND c.engine = daily_rollups.engine
+    AND c.run_date = daily_rollups.day AND c.status = 'ok' AND c.mode = 'search' AND ${where})`;
+  await run(env, `UPDATE daily_rollups SET search_category_checks = ${count("p.kind = 'category'")}, search_named = ${count("p.kind = 'category' AND c.named = 1")},
+    search_brand_checks = ${count("p.kind = 'brand'")}, search_recognised = ${count("p.kind = 'brand' AND c.recognised = 1")}, cited = ${count('c.cited = 1')}`);
+}
+
+test('buildReport: the snapshot holds each engine’s search share and cited count, and each cell’s; still 2 D1 calls', async () => {
+  const env = makeEnv();
+  await searchMonth(env);
+  const db = countD1(env.DB);
+  const { data, snapshot } = await buildReport({ ...env, DB: db }, 1, '2026-11');
+  assert.equal(db.counter.calls, 2);
+  assert.equal(hasModes(snapshot), true);
+  assert.deepEqual(snapshot.totals[0], { engine: 'anthropic', label: 'Claude', categoryChecks: 11, named: 11, brandChecks: 11, recognised: 11, failed: 0, skipped: 0,
+    searchCategoryChecks: 4, searchNamed: 4, searchBrandChecks: 4, searchRecognised: 4, cited: 4 });
+  assert.deepEqual([snapshot.totals[1].searchCategoryChecks, snapshot.totals[1].searchNamed, snapshot.totals[1].cited], [4, 0, 0]);
+  assert.deepEqual(snapshot.rows[0].cells.map(c => c.search), [{ checked: 4, positive: 4, cited: 3 }, { checked: 4, positive: 0, cited: 0 }, { checked: 0, positive: 0, cited: 0 }]);
+  assert.deepEqual(snapshot.rows[1].cells[0].search, { checked: 4, positive: 4, cited: 1 });
+  assert.deepEqual(JSON.parse(JSON.stringify(snapshot)), snapshot, 'it survives data_json');
+  assert.deepEqual(citedRows(data).map(r => [r.prompt.id, r.cells]), [
+    [1, [{ engine: 'anthropic', label: 'Claude', cited: 3, checked: 4 }]],
+    [2, [{ engine: 'anthropic', label: 'Claude', cited: 1, checked: 4 }]],
+  ]);
+});
+
+test('renderMonthly: live web search first, built-in knowledge beneath, the cited line and section, the new disclaimer; counts only', async () => {
+  const env = makeEnv();
+  await searchMonth(env);
+  await handleAdminNotes(adminReq('/api/admin/notes', NOTES), env, {}, { now: NOW });
+  const { data } = await buildReport(env, 1, '2026-11');
+  const mail = renderMonthly(data);
+  // At a glance: the two lines per kind of question, and the cited line, in each card.
+  assert.ok(mail.html.includes('With live web search</p>'));
+  assert.ok(mail.html.includes('Named in 4 of 4 checks') && mail.html.includes('From built-in knowledge: named in 7 of 7 checks'));
+  assert.ok(mail.html.includes('Recognised in 4 of 4 checks') && mail.html.includes('From built-in knowledge: recognised in 7 of 7 checks'));
+  assert.ok(mail.html.includes('Your site cited as a source in 4 of 8 search answers'));
+  assert.ok(mail.html.includes('Your site cited as a source in 0 of 4 search answers'), 'ChatGPT');
+  assert.ok(mail.html.includes('Your site cited as a source: no search answers this month'), 'Gemini');
+  assert.ok(mail.html.includes('Each filled dot is a live web search check'));
+  assert.ok(mail.text.includes('Claude, with live web search: named Sample Ledger Co. in 4 of 4 checks of questions about your field; recognised it in 4 of 4 checks of questions about the brand itself. From built-in knowledge: named Sample Ledger Co. in 7 of 7 checks of questions about your field; recognised it in 7 of 7 checks of questions about the brand itself. Your site cited as a source in 4 of 8 search answers.'));
+  // The table: the search result as the main mark, its citations, the built-in result beneath.
+  assert.ok(mail.text.includes('  Claude: with live web search ✓ Named (4 of 4 days), your site cited on 3 days; from built-in knowledge ✓ Named (7 of 7 days)'));
+  assert.ok(mail.text.includes('  ChatGPT (via API): with live web search ✗ Not named (0 of 4 days); from built-in knowledge ✗ Not named (0 of 7 days)'));
+  assert.ok(mail.text.includes('  Gemini: with live web search – No web search answer; from built-in knowledge ◐ Named on some days (5 of 10 days)'));
+  assert.ok(mail.html.includes('>4 of 4 days<') && mail.html.includes('Your site cited on 3 days') && mail.html.includes('Built-in: ✓ 7 of 7 days'));
+  assert.ok(mail.html.includes('No web search answer'));
+  assert.ok(mail.text.includes('The large mark is the result with live web search (Mondays and Fridays); the line beneath it is the result from built-in knowledge (the other days).'));
+  // Where your site was cited: after the table, before the other names, with counts.
+  const at = ['QUESTION BY QUESTION', 'WHERE YOUR SITE WAS CITED', 'OTHER NAMES THE ASSISTANTS GAVE'].map(h => mail.text.indexOf(h));
+  assert.ok(at.every((x, i) => x > 0 && (i === 0 || x > at[i - 1])), JSON.stringify(at));
+  assert.ok(mail.text.includes('- Which bookkeepers would you recommend in Anytown?\n  Claude: in 3 of 4 search answers\n- What do you know about Sample Ledger Co.?\n  Claude: in 1 of 4 search answers'));
+  assert.ok(mail.html.includes('Where your site was cited</h2>') && mail.html.includes('listed a page of sampleledger.example among their sources'));
+  // The disclaimer for both modes; the ChatGPT footnote stays.
+  assert.ok(mail.text.includes(`HOW THESE RESULTS ARE MADE\n${MONTHLY_DISCLAIMER}\nChatGPT results come from OpenAI’s API`));
+  assert.ok(MONTHLY_DISCLAIMER.includes('Mondays and Fridays') && MONTHLY_DISCLAIMER.includes('built-in knowledge') && !MONTHLY_DISCLAIMER.includes('without live web search'));
+  assert.ok(!mail.text.includes(MONTHLY_DISCLAIMER_PLAIN));
+  for (const part of [mail.subject, mail.text, visible(mail.html)]) assert.doesNotMatch(part, /%|percent/i);
+  for (const part of [mail.subject, mail.html, mail.text]) assert.doesNotMatch(part, /\$|verified|lucas|founder|guaranteed/i);
+});
+
+test('renderMonthly: a draft stored before web search days (no search fields) renders as before', async () => {
+  const env = makeEnv();
+  await searchMonth(env);
+  await handleAdminNotes(adminReq('/api/admin/notes', NOTES), env, {}, { now: NOW });
+  const { snapshot } = await buildReport(env, 1, '2026-11');
+  // The snapshot as it was stored before this change: no search fields on the totals or the cells.
+  const legacy = JSON.parse(JSON.stringify(snapshot));
+  for (const t of legacy.totals) for (const k of ['searchCategoryChecks', 'searchNamed', 'searchBrandChecks', 'searchRecognised', 'cited']) delete t[k];
+  for (const r of legacy.rows) for (const c of r.cells) delete c.search;
+  assert.equal(hasModes(legacy), false);
+  const notes = await rows(env, "SELECT kind, position, engine, status, text FROM team_notes WHERE brand_id = 1 AND month = '2026-11' ORDER BY kind, position");
+  const mail = renderMonthly(withNotes(legacy, notes));
+  assert.ok(mail.html.includes('Named in 11 of 11 checks') && mail.html.includes('Recognised in 11 of 11 checks'));
+  assert.ok(mail.text.includes('Gemini named Sample Ledger Co. in 5 of 10 checks of questions about your field, and recognised it in 11 of 11 checks of questions about the brand itself. Not counted: 1 failed check.'));
+  assert.ok(mail.text.includes('  Claude: ✓ Named (11 of 11 days)'));
+  assert.ok(mail.text.includes('  Gemini: ✓ Recognised (11 of 11 days); Legible team review: described with outdated details'));
+  assert.ok(mail.text.includes('Key: ✓ on every day it was checked · ◐ on some days · ✗ on none of them · – no answer this month. Day counts are in brackets.'));
+  assert.ok(mail.html.includes('Each filled dot is a check whose answer'));
+  assert.ok(mail.text.includes(`HOW THESE RESULTS ARE MADE\n${MONTHLY_DISCLAIMER_PLAIN}\n`));
+  for (const gone of ['With live web search', 'with live web search', 'built-in knowledge', 'cited', 'WHERE YOUR SITE WAS CITED', 'Mondays and Fridays']) {
+    assert.ok(!mail.text.includes(gone) && !mail.html.includes(gone), gone);
+  }
+  assert.deepEqual(citedRows(withNotes(legacy, notes)), []);
+  // A snapshot with the fields but no answered search check in the month renders the same way.
+  const noSearch = JSON.parse(JSON.stringify(snapshot));
+  for (const t of noSearch.totals) Object.assign(t, { searchCategoryChecks: 0, searchNamed: 0, searchBrandChecks: 0, searchRecognised: 0, cited: 0 });
+  for (const r of noSearch.rows) for (const c of r.cells) c.search = { checked: 0, positive: 0, cited: 0 };
+  assert.equal(renderMonthly(withNotes(noSearch, notes)).text, mail.text);
 });
 
 // --- Wiring: the 2nd-of-month enqueue, the consumer, the owner's notice and release ---
@@ -455,8 +627,9 @@ test('auto: the customer copy goes out at once, once, with its idempotency key; 
   assert.deepEqual(box.mail[0].to, ['owner@brand.test']);
   assert.equal(box.mail[0].subject, 'Your Legible monthly summary: November 2026, Sample Ledger Co.');
   assert.equal(box.mail[0].headers['Idempotency-Key'], 'monthly-report/1');
-  assert.ok(box.mail[0].text.includes('Sign in at https://staging.site.test/login'), 'the environment’s own site');
-  assert.ok(!box.mail[0].text.includes('legibletechnologies.com/login'));
+  assert.ok(box.mail[0].text.includes('\nhttps://staging.site.test/dashboard\n'), 'the environment’s own site');
+  assert.ok(box.mail[0].html.includes('href="https://staging.site.test/dashboard"'));
+  assert.ok(!(box.mail[0].text + box.mail[0].html).includes('legibletechnologies.com/dashboard'));
   assert.deepEqual(await rows(env, 'SELECT status, claimed_at, sent_at FROM reports'), [{ status: 'sent', claimed_at: NOW, sent_at: NOW }]);
   assert.equal(await handleReportMessage(env, REPORT, { fetch: box.fetch, now: NOW + 1 }), 'duplicate');
   assert.equal(box.mail.length, 1);
@@ -569,7 +742,7 @@ test('admin reports: list; preview and send render the stored snapshot with the 
   assert.deepEqual(Object.keys(out.body), ['ok', 'id', 'month', 'status', 'brand', 'to', 'sentAt', 'subject', 'text', 'html']);
   assert.equal(out.body.status, 'draft');
   assert.ok(out.body.text.includes('SITE READABILITY FINDINGS'));
-  assert.ok(out.body.text.includes('  Claude: Named (11 of 11 days)'), 'the table from the snapshot');
+  assert.ok(out.body.text.includes('  Claude: ✓ Named (11 of 11 days)'), 'the table from the snapshot');
   assert.ok(out.body.text.includes('- Harbour Lane: in 22 answers'), 'the names from the snapshot');
   assert.ok(out.body.html.includes('Prioritised recommendations'));
   assert.equal(box.mail.length, 0);
@@ -588,7 +761,7 @@ test('admin reports: list; preview and send render the stored snapshot with the 
   assert.equal(box.mail.length, 1);
   assert.deepEqual(box.mail[0].to, ['owner@brand.test']);
   assert.equal(box.mail[0].headers['Idempotency-Key'], 'monthly-report/1');
-  assert.ok(box.mail[0].text.includes('- The services list is an image.'));
+  assert.ok(box.mail[0].text.includes('\n1. The services list is an image.\n'));
   const [sentRow] = await rows(env, 'SELECT status, sent_at, subject, text, html FROM reports');
   assert.deepEqual([sentRow.status, sentRow.sent_at, sentRow.text, sentRow.html], ['sent', NOW + 60000, box.mail[0].text, box.mail[0].html]);
 

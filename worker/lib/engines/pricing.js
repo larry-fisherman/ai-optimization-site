@@ -27,6 +27,20 @@ export const PRICES = {
 // A model that is not in the table is priced high on purpose, so a cost cap trips early rather than late.
 export const DEFAULT_PRICE = { input: 5.00, output: 25.00, request: 0.01 };
 
+// Web search mode (Phase 7b): US dollars per search, on top of the tokens (a search's results are billed as
+// input tokens at the model's rate). ESTIMATES, best-known list prices as of 2026-11-19, to be confirmed against
+// each provider's billing page before go-live:
+//   anthropic   web search tool, $10 per 1,000 searches (usage.server_tool_use.web_search_requests)
+//   openai      web search tool calls, $10 per 1,000 calls (each web_search_call output item)
+//   gemini      grounding with Google Search, $14 per 1,000 search queries (groundingMetadata.webSearchQueries)
+//   perplexity  0 here: its API reports each call's real cost (usage.cost.total_cost), which wins. Live on
+//               2026-11-19: about $0.005 a search check (tool_calls_cost $0.0025 of a $0.00489 total) and about
+//               $0.0004 a plain one. Its table fallback above ($0.005 a request) covers either.
+// An engine not listed gets the dearest fee.
+export const SEARCH_FEES = { anthropic: 0.010, openai: 0.010, gemini: 0.014, perplexity: 0 };
+export const DEFAULT_SEARCH_FEE = 0.014;
+export const searchFeeFor = engine => (Object.hasOwn(SEARCH_FEES, engine) ? SEARCH_FEES[engine] : DEFAULT_SEARCH_FEE);
+
 // Providers answer with dated ids (for example "gpt-5.4-nano-2026-03-17" for "gpt-5.4-nano"), so the exact id
 // is tried first and then the longest table key the id is a dated form of: the key plus "-YYYY-MM-DD" or
 // "-YYYYMMDD" and nothing else. A sibling model ("perplexity/sonar-pro") is not a dated form and gets the default.
@@ -45,12 +59,14 @@ export function priceFor(engine, model) {
 }
 
 // usage: { inputTokens, outputTokens, costMicros? }. A cost the provider reported itself (costMicros) wins;
-// otherwise tokens times the table price plus any per-request fee, rounded up to a whole micro-dollar.
-export function estimateCostMicros(engine, model, usage) {
+// otherwise tokens times the table price plus any per-request fee, plus `searches` (searches or queries billed
+// in web search mode) times the engine's search fee, rounded up to a whole micro-dollar.
+export function estimateCostMicros(engine, model, usage, searches = 0) {
   const u = usage || {};
   if (Number.isFinite(u.costMicros) && u.costMicros >= 0) return Math.ceil(u.costMicros);
   const p = priceFor(engine, model);
   const tokens = v => (Number.isFinite(v) && v > 0 ? v : 0);
   // Dollars per million tokens times tokens is already micro-dollars.
-  return Math.ceil(tokens(u.inputTokens) * p.input + tokens(u.outputTokens) * p.output + p.request * 1e6);
+  return Math.ceil(tokens(u.inputTokens) * p.input + tokens(u.outputTokens) * p.output + p.request * 1e6
+    + tokens(searches) * searchFeeFor(engine) * 1e6);
 }

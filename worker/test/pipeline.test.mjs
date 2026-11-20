@@ -300,7 +300,7 @@ test('check: a category prompt stores the answer, named, the other names, usage 
   assert.deepEqual(await rows(env, 'SELECT * FROM usage_daily'), [{ account_id: 1, engine: 'anthropic', day: DAY, calls: 1, cost_micros: 127 }]);
   assert.deepEqual(await rows(env, 'SELECT * FROM daily_rollups'), [
     { brand_id: 1, engine: 'anthropic', day: DAY, category_checks: 1, named: 1, brand_checks: 0, recognised: 0, failed: 0, skipped: 0,
-      search_category_checks: 0, search_named: 0, search_brand_checks: 0, search_recognised: 0, cited: 0 },
+      search_category_checks: 0, search_named: 0, search_brand_checks: 0, search_recognised: 0, cited: 0, search_failed: 0, search_skipped: 0 },
   ]);
   // No SEARCH_DAYS here: a plain check, with no citations and no cited value.
   assert.deepEqual([check.mode, check.citations_json, check.cited], ['plain', null, null]);
@@ -1048,7 +1048,7 @@ test('retry run: a failed or skipped row is replaced in one batch; an ok row nev
   assert.equal(replaced.length, 1);
   assert.equal(replaced[0].error, 'anthropic_403');
   assert.notEqual(replaced[0].id, firstId);
-  assert.deepEqual(await rows(env, 'SELECT category_checks, brand_checks, failed, skipped FROM daily_rollups'), [{ category_checks: 1, brand_checks: 0, failed: 1, skipped: 0 }]);
+  assert.deepEqual(await rows(env, 'SELECT category_checks, brand_checks, failed, skipped, search_failed, search_skipped FROM daily_rollups'), [{ category_checks: 1, brand_checks: 0, failed: 1, skipped: 0, search_failed: 0, search_skipped: 0 }]);
   // A retryable error on a retry message leaves the old row in place until the delayed attempt.
   const again = fakeMessage({ ...second, retry: true }, 1);
   assert.equal(await handleCheck(raised, again.body, again, { fetch: async () => json({}, 503), now: NOW }), 'retry');
@@ -1259,6 +1259,76 @@ test('search days: SEARCH_DAYS is parsed strictly; the run date\'s UTC weekday d
   }
 });
 
+test('search days by tier: Pro and Enterprise use SEARCH_DAYS_PRO, every other tier SEARCH_DAYS, on each weekday', () => {
+  const logged = [];
+  const realError = console.error;
+  console.error = (...args) => logged.push(args.join(' '));
+  try {
+    const env = { SEARCH_DAYS: '1,5', SEARCH_DAYS_PRO: '1,3,5' };
+    // Sunday 15 to Saturday 21 November 2026.
+    const week = ['2026-11-15', MON, TUE, '2026-11-18', '2026-11-19', '2026-11-20', '2026-11-21'];
+    const base = ['plain', 'search', 'plain', 'plain', 'plain', 'search', 'plain'];
+    const pro = ['plain', 'search', 'plain', 'search', 'plain', 'search', 'plain'];
+    const expected = { starter: base, growth: base, pro, enterprise: pro, unknown: base, undefined: base };
+    for (const [tier, modes] of Object.entries(expected)) {
+      for (const engine of ['anthropic', 'openai', 'perplexity', 'gemini']) {
+        assert.deepEqual(week.map(day => checkMode(env, engine, day, tier === 'undefined' ? undefined : tier)), modes, `${tier} ${engine}`);
+      }
+    }
+    assert.deepEqual(logged, [], 'valid vars log nothing');
+  } finally {
+    console.error = realError;
+  }
+});
+
+test('search days by tier: an empty, missing or invalid SEARCH_DAYS_PRO falls back to SEARCH_DAYS for Pro, logged by name only', () => {
+  const logged = [];
+  const realError = console.error;
+  console.error = (...args) => logged.push(args.join(' '));
+  try {
+    const week = ['2026-11-15', MON, TUE, '2026-11-18', '2026-11-19', '2026-11-20', '2026-11-21'];
+    const base = ['plain', 'search', 'plain', 'plain', 'plain', 'search', 'plain'];
+    const fallbacks = [{}, { SEARCH_DAYS_PRO: '' }, { SEARCH_DAYS_PRO: '  ' }, { SEARCH_DAYS_PRO: '1;3;5' }, { SEARCH_DAYS_PRO: '1,3,9' }, { SEARCH_DAYS_PRO: 'wed' }];
+    for (const patch of fallbacks) {
+      logged.length = 0;
+      const env = { SEARCH_DAYS: '1,5', ...patch };
+      for (const tier of ['pro', 'enterprise']) assert.deepEqual(week.map(day => checkMode(env, 'anthropic', day, tier)), base, `${tier} ${JSON.stringify(patch)}`);
+      assert.equal(logged.length, 14, JSON.stringify(patch));
+      assert.ok(logged.every(l => l === 'search_days_fallback SEARCH_DAYS_PRO'), 'the var is named, its value is not logged');
+      // Other tiers never read SEARCH_DAYS_PRO.
+      logged.length = 0;
+      assert.deepEqual(week.map(day => checkMode(env, 'anthropic', day, 'growth')), base);
+      assert.deepEqual(logged, []);
+    }
+    // With both empty, Pro has no search days at all.
+    assert.ok(['2026-11-15', MON, '2026-11-18', '2026-11-20'].every(day => checkMode({ SEARCH_DAYS: '', SEARCH_DAYS_PRO: '' }, 'anthropic', day, 'pro') === 'plain'));
+  } finally {
+    console.error = realError;
+  }
+});
+
+test('check: a Pro account searches on a SEARCH_DAYS_PRO day that is plain for Starter, from the tier the check already loads (3 D1 calls)', async () => {
+  const WED = '2026-11-18';
+  const env = makeEnv({ SEARCH_DAYS: '1,5', SEARCH_DAYS_PRO: '1,3,5' });
+  await setup(env, SEED);
+  await setup(env, { ...SEED, email: 'pro@brand.test', tier: 'pro', brands: [{ ...SEED.brands[0], name: 'Pro Ledger Co.', domain: 'proledger.example', aliases: [] }] });
+  const proPrompt = await count(env, "SELECT p.id AS n FROM prompts p JOIN accounts a ON a.id = p.account_id WHERE a.tier = 'pro' AND p.kind = 'category'");
+  const bodies = [];
+  const fetchFn = async (_url, init) => { bodies.push(JSON.parse(init.body)); return claudeSearch('Pro Ledger Co. keeps books in Anytown.', ['https://proledger.example/']); };
+  const db = countD1(env.DB);
+  const proCheck = { ...CHECK, promptId: proPrompt, day: WED };
+  assert.equal(await handleCheck({ ...env, DB: db }, proCheck, fakeMessage(proCheck), { fetch: fetchFn, now: NOW }), 'ok');
+  assert.equal(db.counter.calls, 3, 'load, competitors, one batch: no extra call for the tier');
+  assert.deepEqual(bodies[0].tools, [{ type: 'web_search_20250305', name: 'web_search', max_uses: 1 }]);
+  const starterCheck = { ...CHECK, day: WED };
+  assert.equal(await handleCheck(env, starterCheck, fakeMessage(starterCheck), { fetch: async (_url, init) => { bodies.push(JSON.parse(init.body)); return claudeOk('Sample Ledger Co. is one option.'); }, now: NOW }), 'ok');
+  assert.equal(bodies[1].tools, undefined, 'Starter asks without search on a Wednesday');
+  assert.deepEqual(await rows(env, 'SELECT prompt_id, mode, cited FROM checks ORDER BY prompt_id'), [
+    { prompt_id: 1, mode: 'plain', cited: null },
+    { prompt_id: proPrompt, mode: 'search', cited: 1 },
+  ]);
+});
+
 test('cited: the brand\'s domain or a subdomain of it, never a look-alike; null without citations', () => {
   const c = (...domains) => domains.map(domain => ({ url: `https://${domain}/`, domain, title: '' }));
   assert.equal(citedBrand(c('sampleledger.example'), 'sampleledger.example'), 1);
@@ -1334,6 +1404,8 @@ test('check on a search day: a failed search is retried and then stored as faile
   assert.deepEqual(await rows(env, 'SELECT status, error, mode, answer, citations_json, cited, cost_micros FROM checks'), [
     { status: 'failed', error: 'anthropic_529', mode: 'search', answer: null, citations_json: null, cited: null, cost_micros: 0 },
   ]);
+  // The failure is counted as a search-mode one too (migrations/0009), so the two kinds are never added together.
+  assert.deepEqual(await rows(env, 'SELECT failed, search_failed, skipped, search_skipped FROM daily_rollups'), [{ failed: 1, search_failed: 1, skipped: 0, search_skipped: 0 }]);
   // A refused request (400) fails at once, still in search mode.
   const refused = { ...check, promptId: 2 };
   bodies.length = 0;
@@ -1341,11 +1413,12 @@ test('check on a search day: a failed search is retried and then stored as faile
   assert.equal(bodies.length, 1);
   assert.ok(Array.isArray(bodies[0].tools));
   assert.deepEqual(await rows(env, 'SELECT error, mode FROM checks WHERE prompt_id = 2'), [{ error: 'anthropic_400', mode: 'search' }]);
+  assert.deepEqual(await rows(env, 'SELECT failed, search_failed FROM daily_rollups'), [{ failed: 2, search_failed: 2 }]);
   // The owner's retry run replaces the failed row with a search answer and moves the counts.
   const retry = { ...check, retry: true };
   assert.equal(await handleCheck(env, retry, fakeMessage(retry), { fetch: async () => claudeSearch('Sample Ledger Co. is one.', ['https://sampleledger.example/']), now: NOW }), 'ok');
   assert.deepEqual(await rows(env, 'SELECT status, mode, cited FROM checks WHERE prompt_id = 1'), [{ status: 'ok', mode: 'search', cited: 1 }]);
-  assert.deepEqual(await rows(env, 'SELECT failed, search_category_checks, search_named, cited FROM daily_rollups'), [{ failed: 1, search_category_checks: 1, search_named: 1, cited: 1 }]);
+  assert.deepEqual(await rows(env, 'SELECT failed, search_failed, search_category_checks, search_named, cited FROM daily_rollups'), [{ failed: 1, search_failed: 1, search_category_checks: 1, search_named: 1, cited: 1 }]);
   // A dead-lettered check on a search day records the mode too.
   const dead = { ...CHECK, promptId: 2, day: '2026-11-20' };
   assert.equal(await handleDeadLetter(env, dead), 'failed');
@@ -1385,7 +1458,7 @@ test('check: Perplexity follows SEARCH_DAYS: its tool and citations on a search 
   const monday = { ...CHECK, day: MON };
   assert.equal(await handleCheck(capped, monday, fakeMessage(monday), { fetch: async () => { throw new Error('must not be called'); }, now: NOW }), 'skipped');
   assert.deepEqual(await rows(capped, 'SELECT status, mode, citations_json FROM checks'), [{ status: 'skipped', mode: 'search', citations_json: null }]);
-  assert.deepEqual(await rows(capped, 'SELECT skipped, search_category_checks FROM daily_rollups'), [{ skipped: 1, search_category_checks: 0 }]);
+  assert.deepEqual(await rows(capped, 'SELECT skipped, search_skipped, search_category_checks FROM daily_rollups'), [{ skipped: 1, search_skipped: 1, search_category_checks: 0 }]);
 });
 
 test('check: search spend counts against the account\'s month cap and the daily spend cap', async () => {

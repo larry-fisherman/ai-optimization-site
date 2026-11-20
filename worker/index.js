@@ -6,8 +6,15 @@ import { handleAdminAccounts, handleAdminAccount, handleAdminProbe, handleAdminT
 import { enqueueMonthly } from './lib/monthly.js';
 import { enqueueDaily, handleQueue, sendDigest, CRON_CLEANUP, CRON_DAILY } from './lib/pipeline.js';
 import { cleanupTracking } from './lib/retention.js';
-import { handleAuthRequest, handleAuthVerify, handleAuthLogout, handleAuthMe, requireSession } from './lib/auth.js';
+import {
+  handleAuthRequest, handleAuthVerify, handleAuthLogout, handleAuthMe, requireSession,
+  handleOwnerRequest, handleOwnerVerify, handleOwnerLogout, requireOwner,
+} from './lib/auth.js';
 import { handleOverview, handlePrompts, handleReports } from './lib/dashboard.js';
+import {
+  handleOwnerMe, handleOwnerAccounts, handleOwnerAccount, handleOwnerSetup, handleOwnerViewAs, handleOwnerNotesRead,
+  handleOwnerNotesSave, handleOwnerReports, handleOwnerReport, handleOwnerReportSend, handleOwnerToday,
+} from './lib/owner.js';
 
 export { jsonResponse };
 
@@ -20,9 +27,14 @@ export function originAllowed(request) {
   return origin === new URL(request.url).origin;
 }
 
-// Routes are filled in by later steps. Each entry: path -> { methods, handler, skipOrigin, auth }.
+// Routes are filled in by later steps. Each entry: path -> { methods, handler, skipOrigin, auth, owner }.
 // `auth: true` means signed-in customers only: the router resolves the session cookie first, answers JSON 401
 // without one (503 while SESSION_SECRET is unset) and passes the account to the handler as a fourth argument.
+// The owner's "View as customer" session is a customer session marked read-only: an `auth: true` route that is
+// not a GET answers it 403 owner_view_read_only.
+// `owner: true` means the signed-in owner only (worker/lib/owner.js): the owner cookie and an owner session, 401
+// without one (a customer session included), 503 while OWNER_EMAILS or SESSION_SECRET is empty; the handler gets
+// { email } as its fourth argument. A route never has both flags.
 export const routes = {
   '/api/audit': { methods: ['POST'], handler: (request, env, ctx) => handleAudit(request, env, ctx) },
   '/api/checkout': { methods: ['POST'], handler: (request, env, ctx) => handleCheckout(request, env, ctx) },
@@ -45,6 +57,25 @@ export const routes = {
   '/api/dashboard/overview': { methods: ['GET'], auth: true, handler: (request, env, ctx, account) => handleOverview(request, env, ctx, account) },
   '/api/dashboard/prompts': { methods: ['GET'], auth: true, handler: (request, env, ctx, account) => handlePrompts(request, env, ctx, account) },
   '/api/dashboard/reports': { methods: ['GET'], auth: true, handler: (request, env, ctx, account) => handleReports(request, env, ctx, account) },
+  // Owner sign-in (worker/lib/auth.js): the customer flow on its own endpoints, for OWNER_EMAILS only. Origin-checked.
+  '/api/owner/auth/request': { methods: ['POST'], handler: (request, env, ctx) => handleOwnerRequest(request, env, ctx) },
+  '/api/owner/auth/verify': { methods: ['POST'], handler: (request, env, ctx) => handleOwnerVerify(request, env, ctx) },
+  '/api/owner/auth/logout': { methods: ['POST'], handler: (request, env, ctx) => handleOwnerLogout(request, env, ctx) },
+  // The owner area's API (worker/lib/owner.js): the owner session only; every POST Origin-checked.
+  '/api/owner/me': { methods: ['GET'], owner: true, handler: (request, env, ctx, owner) => handleOwnerMe(request, env, ctx, owner) },
+  '/api/owner/accounts': { methods: ['GET'], owner: true, handler: (request, env, ctx, owner) => handleOwnerAccounts(request, env, ctx, owner) },
+  '/api/owner/account': { methods: ['GET'], owner: true, handler: (request, env, ctx, owner) => handleOwnerAccount(request, env, ctx, owner) },
+  '/api/owner/account/setup': { methods: ['POST'], owner: true, handler: (request, env, ctx, owner) => handleOwnerSetup(request, env, ctx, owner) },
+  '/api/owner/view-as': { methods: ['POST'], owner: true, handler: (request, env, ctx, owner) => handleOwnerViewAs(request, env, ctx, owner) },
+  '/api/owner/notes': {
+    methods: ['GET', 'POST'],
+    owner: true,
+    handler: (request, env, ctx, owner) => (request.method === 'POST' ? handleOwnerNotesSave : handleOwnerNotesRead)(request, env, ctx, owner),
+  },
+  '/api/owner/reports': { methods: ['GET'], owner: true, handler: (request, env, ctx, owner) => handleOwnerReports(request, env, ctx, owner) },
+  '/api/owner/report': { methods: ['GET'], owner: true, handler: (request, env, ctx, owner) => handleOwnerReport(request, env, ctx, owner) },
+  '/api/owner/report/send': { methods: ['POST'], owner: true, handler: (request, env, ctx, owner) => handleOwnerReportSend(request, env, ctx, owner) },
+  '/api/owner/today': { methods: ['GET'], owner: true, handler: (request, env, ctx, owner) => handleOwnerToday(request, env, ctx, owner) },
 };
 // The endpoints registered in the Stripe dashboard use this spelling.
 routes['/api/stripe/webhook'] = routes['/api/stripe-webhook'];
@@ -62,9 +93,16 @@ export async function handleRequest(request, env, ctx) {
   if (request.method === 'POST' && !route.skipOrigin && !originAllowed(request)) {
     return jsonResponse({ error: 'forbidden' }, 403);
   }
+  if (route.owner) {
+    const signedIn = await requireOwner(request, env, Date.now());
+    if (signedIn.response) return signedIn.response;
+    return route.handler(request, env, ctx, signedIn.owner);
+  }
   if (!route.auth) return route.handler(request, env, ctx);
   const session = await requireSession(request, env, Date.now());
   if (session.response) return session.response;
+  // The owner's "View as customer" session reads only: no customer write goes through it.
+  if (request.method !== 'GET' && session.account.owner_view === 1) return jsonResponse({ error: 'owner_view_read_only' }, 403);
   return route.handler(request, env, ctx, session.account);
 }
 

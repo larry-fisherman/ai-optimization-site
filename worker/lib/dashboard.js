@@ -5,8 +5,9 @@
 //
 // Web search days (Phase 7b): checks.mode is 'search' on the SEARCH_DAYS weekdays and 'plain' on the others (NULL
 // on rows from before migrations/0008, which were all plain). The all-mode counts stay as they were; the search
-// share rides beside them (daily_rollups' search_* and cited, the grid's `search`), and the plain share is the
-// rest. Customers see them as "With live web search" and "From built-in knowledge".
+// share rides beside them (daily_rollups' search_*, search_failed, search_skipped (0009) and cited; the grid's
+// `search`), and the plain share is the rest. Customers see the two kinds apart, never added together, as "With
+// live web search" and "From built-in knowledge"; the other names come per kind (`otherNames.search`, `.plain`).
 //
 // D1 calls: at most 3 per request including the session lookup (every read of a step goes in one db.batch), well
 // inside D1 Free's 50 queries per invocation. Rows read are another matter, and are billed: counting is done in
@@ -21,9 +22,9 @@
 // million); on D1 Free (5 million rows read a day, shared with the checks) a few Pro loads could use the day's
 // allowance, so Paid is required before Pro customers. Dates are UTC days, YYYY-MM-DD. Nothing is written.
 import { jsonResponse } from './http.js';
-import { canRun, limitsFor, enginesFor } from './plans.js';
+import { canRun, limitsFor, enginesFor, searchDaysFor } from './plans.js';
 import { engineById } from './engines/index.js';
-import { dayOf, isDay, parseSearchDays } from './pipeline.js';
+import { dayOf, isDay } from './pipeline.js';
 
 export const DEFAULT_WINDOW_DAYS = 30;
 export const MAX_WINDOW_DAYS = 731; // 24 months: a longer range is cut to the latest 731 days
@@ -126,7 +127,7 @@ export async function handleOverview(request, env, ctx, account, deps = {}) {
 
     let daily = [];
     let totals = [];
-    let otherNames = [];
+    let otherNames = { search: [], plain: [] };
     let lastCheckAt = null;
     let costCapped = false;
     let notes = null;
@@ -135,18 +136,25 @@ export async function handleOverview(request, env, ctx, account, deps = {}) {
       const [d, t, m, last, capped, n] = await db.batch([
         // Per day and engine, from daily_rollups (its primary key is brand_id, engine, day).
         db.prepare(`SELECT day, engine, category_checks, named, brand_checks, recognised, failed, skipped,
-            search_category_checks, search_named, search_brand_checks, search_recognised, cited FROM daily_rollups
+            search_category_checks, search_named, search_brand_checks, search_recognised, cited, search_failed, search_skipped FROM daily_rollups
           WHERE brand_id = ? AND engine IN (${inEngines}) AND day >= ? AND day <= ? ORDER BY day`).bind(brand.id, ...engineIds, s.from, s.to),
         // The same, summed per engine over the window.
         db.prepare(`SELECT engine, SUM(category_checks) AS category_checks, SUM(named) AS named, SUM(brand_checks) AS brand_checks,
             SUM(recognised) AS recognised, SUM(failed) AS failed, SUM(skipped) AS skipped,
             SUM(search_category_checks) AS search_category_checks, SUM(search_named) AS search_named,
-            SUM(search_brand_checks) AS search_brand_checks, SUM(search_recognised) AS search_recognised, SUM(cited) AS cited FROM daily_rollups
+            SUM(search_brand_checks) AS search_brand_checks, SUM(search_recognised) AS search_recognised, SUM(cited) AS cited,
+            SUM(search_failed) AS search_failed, SUM(search_skipped) AS search_skipped FROM daily_rollups
           WHERE brand_id = ? AND engine IN (${inEngines}) AND day >= ? AND day <= ? GROUP BY engine`).bind(brand.id, ...engineIds, s.from, s.to),
-        // The most frequent other names given by the plan's engines, in the latest 31 days of the window.
-        db.prepare(`SELECT m.name, COUNT(*) AS n, MAX(m.tracked) AS tracked FROM mentions m JOIN checks c ON c.id = m.check_id
-          WHERE m.brand_id = ? AND m.run_date >= ? AND m.run_date <= ? AND c.engine IN (${inEngines})
-          GROUP BY m.name ORDER BY n DESC, m.name LIMIT ${TOP_OTHER_NAMES}`).bind(brand.id, names.from, names.to, ...engineIds),
+        // The most frequent other names given by the plan's engines, in the latest 31 days of the window, for each
+        // kind of answer apart: the top TOP_OTHER_NAMES of each mode, ranked in one query. A mention takes its mode from
+        // its check; a check with no mode (from before migrations/0008) counts as plain.
+        db.prepare(`SELECT mode, name, n, tracked FROM (
+            SELECT CASE WHEN c.mode = 'search' THEN 'search' ELSE 'plain' END AS mode, m.name AS name, COUNT(*) AS n, MAX(m.tracked) AS tracked,
+              ROW_NUMBER() OVER (PARTITION BY CASE WHEN c.mode = 'search' THEN 'search' ELSE 'plain' END ORDER BY COUNT(*) DESC, m.name) AS rank
+            FROM mentions m JOIN checks c ON c.id = m.check_id
+            WHERE m.brand_id = ? AND m.run_date >= ? AND m.run_date <= ? AND c.engine IN (${inEngines})
+            GROUP BY 1, m.name)
+          WHERE rank <= ${TOP_OTHER_NAMES} ORDER BY mode, rank`).bind(brand.id, names.from, names.to, ...engineIds),
         // When the brand was last checked: the latest row of its latest day.
         db.prepare(`SELECT MAX(created_at) AS at FROM checks WHERE brand_id = ? AND account_id = ?
           AND run_date = (SELECT MAX(run_date) FROM checks WHERE brand_id = ? AND account_id = ?)`).bind(brand.id, account.id, brand.id, account.id),
@@ -163,15 +171,17 @@ export async function handleOverview(request, env, ctx, account, deps = {}) {
         recognised: r.recognised, failed: r.failed, skipped: r.skipped,
         searchCategoryChecks: r.search_category_checks || 0, searchNamed: r.search_named || 0,
         searchBrandChecks: r.search_brand_checks || 0, searchRecognised: r.search_recognised || 0, cited: r.cited || 0,
+        searchFailed: r.search_failed || 0, searchSkipped: r.search_skipped || 0,
       });
       daily = d.results
         .sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : order(a.engine) - order(b.engine)))
         .map(r => ({ day: r.day, engine: r.engine, ...counts(r) }));
       const byEngine = new Map(t.results.map(r => [r.engine, r]));
       const zero = { category_checks: 0, named: 0, brand_checks: 0, recognised: 0, failed: 0, skipped: 0,
-        search_category_checks: 0, search_named: 0, search_brand_checks: 0, search_recognised: 0, cited: 0 };
+        search_category_checks: 0, search_named: 0, search_brand_checks: 0, search_recognised: 0, cited: 0, search_failed: 0, search_skipped: 0 };
       totals = engineIds.map(id => ({ engine: id, ...counts(byEngine.get(id) || zero) }));
-      otherNames = m.results.map(r => ({ name: r.name, count: r.n, tracked: r.tracked === 1 }));
+      const named = mode => m.results.filter(r => r.mode === mode).map(r => ({ name: r.name, count: r.n, tracked: r.tracked === 1 }));
+      otherNames = { search: named('search'), plain: named('plain') };
       const at = last.results[0] && last.results[0].at;
       lastCheckAt = at == null ? null : new Date(at).toISOString();
       costCapped = !!(capped.results[0] && capped.results[0].capped);
@@ -190,8 +200,9 @@ export async function handleOverview(request, env, ctx, account, deps = {}) {
       namesWindow: names,
       brand: brand ? brand.id : null,
       engines,
-      // The UTC weekdays checks use live web search, as getUTCDay() numbers (0 Sunday to 6 Saturday), from SEARCH_DAYS.
-      searchDays: parseSearchDays(env.SEARCH_DAYS),
+      // The UTC weekdays this account's checks use live web search, as getUTCDay() numbers (0 Sunday to 6 Saturday):
+      // SEARCH_DAYS_PRO for Pro and Enterprise, SEARCH_DAYS for the other tiers (searchDaysFor).
+      searchDays: searchDaysFor(env, account.tier),
       limits: {
         promptsUsed: prompts.length,
         promptsAllowed: limits ? limits.prompts : 0,
@@ -221,8 +232,8 @@ export async function handleOverview(request, env, ctx, account, deps = {}) {
 // Without `prompt`: one row per active prompt of the brand and engine of the plan, for the window, counted in
 // SQL from `checks` (on its brand_id, run_date index). D1 calls: the session lookup, the account's brands, one
 // batch for the brand's prompts and the counts. 3 at most. Each row has the all-mode counts and, beside them,
-// `search` { checked, positive, cited, latest } and `plain` { checked, positive, latest } (failed and skipped
-// stay all-mode only).
+// `search` { checked, positive, cited, failed, skipped, latest } and `plain` { checked, positive, failed, skipped,
+// latest }. The page shows only the two kinds apart; the all-mode counts stay for other readers.
 // With `prompt=<id>&day=<YYYY-MM-DD>`: that day's answers and other names, one entry per engine of the plan, each
 // with its `mode` ('search', 'plain', or null for a row from before 0008 or no row) and `citations`.
 // D1 calls: the session lookup and one batch. 2.
@@ -258,7 +269,11 @@ export async function handlePrompts(request, env, ctx, account, deps = {}) {
           SUM(status = 'ok' AND mode = 'search' AND COALESCE(named, recognised, 0) = 1) AS s_positive,
           SUM(status = 'ok' AND mode = 'search' AND cited = 1) AS s_cited,
           MAX(CASE WHEN status = 'ok' AND mode = 'search' THEN run_date || COALESCE(named, recognised, 0) END) AS s_latest,
+          SUM(status = 'failed' AND mode = 'search') AS s_failed,
+          SUM(status = 'skipped' AND mode = 'search') AS s_skipped,
           SUM(status = 'ok' AND COALESCE(mode, 'plain') = 'plain') AS p_checked,
+          SUM(status = 'failed' AND COALESCE(mode, 'plain') = 'plain') AS p_failed,
+          SUM(status = 'skipped' AND COALESCE(mode, 'plain') = 'plain') AS p_skipped,
           SUM(status = 'ok' AND COALESCE(mode, 'plain') = 'plain' AND COALESCE(named, recognised, 0) = 1) AS p_positive,
           MAX(CASE WHEN status = 'ok' AND COALESCE(mode, 'plain') = 'plain' THEN run_date || COALESCE(named, recognised, 0) END) AS p_latest
         FROM checks WHERE brand_id = ? AND account_id = ? AND run_date >= ? AND run_date <= ?
@@ -278,8 +293,10 @@ export async function handlePrompts(request, env, ctx, account, deps = {}) {
           failed: r ? r.failed : 0,
           skipped: r ? r.skipped : 0,
           latest: latestOf(r && r.latest),
-          search: { checked: r ? r.s_checked || 0 : 0, positive: r ? r.s_positive || 0 : 0, cited: r ? r.s_cited || 0 : 0, latest: latestOf(r && r.s_latest) },
-          plain: { checked: r ? r.p_checked || 0 : 0, positive: r ? r.p_positive || 0 : 0, latest: latestOf(r && r.p_latest) },
+          search: { checked: r ? r.s_checked || 0 : 0, positive: r ? r.s_positive || 0 : 0, cited: r ? r.s_cited || 0 : 0,
+            failed: r ? r.s_failed || 0 : 0, skipped: r ? r.s_skipped || 0 : 0, latest: latestOf(r && r.s_latest) },
+          plain: { checked: r ? r.p_checked || 0 : 0, positive: r ? r.p_positive || 0 : 0,
+            failed: r ? r.p_failed || 0 : 0, skipped: r ? r.p_skipped || 0 : 0, latest: latestOf(r && r.p_latest) },
         });
       }
     }

@@ -1,7 +1,7 @@
 // The monthly summary: one report per brand and month, built once from the month's stored checks (when its draft
 // is made) and rendered with the team's notes as they are when it is previewed or sent. Nothing here calls a
 // model. This module imports nothing from pipeline.js or retention.js (pipeline.js imports it).
-import { canRun, enginesFor, RUN_STATUSES } from './plans.js';
+import { canRun, enginesFor, RUN_STATUSES, searchDaysFor } from './plans.js';
 import { engineById } from './engines/index.js';
 import { escapeHtml } from './report.js';
 import { sendEmail } from './resend.js';
@@ -96,9 +96,13 @@ export async function queryReport(env, context, month) {
     db.prepare(`SELECT engine, SUM(category_checks) AS category_checks, SUM(named) AS named, SUM(brand_checks) AS brand_checks,
         SUM(recognised) AS recognised, SUM(failed) AS failed, SUM(skipped) AS skipped,
         SUM(search_category_checks) AS search_category_checks, SUM(search_named) AS search_named,
-        SUM(search_brand_checks) AS search_brand_checks, SUM(search_recognised) AS search_recognised, SUM(cited) AS cited FROM daily_rollups
+        SUM(search_brand_checks) AS search_brand_checks, SUM(search_recognised) AS search_recognised, SUM(cited) AS cited,
+        SUM(search_failed) AS search_failed, SUM(search_skipped) AS search_skipped FROM daily_rollups
       WHERE brand_id = ? AND engine IN (${inE}) AND day >= ? AND day <= ? GROUP BY engine`).bind(b, ...engines, from, to),
-    db.prepare(`SELECT MIN(day) AS first, MAX(day) AS last, COUNT(DISTINCT day) AS days FROM daily_rollups
+    // The days with an answer, and of those the days with a live web search answer and with a built-in one.
+    db.prepare(`SELECT MIN(day) AS first, MAX(day) AS last, COUNT(DISTINCT day) AS days,
+        COUNT(DISTINCT CASE WHEN search_category_checks + search_brand_checks > 0 THEN day END) AS search_days,
+        COUNT(DISTINCT CASE WHEN category_checks + brand_checks - search_category_checks - search_brand_checks > 0 THEN day END) AS plain_days FROM daily_rollups
       WHERE brand_id = ? AND engine IN (${inE}) AND day >= ? AND day <= ? AND category_checks + brand_checks > 0`).bind(b, ...engines, from, to),
     db.prepare(`SELECT prompt_id, engine, SUM(status = 'ok') AS checked, SUM(status = 'ok' AND COALESCE(named, recognised, 0) = 1) AS positive,
         SUM(status = 'ok' AND mode = 'search') AS search_checked,
@@ -107,9 +111,15 @@ export async function queryReport(env, context, month) {
       FROM checks WHERE brand_id = ? AND account_id = ? AND run_date >= ? AND run_date <= ? AND engine IN (${inE})
       GROUP BY prompt_id, engine`).bind(b, context.account_id, from, to, ...engines),
     db.prepare('SELECT id, kind, text FROM prompts WHERE brand_id = ? ORDER BY id').bind(b),
-    db.prepare(`SELECT m.name, COUNT(*) AS n, MAX(m.tracked) AS tracked FROM mentions m JOIN checks c ON c.id = m.check_id
-      WHERE m.brand_id = ? AND m.run_date >= ? AND m.run_date <= ? AND c.engine IN (${inE})
-      GROUP BY m.name ORDER BY n DESC, m.name LIMIT ${TOP_NAMES}`).bind(b, from, to, ...engines),
+    // The most frequent other names of each kind of answer apart, the top TOP_NAMES of each, ranked in one query. A
+    // mention takes its mode from its check; a check with no mode (before migrations/0008) counts as plain.
+    db.prepare(`SELECT mode, name, n, tracked FROM (
+        SELECT CASE WHEN c.mode = 'search' THEN 'search' ELSE 'plain' END AS mode, m.name AS name, COUNT(*) AS n, MAX(m.tracked) AS tracked,
+          ROW_NUMBER() OVER (PARTITION BY CASE WHEN c.mode = 'search' THEN 'search' ELSE 'plain' END ORDER BY COUNT(*) DESC, m.name) AS rank
+        FROM mentions m JOIN checks c ON c.id = m.check_id
+        WHERE m.brand_id = ? AND m.run_date >= ? AND m.run_date <= ? AND c.engine IN (${inE})
+        GROUP BY 1, m.name)
+      WHERE rank <= ${TOP_NAMES} ORDER BY mode, rank`).bind(b, from, to, ...engines),
     db.prepare(NOTES_SQL).bind(b, month),
   ]);
   return {
@@ -139,7 +149,8 @@ export function cellResult(kind, checked, positive) {
 // input: { context, engines: [id], month, rollups, days, cells, prompts, names } (as queryReport returns).
 // It is what data_json stores: { month, monthLabel, brand, period, engines, totals, rows, otherNames }.
 // Web search days (Phase 7b): each total also has searchCategoryChecks, searchNamed, searchBrandChecks,
-// searchRecognised and cited, and each cell has search { checked, positive, cited }. The built-in knowledge share is
+// searchRecognised, cited, searchFailed and searchSkipped, each cell has search { checked, positive, cited }, the
+// period has searchDays and plainDays, and otherNames is { search: [...], plain: [...] }, each kind's top names. The built-in knowledge share is
 // the rest (rows from before 0008 have no mode and were plain). A snapshot stored before this has none of these
 // fields and renders as it did (hasModes).
 export function assembleReport(input) {
@@ -156,6 +167,7 @@ export function assembleReport(input) {
       recognised: r.recognised || 0, failed: r.failed || 0, skipped: r.skipped || 0,
       searchCategoryChecks: r.search_category_checks || 0, searchNamed: r.search_named || 0,
       searchBrandChecks: r.search_brand_checks || 0, searchRecognised: r.search_recognised || 0, cited: r.cited || 0,
+      searchFailed: r.search_failed || 0, searchSkipped: r.search_skipped || 0,
     };
   });
   const cells = new Map(input.cells.map(c => [`${c.prompt_id}:${c.engine}`, c]));
@@ -174,11 +186,14 @@ export function assembleReport(input) {
     month,
     monthLabel: monthLabel(month),
     brand: { id: context.brand_id, name: context.name, domain: context.domain },
-    period: { first: days.first, last: days.last, days: days.days },
+    period: { first: days.first, last: days.last, days: days.days, searchDays: days.search_days || 0, plainDays: days.plain_days || 0 },
     engines,
     totals,
     rows,
-    otherNames: input.names.map(n => ({ name: n.name, count: n.n, tracked: n.tracked === 1 })),
+    otherNames: {
+      search: input.names.filter(n => n.mode === 'search').map(n => ({ name: n.name, count: n.n, tracked: n.tracked === 1 })),
+      plain: input.names.filter(n => n.mode !== 'search').map(n => ({ name: n.name, count: n.n, tracked: n.tracked === 1 })),
+    },
   };
 }
 
@@ -231,6 +246,8 @@ export const PLAIN_LABEL = 'From built-in knowledge';
 export const CITED_TITLE = 'Where your site was cited';
 export const CHATGPT_NOTE = 'ChatGPT results come from OpenAI’s API, which can answer differently from the ChatGPT app.';
 export const NAMES_NOTE = 'The names the assistants gave in their answers to questions about your field, with how many answers gave each. The assistants chose these names; Legible does not.';
+// With the two kinds shown, the note says the lists are kept apart.
+export const NAMES_NOTE_MODES = 'The names the assistants gave in their answers to questions about your field, with how many answers gave each, for each kind of answer apart. The assistants chose these names; Legible does not.';
 export const RECOMMENDATIONS_NOTE = 'These are the Legible team’s suggestions. They are not a prediction of what changing them would do.';
 export { DEFAULT_SITE_URL };
 // The sign-in page: SITE_URL (one per environment in wrangler.jsonc) plus /login. The queue consumer has no
@@ -255,12 +272,14 @@ export const showsModes = data => hasModes(data)
 // A totals row split by mode: the search share as counted, the built-in knowledge share the rest.
 export function modeTotals(t) {
   const n = v => Number(v) || 0;
-  const search = { categoryChecks: n(t.searchCategoryChecks), named: n(t.searchNamed), brandChecks: n(t.searchBrandChecks), recognised: n(t.searchRecognised) };
+  const search = { categoryChecks: n(t.searchCategoryChecks), named: n(t.searchNamed), brandChecks: n(t.searchBrandChecks), recognised: n(t.searchRecognised),
+    failed: Math.min(n(t.searchFailed), n(t.failed)), skipped: Math.min(n(t.searchSkipped), n(t.skipped)) };
   return {
     search,
     plain: {
       categoryChecks: Math.max(0, n(t.categoryChecks) - search.categoryChecks), named: Math.max(0, n(t.named) - search.named),
       brandChecks: Math.max(0, n(t.brandChecks) - search.brandChecks), recognised: Math.max(0, n(t.recognised) - search.recognised),
+      failed: n(t.failed) - search.failed, skipped: n(t.skipped) - search.skipped,
     },
     cited: n(t.cited),
     searchAnswers: search.categoryChecks + search.brandChecks,
@@ -294,13 +313,14 @@ export function citedRows(data) {
 // The visibility summary: templated sentences from the counts (the text part's "At a glance").
 export function summaryLines(data) {
   const p = data.period;
-  const lines = [`This summary covers ${data.brand.name} for ${data.monthLabel}: checks ran on ${plural(p.days, 'day', 'days')}, from ${dayLabel(p.first)} to ${dayLabel(p.last)} (UTC).`];
+  const lines = [`This summary covers ${data.brand.name} for ${data.monthLabel}: ${periodLine(data).replace(/^C/, 'c')}`];
   if (showsModes(data)) {
     const of = (n, m, verb, obj, what) => (m ? `${verb} ${obj} in ${n} of ${plural(m, 'check', 'checks')} of ${what}` : `no checks of ${what}`);
     for (const t of data.totals) {
       const m = modeTotals(t);
       const both = x => `${of(x.named, x.categoryChecks, 'named', data.brand.name, 'questions about your field')}; ${of(x.recognised, x.brandChecks, 'recognised', 'it', 'questions about the brand itself')}`;
-      lines.push(`${t.label}, ${SEARCH_LABEL.toLowerCase()}: ${both(m.search)}. ${PLAIN_LABEL}: ${both(m.plain)}. ${citedLine(m)}.${notCounted(t)}`);
+      const missed = notCountedModes(t).map(x => ` ${x}`).join('');
+      lines.push(`${t.label}, ${SEARCH_LABEL.toLowerCase()}: ${both(m.search)}. ${PLAIN_LABEL}: ${both(m.plain)}. ${citedLine(m)}.${missed}`);
     }
     return lines;
   }
@@ -321,6 +341,35 @@ function notCounted(t) {
   if (t.failed) missed.push(plural(t.failed, 'failed check', 'failed checks'));
   if (t.skipped) missed.push(plural(t.skipped, 'skipped check', 'skipped checks'));
   return missed.length ? ` Not counted: ${missed.join(' and ')}.` : '';
+}
+
+// With the two kinds shown: the checks of each kind that were not counted, each kind in its own sentence (with its
+// full stop), never added together. [] when none.
+export function notCountedModes(t) {
+  const m = modeTotals(t);
+  return [[SEARCH_LABEL, m.search], [PLAIN_LABEL, m.plain]].map(([label, x]) => {
+    const missed = notCounted(x).trim();
+    return missed ? missed.replace(/^Not counted: /, `Not counted, ${label.toLowerCase()}: `) : '';
+  }).filter(Boolean);
+}
+
+// The period line: the days covered and, with the two kinds shown, how many of them had each kind of answer.
+export function periodLine(data) {
+  const p = data.period;
+  const base = `Checks ran on ${plural(p.days, 'day', 'days')}, from ${dayLabel(p.first)} to ${dayLabel(p.last)} (UTC)`;
+  if (!showsModes(data) || typeof p.searchDays !== 'number') return `${base}.`;
+  return `${base}: ${plural(p.searchDays, 'day', 'days')} ${SEARCH_LABEL.toLowerCase()} and ${plural(p.plainDays || 0, 'day', 'days')} ${PLAIN_LABEL.toLowerCase()}.`;
+}
+
+// The other names to show: { kinds: [{ heading, items }] } with the two kinds shown, else { flat: [...] }, one list
+// under the neutral heading, as before: a draft stored with the old flat list, or a month with no live web search
+// answer (all its names are built-in knowledge ones).
+export function namesToShow(data) {
+  const names = data.otherNames;
+  if (Array.isArray(names)) return { flat: names };
+  const of = mode => (names && Array.isArray(names[mode]) ? names[mode] : []);
+  if (!showsModes(data)) return { flat: of('plain') };
+  return { kinds: [{ heading: SEARCH_LABEL, items: of('search') }, { heading: PLAIN_LABEL, items: of('plain') }] };
 }
 
 // The filled and empty dots for "n of m": one dot per check up to DOT_CAP; above it, DOT_CAP dots to scale,
@@ -349,6 +398,22 @@ const cellText = (kind, c) => {
 };
 export const LEGEND = '✓ on every day it was checked · ◐ on some days · ✗ on none of them · – no answer this month. Day counts are in brackets.';
 export const LEGEND_MODES = `✓ on every day it was checked · ◐ on some days · ✗ on none of them · – no answer this month. The large mark is the result ${SEARCH_LABEL.toLowerCase()} (Mondays and Fridays); the line beneath it is the result ${PLAIN_LABEL.toLowerCase()} (the other days).`;
+
+// The search days in words, from the account's own schedule (searchDaysFor: SEARCH_DAYS_PRO for Pro and Enterprise,
+// SEARCH_DAYS for the other tiers): [1, 3, 5] is "Mondays, Wednesdays and Fridays". '' when the list is empty or
+// not UTC weekday numbers. MONTHLY_DISCLAIMER and LEGEND_MODES name SEARCH_DAYS_WORDS; onSearchDays swaps in the
+// account's days, and leaves the text as it is when there are none to name.
+const WEEKDAY_PLURALS = Object.freeze(['Sundays', 'Mondays', 'Tuesdays', 'Wednesdays', 'Thursdays', 'Fridays', 'Saturdays']);
+const SEARCH_DAYS_WORDS = 'Mondays and Fridays';
+export function searchDaysWords(days) {
+  if (!Array.isArray(days) || !days.length || !days.every(d => Number.isInteger(d) && d >= 0 && d <= 6)) return '';
+  const names = [...new Set(days)].sort((a, b) => a - b).map(d => WEEKDAY_PLURALS[d]);
+  return names.length === 1 ? names[0] : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
+}
+export function onSearchDays(text, days) {
+  const words = searchDaysWords(days);
+  return words ? text.replace(SEARCH_DAYS_WORDS, words) : text;
+}
 
 // A cell with web search data, as text: the search result first, then built-in knowledge.
 function modeCellText(kind, c) {
@@ -385,11 +450,13 @@ function modeCell(kind, c, last, label) {
 }
 const KIND_LABEL = { brand: 'About your brand', category: 'About your field' };
 
-export function renderMonthly(data, dashboard = dashboardUrl()) {
+// `searchDays`: the account's search weekdays (searchDaysFor), named in the key and the disclaimer; without it they
+// keep their default wording.
+export function renderMonthly(data, dashboard = dashboardUrl(), searchDays) {
   const b = data.brand.name;
   const S = 'font-family:' + FONT;
   const heading = `${b}${data.brand.domain ? ` (${data.brand.domain})` : ''}, ${data.monthLabel}`;
-  const period = `Checks ran on ${plural(data.period.days, 'day', 'days')}, from ${dayLabel(data.period.first)} to ${dayLabel(data.period.last)} (UTC).`;
+  const period = periodLine(data);
   const hasChatGpt = data.engines.some(e => e.id === 'openai');
   const html = [];
   const text = [MONTHLY_TITLE, heading, ''];
@@ -422,14 +489,14 @@ ${small(`${PLAIN_LABEL}: ${pl.m ? `${verb.toLowerCase()} in ${pl.n} of ${plural(
   for (const t of data.totals) {
     if (modes) {
       const m = modeTotals(t);
-      const missed = notCounted(t).trim();
+      const missed = notCountedModes(t);
       html.push(`<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" class="em-tint em-line" bgcolor="${C.tint}" style="background-color:${C.tint};border:1px solid ${C.line};border-radius:10px;margin:0 0 12px"><tr><td style="padding:16px 18px">
 <p class="em-text" style="margin:0 0 12px;${S};font-size:17px;line-height:22px;font-weight:700;color:${C.charcoal}">${escapeHtml(t.label)}</p>
 <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0"><tr>
 ${modeHalf('Questions about your field', 'Named', { n: m.search.named, m: m.search.categoryChecks }, { n: m.plain.named, m: m.plain.categoryChecks }, false)}
 ${modeHalf(`Questions about ${b}`, 'Recognised', { n: m.search.recognised, m: m.search.brandChecks }, { n: m.plain.recognised, m: m.plain.brandChecks }, true)}
 </tr></table>
-<p class="em-text em-line" style="margin:12px 0 0;padding-top:10px;border-top:1px solid ${C.line};${S};font-size:14px;line-height:20px;font-weight:600;color:${C.charcoal}">${escapeHtml(citedLine(m))}</p>${missed ? small(missed, '8px 0 0') : ''}
+<p class="em-text em-line" style="margin:12px 0 0;padding-top:10px;border-top:1px solid ${C.line};${S};font-size:14px;line-height:20px;font-weight:600;color:${C.charcoal}">${escapeHtml(citedLine(m))}</p>${missed.map((x, i) => small(x, i ? '2px 0 0' : '8px 0 0')).join('')}
 </td></tr></table>`);
       continue;
     }
@@ -477,7 +544,7 @@ ${half(`Questions about ${b}`, recognised, t.recognised, t.brandChecks, true)}
     return `<tr><td class="rt-q em-line" style="${cellStyle}"><span class="em-text" style="font-weight:600;color:${C.charcoal}">${escapeHtml(row.prompt.text)}</span><br><span class="em-muted" style="font-size:13px;color:${C.muted}">${escapeHtml(KIND_LABEL[kind])}</span></td>${cells.join('')}</tr>`;
   });
   html.push(`<table role="presentation" class="rt em-line" width="100%" cellspacing="0" cellpadding="0" border="0" style="border:1px solid ${C.line};border-radius:10px;border-collapse:separate;margin:0 0 10px">${head}${body.join('')}</table>`);
-  const legend = modes ? LEGEND_MODES : LEGEND;
+  const legend = modes ? onSearchDays(LEGEND_MODES, searchDays) : LEGEND;
   html.push(p(`Key: ${legend}`, { muted: true, small: true }));
   text.push(`Key: ${legend}`);
 
@@ -499,12 +566,29 @@ ${half(`Questions about ${b}`, recognised, t.recognised, t.brandChecks, true)}
   }
 
   // Other names.
-  html.push(h2('Other names the assistants gave'), p(NAMES_NOTE, { muted: true, small: true }));
-  text.push('', 'OTHER NAMES THE ASSISTANTS GAVE', NAMES_NOTE);
-  if (data.otherNames.length) {
-    const rows = data.otherNames.map(n => `<tr><td class="em-line" style="padding:9px 0;border-top:1px solid ${C.line};${S};font-size:15px;line-height:21px"><span class="em-text" style="color:${C.charcoal}">${escapeHtml(n.name)}</span>${n.tracked ? `<br><span class="em-muted" style="font-size:13px;color:${C.muted}">A competitor you listed</span>` : ''}</td><td class="em-line em-muted" align="right" valign="top" style="padding:9px 0 9px 12px;border-top:1px solid ${C.line};${S};font-size:14px;line-height:21px;white-space:nowrap;color:${C.muted}">${escapeHtml(`in ${plural(n.count, 'answer', 'answers')}`)}</td></tr>`).join('');
-    html.push(`<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin:0 0 8px">${rows}</table>`);
-    text.push(...data.otherNames.map(n => `- ${n.name}${n.tracked ? ' (a competitor you listed)' : ''}: in ${plural(n.count, 'answer', 'answers')}`));
+  const namesNote = modes ? NAMES_NOTE_MODES : NAMES_NOTE;
+  html.push(h2('Other names the assistants gave'), p(namesNote, { muted: true, small: true, margin: modes ? '0 0 4px' : undefined }));
+  text.push('', 'OTHER NAMES THE ASSISTANTS GAVE', namesNote);
+  const nameRows = items => `<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin:0 0 8px">${items.map(n => `<tr><td class="em-line" style="padding:9px 0;border-top:1px solid ${C.line};${S};font-size:15px;line-height:21px"><span class="em-text" style="color:${C.charcoal}">${escapeHtml(n.name)}</span>${n.tracked ? `<br><span class="em-muted" style="font-size:13px;color:${C.muted}">A competitor you listed</span>` : ''}</td><td class="em-line em-muted" align="right" valign="top" style="padding:9px 0 9px 12px;border-top:1px solid ${C.line};${S};font-size:14px;line-height:21px;white-space:nowrap;color:${C.muted}">${escapeHtml(`in ${plural(n.count, 'answer', 'answers')}`)}</td></tr>`).join('')}</table>`;
+  const nameLines = items => items.map(n => `- ${n.name}${n.tracked ? ' (a competitor you listed)' : ''}: in ${plural(n.count, 'answer', 'answers')}`);
+  const shown = namesToShow(data);
+  if (shown.kinds) {
+    // One short list per kind of answer, live web search first, each with its own empty line.
+    for (const k of shown.kinds) {
+      html.push(`<p class="em-text" style="margin:16px 0 4px;${S};font-size:15px;line-height:21px;font-weight:700;color:${C.charcoal}">${escapeHtml(k.heading)}</p>`);
+      text.push('', `${k.heading}:`);
+      if (k.items.length) {
+        html.push(nameRows(k.items));
+        text.push(...nameLines(k.items));
+      } else {
+        const none = `No other names were given in answers ${k.heading.toLowerCase()} this month.`;
+        html.push(p(none, { muted: true, small: true, margin: '0 0 8px' }));
+        text.push(none);
+      }
+    }
+  } else if (shown.flat.length) {
+    html.push(nameRows(shown.flat));
+    text.push(...nameLines(shown.flat));
   } else {
     html.push(p('No other names were given this month.'));
     text.push('No other names were given this month.');
@@ -525,7 +609,7 @@ ${half(`Questions about ${b}`, recognised, t.recognised, t.brandChecks, true)}
   text.push('', 'OPEN YOUR DASHBOARD', DASHBOARD_LINE, dashboard);
 
   // How these results are made: quiet, near the end.
-  const disclaimer = modes ? MONTHLY_DISCLAIMER : MONTHLY_DISCLAIMER_PLAIN;
+  const disclaimer = modes ? onSearchDays(MONTHLY_DISCLAIMER, searchDays) : MONTHLY_DISCLAIMER_PLAIN;
   const split = disclaimer.indexOf(': ');
   const how = disclaimer.slice(0, split);
   const rest = disclaimer.slice(split + 2).replace(/^./, ch => ch.toUpperCase());
@@ -643,7 +727,7 @@ export async function handleReportMessage(env, body, deps = {}) {
   }
   const built = await buildReport(env, brandId, month, context);
   if (built.skip) return built.skip;
-  const mail = renderMonthly(built.data, dashboardUrl(env));
+  const mail = renderMonthly(built.data, dashboardUrl(env), searchDaysFor(env, context.tier));
   const id = await storeDraft(env, context, month, built.snapshot, mail, now);
   if (!id) return 'duplicate';
   if (sendMode(env) !== 'auto') return 'draft';
@@ -718,7 +802,7 @@ async function loadReport(env, id) {
   const db = env.DB;
   const [r, n] = await db.batch([
     db.prepare(`SELECT r.id AS report_id, r.status AS report_status, r.error, r.month, r.data_json, r.subject, r.html, r.text,
-        r.claimed_at, r.sent_at, b.id AS brand_id, b.name, b.active AS brand_active, a.id AS account_id, a.email, a.status
+        r.claimed_at, r.sent_at, b.id AS brand_id, b.name, b.active AS brand_active, a.id AS account_id, a.email, a.status, a.tier
       FROM reports r JOIN brands b ON b.id = r.brand_id JOIN accounts a ON a.id = r.account_id WHERE r.id = ?`).bind(id),
     db.prepare(`SELECT kind, position, engine, status, text FROM team_notes
       WHERE brand_id = (SELECT brand_id FROM reports WHERE id = ?) AND month = (SELECT month FROM reports WHERE id = ?)
@@ -753,7 +837,7 @@ function renderStored(env, row, notes) {
   let snapshot;
   try { snapshot = JSON.parse(row.data_json); } catch { snapshot = null; }
   if (!snapshot || typeof snapshot !== 'object') return null;
-  return renderMonthly(withNotes(snapshot, notes), dashboardUrl(env));
+  return renderMonthly(withNotes(snapshot, notes), dashboardUrl(env), searchDaysFor(env, row.tier));
 }
 
 const failedBody = (id, row) => ({ status: 409, body: { ok: false, error: 'report_failed', id, reason: row.error ?? null } });

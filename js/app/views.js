@@ -1,8 +1,10 @@
-// The customer dashboard (dashboard.html): the account header, the overview, the team's findings and
-// recommendations, the prompt by engine table with its drill-down to one day's answers, the monthly reports
-// emailed to the account, and the read-only "Your prompts". Data comes from GET /api/dashboard/overview,
-// GET /api/dashboard/prompts and GET /api/dashboard/reports (worker/lib/dashboard.js); a 401 sends the browser
-// to /login (api.js).
+// The customer dashboard (dashboard.html), laid out as an app (Phase 10C): the account menu in the site header
+// (account.js, from GET /api/auth/me), a title row (the brand's name, the brand and period pickers, the last check
+// run), a summary card per engine, the history chart and the other names in cards, the results table (with its
+// view as a segmented control) whose cells open one day's answers in a side sheet (a <dialog>), and three tabs:
+// the read-only "Your prompts", the team's findings and recommendations, and the monthly reports emailed to the
+// account. Data comes from GET /api/dashboard/overview, GET /api/dashboard/prompts and GET /api/dashboard/reports
+// (worker/lib/dashboard.js); a 401 sends the browser to /login (api.js). Sections show skeletons while loading.
 //
 // Rules this file keeps (tests/test_site.py Dashboard):
 // - All text goes in through textContent or new Option(); nothing is inserted as HTML. Answers are plain text.
@@ -11,29 +13,32 @@
 //   with the footnote under the table.
 // - Counts, never rates.
 // - The view lives in the query string so a reload keeps it: `brand` (an id), `range` (7d, 30d, 90d, 12m) and
-//   `view` (the prompt table's search, plain or all), read once through URLSearchParams and written only with
+//   `view` (the prompt table's search or plain), read once through URLSearchParams and written only with
 //   history.replaceState. Nothing else goes there.
 // - Two kinds of result, labelled the same way everywhere (Phase 7b): "With live web search" (the SEARCH_DAYS
-//   checks) and "From built-in knowledge" (the other days). Sources a search answer listed are shown as text
-//   (domain and title), never as links: they come from model output.
+//   checks) and "From built-in knowledge" (the other days), always apart: no figure on the page adds the two
+//   kinds together. Sources a search answer listed are shown as text (domain and title), never as links: they
+//   come from model output.
 // - Each section renders inside its own try: one that throws shows its own error and the others still load.
 //
 // The pure helpers are exported for the Node tests (worker/test/app-chart-views.test.mjs); initDashboard and the
 // render functions need a browser DOM.
 import { api } from './api.js';
-import { chartPoints, formatDay, historyChart, joinList, searchDayList } from './chart.js';
+import { mountAccountMenu } from './account.js';
+import { chartKindRows, chartKindTotals, chartPoints, formatDay, historyChart, joinList, searchDayList } from './chart.js';
 
 export { formatDay };
 export const PLANS = Object.freeze({ starter: 'Starter', growth: 'Growth', pro: 'Pro', enterprise: 'Enterprise' });
 export const RANGES = Object.freeze(['7d', '30d', '90d', '12m']);
 export const DEFAULT_RANGE = '30d';
 export const OPTION_MAX = 60;
-// The prompt table's views: live web search answers (the default), built-in knowledge answers, or all checks.
-export const VIEWS = Object.freeze(['search', 'plain', 'all']);
+// The prompt table's views: live web search answers (the default) or built-in knowledge answers. There is no
+// combined view: an old address with view=all, or any other value, reads as the default.
+export const VIEWS = Object.freeze(['search', 'plain']);
 export const DEFAULT_VIEW = 'search';
 export const SEARCH_LABEL = 'With live web search';
 export const PLAIN_LABEL = 'From built-in knowledge';
-export const VIEW_LABELS = Object.freeze({ search: SEARCH_LABEL, plain: PLAIN_LABEL, all: 'All checks' });
+export const VIEW_LABELS = Object.freeze({ search: SEARCH_LABEL, plain: PLAIN_LABEL });
 const WEEKDAYS = Object.freeze(['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']);
 const RANGE_DAYS = Object.freeze({ '7d': 7, '30d': 30, '90d': 90 });
 const BRAND_ID = /^[1-9][0-9]{0,15}$/;
@@ -129,22 +134,36 @@ export function modeCounts(t) {
     categoryChecks: num(t.searchCategoryChecks), named: num(t.searchNamed),
     brandChecks: num(t.searchBrandChecks), recognised: num(t.searchRecognised),
   };
+  s.failed = Math.min(num(t.searchFailed), num(t.failed));
+  s.skipped = Math.min(num(t.searchSkipped), num(t.skipped));
   return {
     search: s,
     plain: {
       categoryChecks: Math.max(0, num(t.categoryChecks) - s.categoryChecks), named: Math.max(0, num(t.named) - s.named),
       brandChecks: Math.max(0, num(t.brandChecks) - s.brandChecks), recognised: Math.max(0, num(t.recognised) - s.recognised),
+      failed: num(t.failed) - s.failed, skipped: num(t.skipped) - s.skipped,
     },
     cited: num(t.cited),
     searchAnswers: s.categoryChecks + s.brandChecks,
   };
 }
 
+// The checks of each kind that were not counted (failed or skipped), each kind on its own line; [] when none.
+export function notCountedLines(t) {
+  const m = modeCounts(t);
+  return [[SEARCH_LABEL, m.search], [PLAIN_LABEL, m.plain]]
+    .map(([label, x]) => {
+      const missed = notCountedLine(x);
+      return missed ? `${missed.replace(/^Not counted: /, `Not counted, ${label.toLowerCase()}: `)}` : '';
+    })
+    .filter(Boolean);
+}
+
 const ofChecks = (n, m, verb) => (m ? `${verb} in ${n} of ${m} ${m === 1 ? 'check' : 'checks'}` : 'no checks in this period');
 
 // An engine card's lines: for each kind of question, one line with live web search and one from built-in
-// knowledge; then how many search answers listed the customer's own site among their sources.
-// { groups: [{ heading, lines: [text] }], cited: text, notCounted: text }.
+// knowledge; then how many search answers listed the customer's own site among their sources; then the checks of
+// each kind that were not counted. { groups: [{ heading, lines: [text] }], cited: text, notCounted: [text] }.
 export function cardLines(t) {
   const m = modeCounts(t);
   return {
@@ -161,8 +180,44 @@ export function cardLines(t) {
     cited: m.searchAnswers
       ? `Your site cited as a source in ${m.cited} of ${m.searchAnswers} search ${m.searchAnswers === 1 ? 'answer' : 'answers'}`
       : 'Your site cited as a source: no search answers in this period',
-    notCounted: notCountedLine(t),
+    notCounted: notCountedLines(t),
   };
+}
+
+// An engine card, one block per kind of result (Phase 10C): live web search first, then built-in knowledge, never
+// added together. Each block has a row per kind of question (its label and "Named in N of M checks") and its own
+// "Not counted" line; then the cited line for the card. Counts only.
+// { blocks: [{ mode, label, rows: [{ label, value }], notCounted }], cited }.
+export function cardSummary(t) {
+  const m = modeCounts(t);
+  const lines = cardLines(t);
+  const value = (n, total, verb) => (total ? `${verb} in ${n} of ${total} ${total === 1 ? 'check' : 'checks'}` : 'No checks in this period');
+  const block = (mode, label, x) => ({
+    mode, label,
+    rows: [
+      { label: 'Questions about your field', value: value(x.named, x.categoryChecks, 'Named') },
+      { label: 'Questions about your brand', value: value(x.recognised, x.brandChecks, 'Recognised') },
+    ],
+    notCounted: notCountedLine(x),
+  });
+  return { blocks: [block('search', SEARCH_LABEL, m.search), block('plain', PLAIN_LABEL, m.plain)], cited: lines.cited };
+}
+
+// The tab a key press on the tab list moves to (index), or null for any other key: arrows wrap, Home and End go
+// to the ends.
+export function tabIndexFor(key, current, count) {
+  if (!count) return null;
+  if (key === 'ArrowRight') return (current + 1) % count;
+  if (key === 'ArrowLeft') return (current - 1 + count) % count;
+  if (key === 'Home') return 0;
+  if (key === 'End') return count - 1;
+  return null;
+}
+
+// The page title: the brand's name once a brand is shown, otherwise "Your dashboard".
+export function pageTitle(data) {
+  const brand = data && Array.isArray(data.brands) ? data.brands.find(b => b && b.id === data.brand) : null;
+  return brand && typeof brand.name === 'string' && brand.name ? brand.name : 'Your dashboard';
 }
 
 // The configured search weekdays (getUTCDay numbers) as words: [1, 5] -> 'Mondays and Fridays'; '' for none.
@@ -220,33 +275,38 @@ export function cellText(row, kind) {
   };
 }
 
-// One cell for the table's view: 'all' is cellText as before; 'search' and 'plain' read that mode's share of the
-// row (failed and skipped checks are not split by mode, so a cell with no answer at all still says why). Adds
-// `day`, the day the cell opens (that view's latest answer), and `cited`, for the search view: on how many days the
-// answer listed the customer's own site as a source ('' when none).
+// One cell for the table's view, 'search' or 'plain' (anything else reads as 'search'): only that kind's share of the
+// row, its answers, failures and skips, never the two kinds together. Adds `day`, the day the cell opens (that
+// kind's latest answer), and `cited`, for the search view: on how many days the answer listed the customer's own
+// site as a source ('' when none). With no check of that kind at all: "No web search answer" or "No built-in answer".
 export function viewCell(row, kind, view) {
-  if (view !== 'search' && view !== 'plain') {
-    const c = cellText(row, kind);
-    return { ...c, day: c.open ? row.latest.day : null, cited: '' };
+  const v = view === 'plain' ? 'plain' : 'search';
+  const part = (row && row[v]) || {};
+  const c = cellText({ checked: num(part.checked), positive: num(part.positive), failed: num(part.failed), skipped: num(part.skipped), latest: part.latest || null }, kind);
+  if (c.result === 'No data') {
+    return { result: v === 'search' ? 'No web search answer' : 'No built-in answer', days: 'in this period', tone: 'none', open: false, day: null, cited: '' };
   }
-  const part = row && row[view];
-  if (part && num(part.checked) && part.latest) {
-    const c = cellText({ checked: num(part.checked), positive: num(part.positive), failed: 0, skipped: 0, latest: part.latest }, kind);
-    const cited = view === 'search' && num(part.cited) ? `your site cited on ${num(part.cited) === 1 ? '1 day' : `${num(part.cited)} days`}` : '';
-    return { ...c, day: part.latest.day, cited };
-  }
-  if (!row || !num(row.checked)) {
-    const c = cellText(row, kind);
-    return { ...c, day: null, cited: '' };
-  }
-  return { result: view === 'search' ? 'No web search answer' : 'No built-in answer', days: 'in this period', tone: 'none', open: false, day: null, cited: '' };
+  const cited = v === 'search' && c.open && num(part.cited) ? `your site cited on ${num(part.cited) === 1 ? '1 day' : `${num(part.cited)} days`}` : '';
+  return { ...c, day: c.open ? part.latest.day : null, cited };
 }
 
 // The note above the table for the chosen view.
 export function viewNote(view) {
-  if (view === 'search') return `${SEARCH_LABEL}: the answers from the days each assistant looked things up online. Closest to what the apps show people today, and where changes to your website show up.`;
   if (view === 'plain') return `${PLAIN_LABEL}: the answers from the other days, when each assistant answered without looking anything up. These change slowly, mainly when a new model version is released.`;
-  return 'All checks: both kinds of answer counted together.';
+  return `${SEARCH_LABEL}: the answers from the days each assistant looked things up online. Closest to what the apps show people today, and where changes to your website show up.`;
+}
+
+// The chart table's label for a row's kind of check.
+export const kindOfCheck = kind => (kind === 'search' ? SEARCH_LABEL : kind === 'plain' ? PLAIN_LABEL : 'No checks');
+
+// The other names, one list per kind of answer: [{ mode, heading, empty, items }], live web search first. An
+// answer from an older API (a flat list) is shown as nothing rather than as one kind.
+export function namesLists(otherNames) {
+  const list = mode => (otherNames && Array.isArray(otherNames[mode]) ? otherNames[mode] : []);
+  return [
+    { mode: 'search', heading: SEARCH_LABEL, empty: 'No other names were given in answers with live web search in this period.', items: list('search') },
+    { mode: 'plain', heading: PLAIN_LABEL, empty: 'No other names were given in answers from built-in knowledge in this period.', items: list('plain') },
+  ];
 }
 
 // How one answer was made: its mode as the label customers see. Rows from before web search days have no mode
@@ -348,7 +408,7 @@ export function periodLine(window) {
 }
 
 export function namesNote(namesWindow, count) {
-  let text = `The names the assistants gave in their answers from ${formatDay(namesWindow.from)} to ${formatDay(namesWindow.to)}, with how many answers gave each. The assistants chose these names; Legible does not.`;
+  let text = `The names the assistants gave in their answers from ${formatDay(namesWindow.from)} to ${formatDay(namesWindow.to)}, with how many answers gave each, for each kind of answer apart. The assistants chose these names; Legible does not.`;
   if (namesWindow.clipped) text += ' Only the latest 31 days of the period you chose are counted here.';
   if (!count) text += ' No other names were given in this period.';
   return text;
@@ -380,7 +440,8 @@ export const brandOptionText = b => truncate(b.domain ? `${b.name} (${b.domain})
 
 export function isOverview(d) {
   return !!d && typeof d === 'object' && !!d.account && typeof d.account.email === 'string' && Array.isArray(d.engines)
-    && Array.isArray(d.brands) && Array.isArray(d.daily) && Array.isArray(d.totals) && Array.isArray(d.otherNames)
+    && Array.isArray(d.brands) && Array.isArray(d.daily) && Array.isArray(d.totals)
+    && !!d.otherNames && Array.isArray(d.otherNames.search) && Array.isArray(d.otherNames.plain)
     && !!d.window && !!d.namesWindow && !!d.limits;
 }
 
@@ -430,7 +491,9 @@ export function initDashboard(root) {
   const status = $('[data-app-status]');
   const error = $('[data-app-error]');
   const dash = $('[data-app-dash]');
-  const signout = $('[data-app-signout]');
+  const body = $('[data-app-body]');
+  const title = $('[data-app-title]');
+  const controls = $('[data-app-controls]');
   const brandControl = $('[data-app-brand-control]');
   const brandSelect = $('[data-app-brand]');
   const rangeSelect = $('[data-app-range]');
@@ -448,18 +511,23 @@ export function initDashboard(root) {
   const pageGate = requestGate();
   const drillGate = requestGate();
   let drillOpener = null;
+  let drillByUser = false;
   let shownGrid = null; // { overview, data } of the table on screen, so the view toggle redraws it without a request
+  let ownerView = false; // the owner's "View as customer" session (GET /api/auth/me ownerView, Phase 10D)
 
-  signout.addEventListener('click', async () => {
-    signout.disabled = true;
+  // Sign out, from either Sign out button of the account menu (header or phone menu).
+  async function signOut(button) {
+    button.disabled = true;
     status.textContent = 'Signing you out…';
     try {
       await api('/api/auth/logout', { method: 'POST' });
     } catch (err) {
       console.error(err);
     }
-    window.location.assign('/login');
-  });
+    // Signing out of an owner view ends the view and goes back to the owner area.
+    if (ownerView) window.location.assign('/owner');
+    else window.location.assign('/login');
+  }
 
   rangeSelect.value = state.range;
   rangeSelect.addEventListener('change', () => {
@@ -473,22 +541,47 @@ export function initDashboard(root) {
     load();
   });
   $('[data-app-drill-close]').addEventListener('click', () => closeDrill(true));
+  // Escape (the dialog's cancel) is the person closing it too; a click on the backdrop (outside the sheet) as well.
+  drill.addEventListener('cancel', () => { drillByUser = true; });
+  drill.addEventListener('click', e => { if (e.target === drill) closeDrill(true); });
+  drill.addEventListener('close', afterDrillClosed);
+  initTabs();
 
+  loadAccount();
   load();
   loadReports();
 
-  // A section shows a message (loading, empty, error, setup in progress, read-only) in its polite live region
-  // and, when showBody, its content.
-  function section(sec, message, showBody) {
+  // The account menu in the header, once GET /api/auth/me answers (a 401 has already sent the browser to /login).
+  async function loadAccount() {
+    try {
+      const res = await api('/api/auth/me');
+      if (res.ok && res.data && typeof res.data.email === 'string') mountAccountMenu(document, res.data, planLabel(res.data.tier), signOut);
+      // The owner's "View as customer": a banner with the account's address and the way back.
+      if (res.ok && res.data && res.data.ownerView === true) {
+        ownerView = true;
+        $('[data-app-owner-view-email]').textContent = res.data.email;
+        $('[data-app-owner-view]').hidden = false;
+      }
+    } catch (err) {
+      console.error(err);
+    }
+  }
+
+  // A section's state. `kind` is 'loading' (skeleton shown; the message is for screen readers only), 'empty' (a
+  // tidy empty state in place of the content), 'note' (a line above the content) or 'error'. The message goes in
+  // the section's polite live region and, when showBody, the content shows.
+  function section(sec, message, showBody, kind = showBody ? 'note' : 'empty') {
     const msg = sec.querySelector('[data-section-state]');
-    msg.classList.toggle('dash__state--error', false);
+    sec.classList.toggle('is-loading', kind === 'loading');
+    msg.classList.toggle('dash__state--error', kind === 'error');
+    msg.classList.toggle('dash__state--empty', kind === 'empty' && !!message);
+    msg.classList.toggle('visually-hidden', kind === 'loading');
     msg.textContent = message || '';
     sec.querySelector('[data-section-body]').hidden = !showBody;
   }
   function sectionError(sec, message, err) {
     if (err) console.error(err);
-    section(sec, message, false);
-    sec.querySelector('[data-section-state]').classList.toggle('dash__state--error', true);
+    section(sec, message, false, 'error');
   }
   // Runs one section's render; a throw becomes that section's error and the other sections carry on.
   function guarded(sec, render) {
@@ -503,6 +596,7 @@ export function initDashboard(root) {
   function failPage(err) {
     status.textContent = 'Sorry, your dashboard didn’t load.';
     dash.hidden = true;
+    controls.hidden = true;
     error.hidden = false;
     if (err) console.error(err);
   }
@@ -512,7 +606,7 @@ export function initDashboard(root) {
     closeDrill(false);
     hideNotes();
     status.textContent = 'Loading your dashboard…';
-    for (const sec of Object.values(sections)) section(sec, 'Loading…', false);
+    for (const sec of Object.values(sections)) section(sec, 'Loading…', false, 'loading');
     const { from, to } = rangeDates(state.range, todayUtc(Date.now()));
     let res;
     try {
@@ -534,30 +628,34 @@ export function initDashboard(root) {
     try {
       error.hidden = true;
       dash.hidden = false;
-      renderAccount(data);
+      renderBanners(data);
+      title.textContent = pageTitle(data);
     } catch (err) {
       failPage(err);
       return;
     }
-    if (outcome === 'setup') {
-      $('[data-app-controls]').hidden = true;
-      const wait = 'Your account is being set up. This section fills in after the first daily checks have run.';
-      for (const sec of Object.values(sections)) section(sec, wait, false);
-      status.textContent = 'Your account is being set up.';
+    // Not set up yet, or no brand to show: the banner says so and there is nothing else to show.
+    if (outcome === 'setup' || outcome === 'no-brands') {
+      controls.hidden = true;
+      body.hidden = true;
+      $('[data-app-last-check]').textContent = '';
+      $('[data-app-period]').textContent = '';
+      const none = $('[data-app-no-brands]');
+      none.textContent = `No brands are set up on your account yet. Email ${CONTACT} if you expected to see one.`;
+      none.hidden = outcome !== 'no-brands';
+      status.textContent = outcome === 'setup' ? 'Your account is being set up.' : 'No brands are set up on your account yet.';
       return;
     }
+    body.hidden = false;
+    $('[data-app-no-brands]').hidden = true;
     try {
       renderControls(data);
     } catch (err) {
       console.error(err);
-      $('[data-app-controls]').hidden = true;
+      controls.hidden = true;
     }
-    if (outcome === 'no-brands') {
-      const none = `No brands are set up on your account yet. Email ${CONTACT} if you expected to see one.`;
-      for (const sec of Object.values(sections)) section(sec, none, false);
-      status.textContent = 'No brands are set up on your account yet.';
-      return;
-    }
+    $('[data-app-last-check]').textContent = lastCheckLine(data.lastCheckAt);
+    $('[data-app-period]').textContent = periodLine(data.window);
     guarded(sections.overview, () => renderOverview(data));
     try {
       renderNotes(data.notes);
@@ -570,16 +668,14 @@ export function initDashboard(root) {
     loadGrid(ticket, data, from, to);
   }
 
-  function renderAccount(data) {
-    $('[data-app-email]').textContent = data.account.email;
-    $('[data-app-plan]').textContent = planLabel(data.account.tier);
+  function renderBanners(data) {
     $('[data-app-setup]').hidden = data.setup === true;
     $('[data-app-readonly]').hidden = data.readOnly !== true;
     $('[data-app-capped]').hidden = !(data.setup === true && data.costCapped === true);
   }
 
   function renderControls(data) {
-    $('[data-app-controls]').hidden = false;
+    controls.hidden = false;
     rangeSelect.value = state.range;
     brandControl.hidden = data.brands.length < 2;
     brandSelect.replaceChildren(...data.brands.map(b => new Option(brandOptionText(b), String(b.id))));
@@ -591,34 +687,43 @@ export function initDashboard(root) {
   function renderOverview(data) {
     const sec = sections.overview;
     const empty = !data.daily.length && data.totals.every(t => !t.categoryChecks && !t.brandChecks && !t.failed && !t.skipped);
-    const note = empty
-      ? 'No checks in this period yet. Results appear the day after the first daily checks run; try a longer period if you expected some.'
-      : readOnlyNote(data);
-    section(sec, note, !empty);
-    if (empty) return;
-    $('[data-app-period]').textContent = periodLine(data.window);
-    $('[data-app-last-check]').textContent = lastCheckLine(data.lastCheckAt);
+    if (empty) {
+      section(sec, 'No checks in this period yet. Results appear the day after the first daily checks run; try a longer period if you expected some.', false, 'empty');
+      return;
+    }
+    section(sec, readOnlyNote(data), true);
 
     $('[data-app-search-days]').textContent = searchDaysLine(data.searchDays);
     const totals = inPlanOrder(data.totals, data.engines);
     $('[data-app-cards]').replaceChildren(...data.engines.map(engine => {
-      const card = make('div', 'dash__card');
+      const card = make('article', 'dash__card');
       card.appendChild(make('h3', 'dash__card-title', engineLabel(engine)));
       const t = totals.find(r => r.engine === engine.id) || { categoryChecks: 0, named: 0, brandChecks: 0, recognised: 0, failed: 0, skipped: 0 };
-      const lines = cardLines(t);
-      for (const group of lines.groups) {
-        card.appendChild(make('p', 'dash__card-kind', group.heading));
-        for (const line of group.lines) card.appendChild(make('p', 'dash__card-line', line));
+      const summary = cardSummary(t);
+      for (const block of summary.blocks) {
+        const box = make('div', `dash__card-mode dash__card-mode--${block.mode}`);
+        box.appendChild(make('p', 'dash__card-mode-label', block.label));
+        const list = make('dl', 'dash__card-stats');
+        for (const row of block.rows) {
+          const item = make('div', 'dash__card-stat');
+          item.appendChild(make('dt', '', row.label));
+          item.appendChild(make('dd', '', row.value));
+          list.appendChild(item);
+        }
+        box.appendChild(list);
+        if (block.notCounted) box.appendChild(make('p', 'dash__card-missed', block.notCounted));
+        card.appendChild(box);
       }
-      card.appendChild(make('p', 'dash__card-line dash__card-cited', lines.cited));
-      if (lines.notCounted) card.appendChild(make('p', 'dash__card-line', lines.notCounted));
       // The team's review of how this engine describes the brand, beside the Recognised result.
       const review = data.notes && Array.isArray(data.notes.descriptions) ? data.notes.descriptions.find(d => d.engine === engine.id) : null;
       if (review) {
         const r = descriptionReview(review, data.notes.month);
-        card.appendChild(make('p', 'dash__card-line', r.heading));
-        if (r.text) card.appendChild(make('p', 'dash__card-line', r.text));
+        const box = make('div', 'dash__card-review');
+        box.appendChild(make('p', 'dash__card-review-head', r.heading));
+        if (r.text) box.appendChild(make('p', '', r.text));
+        card.appendChild(box);
       }
+      card.appendChild(make('p', 'dash__card-cited', summary.cited));
       return card;
     }));
 
@@ -627,7 +732,7 @@ export function initDashboard(root) {
     const legend = filter.querySelector('legend');
     const choices = [{ ids: [], text: 'All engines' }, ...data.engines.map(e => ({ ids: [e.id], text: engineLabel(e) }))];
     const buttons = choices.map(choice => {
-      const b = make('button', 'button button--pill button--sm', choice.text);
+      const b = make('button', 'segmented__button', choice.text);
       b.type = 'button';
       b.addEventListener('click', () => {
         for (const other of buttons) other.setAttribute('aria-pressed', other === b ? 'true' : 'false');
@@ -640,55 +745,72 @@ export function initDashboard(root) {
     for (const b of buttons.slice(1)) b.setAttribute('aria-pressed', 'false');
     drawChart(data, []);
 
-    const names = $('[data-app-names]');
-    $('[data-app-names-note]').textContent = namesNote(data.namesWindow, data.otherNames.length);
-    names.replaceChildren(...data.otherNames.map(n => {
-      const li = make('li');
-      li.appendChild(make('span', '', n.tracked ? `${n.name} (a competitor you listed)` : n.name));
-      li.appendChild(make('span', 'dash__names-count', mentionCount(n.count)));
-      return li;
+    // The other names, one list per kind of answer, each with its own empty state.
+    const lists = namesLists(data.otherNames);
+    $('[data-app-names-note]').textContent = namesNote(data.namesWindow, lists.reduce((n, l) => n + l.items.length, 0));
+    $('[data-app-names]').replaceChildren(...lists.map(l => {
+      const box = make('div', 'dash__names-kind');
+      box.appendChild(make('h4', 'dash__names-heading', l.heading));
+      if (!l.items.length) {
+        box.appendChild(make('p', 'dash__empty dash__empty--small', l.empty));
+        return box;
+      }
+      const ul = make('ul', 'dash__names');
+      ul.replaceChildren(...l.items.map(n => {
+        const li = make('li');
+        li.appendChild(make('span', '', n.tracked ? `${n.name} (a competitor you listed)` : n.name));
+        li.appendChild(make('span', 'dash__names-count', mentionCount(n.count)));
+        return li;
+      }));
+      box.appendChild(ul);
+      return box;
     }));
-    names.hidden = !data.otherNames.length;
   }
 
   // The team's site readability findings and prioritised recommendations for the brand's latest month with
-  // notes. A list with nothing in it is not shown at all.
+  // notes, in the Findings tab. A list with nothing in it is not shown; with neither, the tab shows its empty state.
   function renderNotes(notes) {
     const lists = [
       [team.readability, '[data-app-readability]', '[data-app-readability-note]', notes && notes.readability],
       [team.recommendations, '[data-app-recommendations]', '[data-app-recommendations-note]', notes && notes.recommendations],
     ];
+    let any = false;
     for (const [sec, listSel, noteSel, items] of lists) {
       const texts = Array.isArray(items) ? items.filter(t => typeof t === 'string' && t) : [];
       sec.querySelector(listSel).replaceChildren(...texts.map(t => make('li', '', t)));
       sec.querySelector(noteSel).textContent = texts.length ? notesNote(notes.month) : '';
       sec.hidden = !texts.length;
+      any = any || texts.length > 0;
     }
+    $('[data-app-findings-empty]').hidden = any;
   }
 
   function hideNotes() {
     for (const sec of Object.values(team)) sec.hidden = true;
+    $('[data-app-findings-empty]').hidden = false;
   }
 
   function drawChart(data, ids) {
     const points = chartPoints(data.daily, data.window, ids);
     const searched = searchDayList(data.daily, data.window, ids);
+    const kindRows = chartKindRows(data.daily, data.window, ids);
     const shown = data.engines.filter(e => !ids.length || ids.includes(e.id)).map(e => engineLabel(e));
-    $('[data-app-chart]').replaceChildren(historyChart(points, shown, searched));
-    $('[data-app-chart-rows]').replaceChildren(...points.map(p => {
+    $('[data-app-chart]').replaceChildren(historyChart(points, shown, searched, chartKindTotals(kindRows)));
+    // The table: one row per day and kind of check, so no row adds the two kinds together.
+    $('[data-app-chart-rows]').replaceChildren(...kindRows.map(r => {
       const tr = make('tr');
-      const th = make('th', '', formatDay(p.day));
+      const th = make('th', '', formatDay(r.day));
       th.scope = 'row';
       tr.appendChild(th);
-      for (const v of [p.named, p.notNamed, p.checks]) tr.appendChild(make('td', 'dash__num', String(v)));
-      tr.appendChild(make('td', '', searched.includes(p.day) ? 'Yes' : 'No'));
+      tr.appendChild(make('td', '', kindOfCheck(r.kind)));
+      for (const v of [r.named, r.notNamed, r.checks]) tr.appendChild(make('td', 'dash__num', String(v)));
       return tr;
     }));
   }
 
   async function loadGrid(ticket, overview, from, to) {
     const sec = sections.grid;
-    section(sec, 'Loading the prompt table…', false);
+    section(sec, 'Loading the prompt table…', false, 'loading');
     let res;
     try {
       res = await api('/api/dashboard/prompts', { query: { brand: overview.brand, from, to } });
@@ -703,7 +825,7 @@ export function initDashboard(root) {
       return;
     }
     if (!data.prompts.length) {
-      section(sec, 'No prompts are set up for this brand yet.', false);
+      section(sec, 'No prompts are set up for this brand yet.', false, 'empty');
       return;
     }
     try {
@@ -738,7 +860,7 @@ export function initDashboard(root) {
       const tr = make('tr');
       const th = make('th');
       th.scope = 'row';
-      th.appendChild(make('span', '', prompt.text));
+      th.appendChild(make('span', 'dash__prompt-text', prompt.text));
       th.appendChild(make('span', 'dash__cell-days', ' ' + kindLabel(prompt.kind)));
       tr.appendChild(th);
       for (const engine of data.engines) {
@@ -766,13 +888,13 @@ export function initDashboard(root) {
     }));
   }
 
-  // The table's view toggle: three pressed-state buttons, the chosen one kept in the address as `view`. A change
-  // redraws the table on screen from the data already loaded.
+  // The table's view toggle, a segmented control of pressed-state buttons, the chosen one kept in the address as
+  // `view`. A change redraws the table on screen from the data already loaded.
   function renderViewToggle() {
     const box = $('[data-app-view]');
     const legend = box.querySelector('legend');
     const buttons = VIEWS.map(view => {
-      const b = make('button', 'button button--pill button--sm', VIEW_LABELS[view]);
+      const b = make('button', 'segmented__button', VIEW_LABELS[view]);
       b.type = 'button';
       b.setAttribute('aria-pressed', view === state.view ? 'true' : 'false');
       b.addEventListener('click', () => {
@@ -795,41 +917,50 @@ export function initDashboard(root) {
     box.replaceChildren(legend, ...buttons);
   }
 
+  // One day's answers in a side sheet (a modal <dialog>: focus stays inside it while open, Escape closes it).
   async function openDrill(brand, prompt, day, opener, brandDomain) {
     const ticket = drillGate.begin();
     drillOpener = opener;
-    const title = $('[data-app-drill-title]');
+    drillByUser = false;
+    const drillTitle = $('[data-app-drill-title]');
     const drillState = $('[data-app-drill-state]');
     const answers = $('[data-app-drill-answers]');
-    drill.hidden = false;
-    title.textContent = `Answers on ${formatDay(day)}`;
+    drillTitle.textContent = `Answers on ${formatDay(day)}`;
     $('[data-app-drill-prompt]').textContent = `Prompt: ${prompt.text}`;
     drillState.textContent = 'Loading the answers…';
+    drillState.classList.toggle('is-loading', true);
     answers.replaceChildren();
-    title.focus();
+    if (!drill.open) drill.showModal();
+    drillTitle.focus();
     let res;
     try {
       res = await api('/api/dashboard/prompts', { query: { prompt: prompt.id, day, brand } });
     } catch (err) {
       console.error(err);
-      if (drillGate.isCurrent(ticket)) drillState.textContent = DRILL_FAILED;
+      if (drillGate.isCurrent(ticket)) drillFailed(drillState, DRILL_FAILED);
       return;
     }
     if (!drillGate.isCurrent(ticket)) return;
-    if (res.status === 404) { drillState.textContent = 'This prompt is no longer active, so its answers are not shown.'; return; }
+    if (res.status === 404) { drillFailed(drillState, 'This prompt is no longer active, so its answers are not shown.'); return; }
     const data = res.data;
     if (!res.ok || !data || !Array.isArray(data.answers) || !Array.isArray(data.engines) || !data.prompt) {
-      drillState.textContent = DRILL_FAILED;
+      drillFailed(drillState, DRILL_FAILED);
       return;
     }
     try {
       renderAnswers(answers, data, brandDomain);
+      drillState.classList.toggle('is-loading', false);
       drillState.textContent = '';
     } catch (err) {
       console.error(err);
       answers.replaceChildren();
-      drillState.textContent = DRILL_FAILED;
+      drillFailed(drillState, DRILL_FAILED);
     }
+  }
+
+  function drillFailed(drillState, message) {
+    drillState.classList.toggle('is-loading', false);
+    drillState.textContent = message;
   }
 
   function renderAnswers(answers, data, brandDomain) {
@@ -837,11 +968,15 @@ export function initDashboard(root) {
     const ordered = inPlanOrder(data.answers, data.engines);
     answers.replaceChildren(...data.engines.map(engine => {
       const a = ordered.find(x => x.engine === engine.id) || null;
-      const item = make('div', 'dash__answer');
-      item.appendChild(make('h4', 'dash__answer-title', engineLabel(engine)));
+      const item = make('article', 'dash__answer');
+      const head = make('div', 'dash__answer-head');
+      head.appendChild(make('h3', 'dash__answer-title', engineLabel(engine)));
       const mode = answerMode(a);
-      if (mode) item.appendChild(make('p', 'dash__answer-mode', mode));
-      item.appendChild(make('p', '', answerResult(a, kind)));
+      if (mode) head.appendChild(make('p', `dash__answer-mode dash__answer-mode--${a.mode === 'search' ? 'search' : 'plain'}`, mode));
+      item.appendChild(head);
+      const result = answerResult(a, kind);
+      const tone = a && a.status === 'ok' ? ((kind === 'brand' ? a.recognised : a.named) ? 'positive' : 'negative') : 'none';
+      item.appendChild(make('p', `dash__answer-result dash__cell--${tone}`, '')).appendChild(make('span', 'dash__cell-result', result));
       if (a && a.model) item.appendChild(make('p', 'dash__note', `Model: ${a.model}`));
       if (a && typeof a.answer === 'string' && a.answer) {
         const text = make('div', 'dash__answer-text', a.answer);
@@ -872,31 +1007,64 @@ export function initDashboard(root) {
     }));
   }
 
-  // byUser: the Close button. The page itself closes the panel (byUser false) when the view reloads, and then
-  // leaves focus where it is.
+  // byUser: the Close button, Escape or a click on the backdrop. The page itself closes the sheet (byUser false)
+  // when the view reloads, and then leaves focus where it is.
   function closeDrill(byUser) {
     drillGate.cancel();
-    if (drill.hidden) return;
-    drill.hidden = true;
+    if (!drill.open) return;
+    drillByUser = byUser;
+    drill.close();
+  }
+
+  // After the <dialog> closed, whichever way: focus back to the cell that opened it only when the person closed it.
+  function afterDrillClosed() {
+    drillGate.cancel();
     const opener = drillOpener;
     drillOpener = null;
-    if (opener && returnFocusOnClose(byUser, opener.isConnected)) opener.focus();
+    if (opener && returnFocusOnClose(drillByUser, opener.isConnected)) opener.focus();
+    drillByUser = false;
+  }
+
+  // The three tabs under the results: Your prompts, Findings and recommendations, Monthly reports (the WAI-ARIA tabs
+  // pattern: arrow keys, Home and End move between tabs; only the chosen tab is in the tab order).
+  function initTabs() {
+    const tabs = [...root.querySelectorAll('[data-app-tab]')];
+    const panelOf = tab => document.getElementById(tab.getAttribute('aria-controls'));
+    const choose = (tab, focus) => {
+      for (const t of tabs) {
+        const on = t === tab;
+        t.setAttribute('aria-selected', on ? 'true' : 'false');
+        t.tabIndex = on ? 0 : -1;
+        panelOf(t).hidden = !on;
+      }
+      if (focus) tab.focus();
+    };
+    for (const tab of tabs) {
+      tab.addEventListener('click', () => choose(tab, false));
+      tab.addEventListener('keydown', e => {
+        const next = tabIndexFor(e.key, tabs.indexOf(tab), tabs.length);
+        if (next === null) return;
+        e.preventDefault();
+        choose(tabs[next], true);
+      });
+    }
   }
 
   // The monthly reports emailed to the account: account-wide, so the list is loaded once with the page, not per
-  // brand or period. A report's text is loaded when it is first opened. Hidden when there are none; its own error
+  // brand or period. A report's text is loaded when it is first opened. With none, the tab says so; its own error
   // when the list does not load.
   async function loadReports() {
-    const sec = $('[data-app-reports]');
     const msg = $('[data-app-reports-state]');
-    const body = $('[data-app-reports-body]');
+    const reportsBody = $('[data-app-reports-body]');
     const failed = err => {
       if (err) console.error(err);
-      body.hidden = true;
+      reportsBody.hidden = true;
+      msg.classList.toggle('dash__state--empty', false);
       msg.classList.toggle('dash__state--error', true);
       msg.textContent = 'Sorry, your monthly reports didn’t load. Refresh the page to try again.';
-      sec.hidden = false;
     };
+    msg.textContent = 'Loading your monthly reports…';
+    reportsBody.hidden = true;
     let res;
     try {
       res = await api('/api/dashboard/reports');
@@ -908,9 +1076,9 @@ export function initDashboard(root) {
     if (!list) { failed(); return; }
     try {
       $('[data-app-reports-list]').replaceChildren(...list.map(reportItem));
-      msg.textContent = '';
-      body.hidden = false;
-      sec.hidden = !list.length;
+      msg.classList.toggle('dash__state--empty', !list.length);
+      msg.textContent = list.length ? '' : 'No monthly reports yet. Each month’s summary appears here once it has been emailed to you.';
+      reportsBody.hidden = !list.length;
     } catch (err) {
       failed(err);
     }
@@ -962,20 +1130,27 @@ export function initDashboard(root) {
     $('[data-app-usage]').textContent = `${prompts} ${brands}`;
     $('[data-app-brands]').replaceChildren(...data.brands.map(b => {
       const box = make('div', 'dash__brand');
-      box.appendChild(make('h3', 'dash__brand-name', b.name));
-      if (b.domain) box.appendChild(make('p', 'dash__note', b.domain));
+      const head = make('div', 'dash__brand-head');
+      head.appendChild(make('h3', 'dash__brand-name', b.name));
+      if (b.domain) head.appendChild(make('p', 'dash__brand-domain', b.domain));
+      box.appendChild(head);
       const brandPrompts = Array.isArray(b.prompts) ? b.prompts : [];
       const competitors = Array.isArray(b.competitors) ? b.competitors : [];
-      box.appendChild(make('p', 'dash__note', brandPrompts.length ? 'Prompts checked every day:' : 'No prompts for this brand yet.'));
+      box.appendChild(make('p', 'dash__brand-label', brandPrompts.length ? 'Prompts checked every day' : 'No prompts for this brand yet.'));
       if (brandPrompts.length) {
-        const list = make('ul', 'dash__list');
-        for (const p of brandPrompts) list.appendChild(make('li', '', `${p.text} (${kindLabel(p.kind).toLowerCase()})`));
+        const list = make('ul', 'dash__prompt-list');
+        for (const p of brandPrompts) {
+          const li = make('li');
+          li.appendChild(make('span', '', p.text));
+          li.appendChild(make('span', 'dash__tag', kindLabel(p.kind)));
+          list.appendChild(li);
+        }
         box.appendChild(list);
       }
-      box.appendChild(make('p', 'dash__note', competitors.length ? 'Competitors you listed:' : 'No competitors listed.'));
+      box.appendChild(make('p', 'dash__brand-label', competitors.length ? 'Competitors you listed' : 'No competitors listed.'));
       if (competitors.length) {
-        const list = make('ul', 'dash__list');
-        for (const c of competitors) list.appendChild(make('li', '', c));
+        const list = make('ul', 'dash__chips');
+        for (const c of competitors) list.appendChild(make('li', 'dash__chip', c));
         box.appendChild(list);
       }
       return box;

@@ -30,8 +30,8 @@ export function requireAdmin(request, env) {
   return null;
 }
 
-// Returns { body } or { response }.
-async function readJson(request) {
+// Returns { body } or { response }. Also reads the owner API's bodies (worker/lib/owner.js), with the same limit.
+export async function readJson(request) {
   const declared = Number(request.headers.get('Content-Length') || 0);
   if (declared > MAX_ADMIN_BODY) return { response: jsonResponse({ ok: false, error: 'too_large' }, 413) };
   const raw = await request.text();
@@ -144,11 +144,16 @@ export function inactiveSince(status, previous, now) {
 export async function handleAdminAccounts(request, env, ctx, deps = {}) {
   const denied = requireAdmin(request, env);
   if (denied) return denied;
-  const now = deps.now || Date.now();
   const read = await readJson(request);
   if (read.response) return read.response;
-  const body = read.body;
+  return setupAccount(env, read.body, deps.now || Date.now());
+}
 
+// The setup itself, after the caller has authenticated the request and read its JSON body: validation, limits,
+// the replace rules and the one batch, for POST /api/admin/accounts and POST /api/owner/account/setup alike.
+// Returns the Response. D1 calls: the account lookup, the existing rows (when the account exists), the write
+// batch and the setup read back: 4 at most.
+export async function setupAccount(env, body, now = Date.now()) {
   const sel = parseSelector(body);
   if (sel.response) return sel.response;
   let email = null;
@@ -441,10 +446,14 @@ export function parseNotes(body) {
 export async function handleAdminNotes(request, env, ctx, deps = {}) {
   const denied = requireAdmin(request, env);
   if (denied) return denied;
-  const now = deps.now || Date.now();
   const read = await readJson(request);
   if (read.response) return read.response;
-  const body = read.body;
+  return saveNotes(env, read.body, deps.now || Date.now());
+}
+
+// The notes themselves, after the caller has authenticated the request and read its JSON body, for
+// POST /api/admin/notes and POST /api/owner/notes alike. Returns the Response. D1 calls: 2.
+export async function saveNotes(env, body, now = Date.now()) {
   if (!Number.isInteger(body.brandId) || body.brandId < 1) return invalid('invalid_brand_id');
   // Up to the current UTC month: a mistyped future month would otherwise stay the "latest" notes for good.
   if (!isMonth(body.month) || body.month > monthOf(now)) return invalid('invalid_month');

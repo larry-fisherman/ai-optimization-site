@@ -242,7 +242,7 @@ test('checkout.session.completed: the account is created, the customer gets a we
     '',
     `https://staging.site.test/login#t=${token}`,
     '',
-    'The link in this email works once and is valid for 24 hours.',
+    'This link is valid for 24 hours.',
     '',
     'There’s no password to remember. If you’re signed out later, or use another device, enter your email on the sign-in page and we’ll send you a fresh link:',
     'https://staging.site.test/login',

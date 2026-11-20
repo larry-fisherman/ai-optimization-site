@@ -93,6 +93,43 @@ export function enginesFor(env, account) {
   return [...new Set(ids)].slice(0, limits.engines);
 }
 
+// Web search days (Phase 7b, Phase 10A). SEARCH_DAYS: UTC weekdays as getUTCDay() numbers (0 Sunday to 6
+// Saturday), comma-separated, e.g. "1,5" for Monday and Friday. Strict: each item is one digit 0 to 6 (spaces
+// around commas allowed); anything else makes the whole value invalid. Returns a sorted list, [] when empty, or
+// null when invalid.
+function strictSearchDays(value) {
+  const s = String(value ?? '').trim();
+  if (!s) return [];
+  const items = s.split(',').map(x => x.trim());
+  if (!items.every(x => /^[0-6]$/.test(x))) return null;
+  return [...new Set(items.map(Number))].sort((a, b) => a - b);
+}
+
+// SEARCH_DAYS parsed: empty means no search days; invalid means none too, and is logged.
+export function parseSearchDays(value) {
+  const days = strictSearchDays(value);
+  if (days === null) {
+    console.error('search_days_invalid');
+    return [];
+  }
+  return days;
+}
+
+// The tiers that search on SEARCH_DAYS_PRO (Pro's "more in-depth AI searches"); every other tier uses SEARCH_DAYS.
+export const PRO_SEARCH_TIERS = Object.freeze(['pro', 'enterprise']);
+
+// The UTC weekdays an account of this tier is asked with live web search. Pro and Enterprise read SEARCH_DAYS_PRO,
+// parsed the same strict way; when it is empty or invalid they fall back to SEARCH_DAYS, and the fallback is
+// logged by the var's name (never its value).
+export function searchDaysFor(env, tier) {
+  if (PRO_SEARCH_TIERS.includes(tier)) {
+    const pro = strictSearchDays(env && env.SEARCH_DAYS_PRO);
+    if (pro && pro.length) return pro;
+    console.error('search_days_fallback', 'SEARCH_DAYS_PRO');
+  }
+  return parseSearchDays(env && env.SEARCH_DAYS);
+}
+
 // Prompts are counted across every brand on the account.
 export function countPrompts(brands) {
   return (brands || []).reduce((n, b) => n + ((b && Array.isArray(b.prompts)) ? b.prompts.length : 0), 0);

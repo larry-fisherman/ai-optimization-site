@@ -11,11 +11,11 @@
 //
 // Built for Workers Free: one check per invocation, about 3 D1 calls and 1 engine call per check (plus 1 name
 // call for a category prompt's answer, worker/lib/names.js), 3 subrequests per fan-out page, counting done in SQL.
-// Web search days (Phase 7b): on the SEARCH_DAYS weekdays (UTC) a check asks its engine with web search and keeps
-// the answer's citations (Claude, ChatGPT, Perplexity and Gemini alike). A search check makes the same D1 calls and
+// Web search days (Phase 7b): on the SEARCH_DAYS weekdays (UTC; SEARCH_DAYS_PRO for Pro and Enterprise accounts) a
+// check asks its engine with web search and keeps the answer's citations (Claude, ChatGPT, Perplexity and Gemini alike). A search check makes the same D1 calls and
 // subrequests.
 // Nothing here logs a prompt, an answer or a key.
-import { RUN_STATUSES, canRun, limitsFor, enginesFor, capOf, costCapUsd } from './plans.js';
+import { RUN_STATUSES, canRun, limitsFor, enginesFor, capOf, costCapUsd, parseSearchDays, searchDaysFor } from './plans.js';
 import { ENGINES, ENGINE_IDS, engineById, configured } from './engines/index.js';
 import { estimateCostMicros } from './engines/pricing.js';
 import { isMentionedAny, isRecognised, extractNames } from './findings.js';
@@ -46,30 +46,20 @@ const isId = v => Number.isInteger(v) && v > 0;
 const errorCode = e => String((e && e.message) || 'error').split(':')[0].slice(0, 60);
 const parseList = json => { try { const v = JSON.parse(json); return Array.isArray(v) ? v : []; } catch { return []; } };
 
-export { capOf };
+export { capOf, parseSearchDays };
 
 // --- Web search days ---
 
-// SEARCH_DAYS: UTC weekdays as getUTCDay() numbers (0 Sunday to 6 Saturday), comma-separated, e.g. "1,5" for
-// Monday and Friday. Strict: each item is one digit 0 to 6 (spaces around commas allowed); anything else makes the
-// whole value invalid. Empty means no search days; invalid means none too, and is logged. Returns a sorted list.
-export function parseSearchDays(value) {
-  const s = String(value ?? '').trim();
-  if (!s) return [];
-  const items = s.split(',').map(x => x.trim());
-  if (!items.every(x => /^[0-6]$/.test(x))) {
-    console.error('search_days_invalid');
-    return [];
-  }
-  return [...new Set(items.map(Number))].sort((a, b) => a - b);
-}
+// SEARCH_DAYS and SEARCH_DAYS_PRO are parsed in plans.js (parseSearchDays, searchDaysFor), where the monthly
+// report can read them too.
 
-// 'search' when the run date's UTC weekday is in SEARCH_DAYS, otherwise 'plain', for every engine (Perplexity
-// included: its API searches only when its web_search tool is sent). The day decides: fan-out messages carry no
-// mode. `engine` is kept in the signature so a per-engine rule stays a one-line change.
-export function checkMode(env, engine, day) {
+// 'search' when the run date's UTC weekday is one of the account's search days, otherwise 'plain', for every
+// engine (Perplexity included: its API searches only when its web_search tool is sent). `tier` is the account's:
+// Pro and Enterprise use SEARCH_DAYS_PRO, every other tier SEARCH_DAYS (searchDaysFor). The day and the tier
+// decide: fan-out messages carry no mode. `engine` is kept in the signature so a per-engine rule stays a one-line change.
+export function checkMode(env, engine, day, tier) {
   const weekday = new Date(`${day}T00:00:00Z`).getUTCDay();
-  return parseSearchDays(env && env.SEARCH_DAYS).includes(weekday) ? 'search' : 'plain';
+  return searchDaysFor(env, tier).includes(weekday) ? 'search' : 'plain';
 }
 
 // Is the brand's own site among the citations? 1 when any citation's domain is the brand's domain or a subdomain
@@ -220,13 +210,15 @@ const INSERT_CHECK = 'INSERT INTO checks (account_id, brand_id, prompt_id, engin
 const INSERT_MENTION = 'INSERT INTO mentions (check_id, brand_id, run_date, name, tracked) VALUES ((SELECT id FROM checks WHERE prompt_id = ? AND engine = ? AND run_date = ?), ?, ?, ?, ?)';
 const UPSERT_USAGE = 'INSERT INTO usage_daily (account_id, engine, day, calls, cost_micros) VALUES (?, ?, ?, 1, ?) ' +
   'ON CONFLICT(account_id, engine, day) DO UPDATE SET calls = calls + 1, cost_micros = cost_micros + excluded.cost_micros';
-// The search_* counters and cited count ok search-mode checks only; the others count both modes.
+// The search_* counters and cited count ok search-mode checks only, except search_failed and search_skipped
+// (migrations/0009), which count the failed and skipped search-mode rows; the others count both modes.
 const UPSERT_ROLLUP = 'INSERT INTO daily_rollups (brand_id, engine, day, category_checks, named, brand_checks, recognised, failed, skipped, ' +
-  'search_category_checks, search_named, search_brand_checks, search_recognised, cited) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ' +
+  'search_category_checks, search_named, search_brand_checks, search_recognised, cited, search_failed, search_skipped) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ' +
   'ON CONFLICT(brand_id, engine, day) DO UPDATE SET category_checks = category_checks + excluded.category_checks, named = named + excluded.named, ' +
   'brand_checks = brand_checks + excluded.brand_checks, recognised = recognised + excluded.recognised, failed = failed + excluded.failed, skipped = skipped + excluded.skipped, ' +
   'search_category_checks = search_category_checks + excluded.search_category_checks, search_named = search_named + excluded.search_named, ' +
-  'search_brand_checks = search_brand_checks + excluded.search_brand_checks, search_recognised = search_recognised + excluded.search_recognised, cited = cited + excluded.cited';
+  'search_brand_checks = search_brand_checks + excluded.search_brand_checks, search_recognised = search_recognised + excluded.search_recognised, cited = cited + excluded.cited, ' +
+  'search_failed = search_failed + excluded.search_failed, search_skipped = search_skipped + excluded.search_skipped';
 
 // Stores one check with its mentions and counts in one batch (one transaction). The check row is a plain
 // INSERT: a second delivery of the same message breaks the unique key, the whole batch rolls back and nothing
@@ -243,9 +235,12 @@ async function storeCheck(env, row, engine, day, outcome, now, replace = null) {
   const statements = [];
   if (replace && (replace.status === 'failed' || replace.status === 'skipped')) {
     const column = replace.status; // 'failed' or 'skipped': the two column names, never caller text
+    // The search_ counter too, when the row being replaced was a search-mode one.
     statements.push(
-      db.prepare(`UPDATE daily_rollups SET ${column} = MAX(${column} - 1, 0) WHERE brand_id = ? AND engine = ? AND day = ? AND EXISTS (SELECT 1 FROM checks WHERE id = ? AND status = ?)`)
-        .bind(row.brand_id, engine, day, replace.id, replace.status),
+      db.prepare(`UPDATE daily_rollups SET ${column} = MAX(${column} - 1, 0),
+          search_${column} = MAX(search_${column} - (SELECT COUNT(*) FROM checks WHERE id = ? AND status = ? AND mode = 'search'), 0)
+        WHERE brand_id = ? AND engine = ? AND day = ? AND EXISTS (SELECT 1 FROM checks WHERE id = ? AND status = ?)`)
+        .bind(replace.id, replace.status, row.brand_id, engine, day, replace.id, replace.status),
       db.prepare('DELETE FROM mentions WHERE check_id = (SELECT id FROM checks WHERE id = ? AND status = ?)').bind(replace.id, replace.status),
       db.prepare('DELETE FROM checks WHERE id = ? AND status = ?').bind(replace.id, replace.status),
     );
@@ -270,6 +265,7 @@ async function storeCheck(env, row, engine, day, outcome, now, replace = null) {
     searched && category ? 1 : 0, searched && category && outcome.named ? 1 : 0,
     searched && !category ? 1 : 0, searched && !category && outcome.recognised ? 1 : 0,
     searched && outcome.cited === 1 ? 1 : 0,
+    outcome.mode === 'search' && outcome.status === 'failed' ? 1 : 0, outcome.mode === 'search' && outcome.status === 'skipped' ? 1 : 0,
   ));
   try {
     await db.batch(statements);
@@ -320,7 +316,7 @@ export async function handleCheck(env, body, message, deps = {}) {
   if (!canRun(row.status) || !row.prompt_active || !row.brand_active || !enginesFor(env, row).includes(engine)) return 'stopped';
 
   // Every row records the mode its day called for, a skipped or failed one included.
-  const mode = checkMode(env, engine, day);
+  const mode = checkMode(env, engine, day, row.tier);
   const search = mode === 'search';
   const store = async outcome => ((await storeCheck(env, row, engine, day, { ...outcome, mode }, now, replace)) ? outcome.status : 'duplicate');
   const overAccount = row.month_micros >= costCapUsd(env, row) * 1e6;
@@ -398,7 +394,7 @@ export async function handleDeadLetter(env, body, deps = {}) {
   const row = await loadCheck(env, promptId, engine, day);
   if (!row) return 'gone';
   if (row.done) return 'duplicate';
-  return (await storeCheck(env, row, engine, day, { status: 'failed', error: 'dead_letter', mode: checkMode(env, engine, day) }, now)) ? 'failed' : 'duplicate';
+  return (await storeCheck(env, row, engine, day, { status: 'failed', error: 'dead_letter', mode: checkMode(env, engine, day, row.tier) }, now)) ? 'failed' : 'duplicate';
 }
 
 const isDeadLetterQueue = name => /-dlq(?:-|$)/.test(String(name || ''));
@@ -495,7 +491,7 @@ export async function buildDigest(env, now = Date.now(), day = dayOf(now - DAY_M
   lines.push(`Spend: ${dollars(spendTotal)} (estimated from token counts; DAILY_SPEND_CAP_USD is ${capOf(env.DAILY_SPEND_CAP_USD)})`);
   const n = names.results[0] || {};
   lines.push(`Other names found by AI: ${n.ai || 0} checks; by the rule: ${n.rule || 0} checks. Name-cleaning spend: ${dollars(n.micros)} (part of the spend above)`);
-  // Web search mode (the SEARCH_DAYS weekdays, every engine).
+  // Web search mode (the SEARCH_DAYS weekdays, SEARCH_DAYS_PRO for Pro and Enterprise; every engine).
   const sum = key => searched.results.reduce((t, r) => t + (Number(r[key]) || 0), 0);
   lines.push(`Web search checks: ${sum('n')} (ok ${sum('ok')}); citations: ${sum('citations')}; checks citing the brand's own site: ${sum('cited')}`);
   const searchSpend = [...known, ...[...new Set(searched.results.map(r => r.engine))].filter(id => !known.includes(id)).sort()]

@@ -41,8 +41,8 @@ test('0005: login_tokens and sessions take a row, are keyed on the hash and are 
   const id = await addAccount(db);
   await db.prepare('INSERT INTO login_tokens (token_hash, account_id, created_at, expires_at) VALUES (?, ?, ?, ?)').bind('aa', id, NOW, NOW + 15 * MIN).run();
   await db.prepare('INSERT INTO sessions (id_hash, account_id, created_at, expires_at) VALUES (?, ?, ?, ?)').bind('bb', id, NOW, NOW + 30 * DAY).run();
-  assert.deepEqual(await rows(db, 'SELECT * FROM login_tokens'), [{ token_hash: 'aa', account_id: id, created_at: NOW, expires_at: NOW + 15 * MIN, used_at: null }]);
-  assert.deepEqual(await rows(db, 'SELECT * FROM sessions'), [{ id_hash: 'bb', account_id: id, created_at: NOW, expires_at: NOW + 30 * DAY }]);
+  assert.deepEqual(await rows(db, 'SELECT * FROM login_tokens'), [{ token_hash: 'aa', kind: 'customer', account_id: id, owner_email: null, created_at: NOW, expires_at: NOW + 15 * MIN, used_at: null }]);
+  assert.deepEqual(await rows(db, 'SELECT * FROM sessions'), [{ id_hash: 'bb', kind: 'customer', account_id: id, owner_email: null, viewed_by_owner: 0, created_at: NOW, expires_at: NOW + 30 * DAY }]);
   await assert.rejects(db.prepare('INSERT INTO login_tokens (token_hash, account_id, created_at, expires_at) VALUES (?, ?, ?, ?)').bind('aa', id, NOW, NOW).run(), /UNIQUE|PRIMARY/);
   await assert.rejects(db.prepare('INSERT INTO sessions (id_hash, account_id, created_at, expires_at) VALUES (?, ?, ?, ?)').bind('bb', id, NOW, NOW).run(), /UNIQUE|PRIMARY/);
   // Foreign keys are enforced: no row for an account that does not exist, and no deleting an account that has rows.
@@ -168,7 +168,7 @@ test('tokens are 32 random bytes in base64url, and only their HMAC is stored', a
   const token = await createLoginToken(env, id, 15, NOW);
   assert.match(token, TOKEN);
   const stored = await rows(env.DB, 'SELECT * FROM login_tokens');
-  assert.deepEqual(stored, [{ token_hash: await hmacHex('fake-session-secret', token), account_id: id, created_at: NOW, expires_at: NOW + 15 * MIN, used_at: null }]);
+  assert.deepEqual(stored, [{ token_hash: await hmacHex('fake-session-secret', token), kind: 'customer', account_id: id, owner_email: null, created_at: NOW, expires_at: NOW + 15 * MIN, used_at: null }]);
   assert.match(stored[0].token_hash, HEX);
   assert.equal(await hashToken(env, token), stored[0].token_hash);
   assert.ok(!JSON.stringify(stored).includes(token), 'the token itself is not in the database');
@@ -271,7 +271,7 @@ test('request: an account’s address gets one email with a /login#t= link on th
     '',
     `https://site.test/login#t=${token}`,
     '',
-    'The link works once and expires in 15 minutes.',
+    'The link expires in 15 minutes.',
     'If you didn’t ask for this, you can ignore it.',
     '',
     '--',
@@ -285,11 +285,12 @@ test('request: an account’s address gets one email with a /login#t= link on th
   assert.equal(mail.html.split(`href="https://site.test/login#t=${token}"`).length - 1, 2, 'the button and the fallback address');
   assert.ok(mail.html.includes('Sign in to your dashboard</a>'));
   assert.ok(mail.html.includes('You’ll stay signed in there for 30 days'));
-  assert.ok(mail.html.includes('works once and expires in 15 minutes'));
+  assert.ok(mail.html.includes('The link expires in 15 minutes.'));
+  assert.ok(!/works once|single use|one-time/i.test(mail.text + mail.html), 'the link is not described as single use');
   assert.ok(!/<script|<link\b|<img\b/i.test(mail.html), 'no script, external CSS or image');
   assert.ok(!/lucas|founder/i.test(mail.text + mail.html + mail.subject));
   // Only the hash is stored, with the 15 minute expiry.
-  assert.deepEqual(await rows(env.DB, 'SELECT * FROM login_tokens'), [{ token_hash: await hmacHex('fake-session-secret', token), account_id: id, created_at: NOW, expires_at: NOW + 15 * MIN, used_at: null }]);
+  assert.deepEqual(await rows(env.DB, 'SELECT * FROM login_tokens'), [{ token_hash: await hmacHex('fake-session-secret', token), kind: 'customer', account_id: id, owner_email: null, created_at: NOW, expires_at: NOW + 15 * MIN, used_at: null }]);
 });
 
 test('request: the email values are escaped and the lifetime follows LOGIN_LINK_TTL_MIN', async () => {
@@ -480,7 +481,7 @@ test('nothing logged holds a token, a session id or an address', async () => {
 
 // --- POST /api/auth/verify, POST /api/auth/logout, GET /api/auth/me (step 4) ---
 
-test('verify: a fresh link signs in once, sets the cookie and stores only the session’s hash; 1 D1 call', async () => {
+test('verify: a fresh link signs in, sets the cookie and stores only the session’s hash; 1 D1 call', async () => {
   const env = makeEnv();
   const net = makeNet();
   const id = await addAccount(env.DB);
@@ -489,7 +490,7 @@ test('verify: a fresh link signs in once, sets the cookie and stores only the se
 
   const counted = countD1(env.DB);
   const res = await handleAuthVerify(post('/api/auth/verify', { token }), { ...env, DB: counted }, {}, { now: NOW + MIN });
-  assert.equal(counted.counter.calls, 1, 'the session insert and the claim in one db.batch');
+  assert.equal(counted.counter.calls, 1, 'the session insert and the first-use mark in one db.batch');
   assert.equal(res.status, 200);
   assert.deepEqual(await res.json(), { ok: true });
   assert.equal(res.headers.get('cache-control'), 'no-store');
@@ -497,15 +498,35 @@ test('verify: a fresh link signs in once, sets the cookie and stores only the se
   assert.match(setCookie, /^__Host-legible_session=[A-Za-z0-9_-]{43}; Path=\/; Max-Age=2592000; HttpOnly; Secure; SameSite=Lax$/);
   const sessionId = setCookie.split(';')[0].split('=')[1];
   assert.notEqual(sessionId, token);
-  assert.deepEqual(await rows(env.DB, 'SELECT * FROM sessions'), [{ id_hash: await hmacHex('fake-session-secret', sessionId), account_id: id, created_at: NOW + MIN, expires_at: NOW + MIN + 30 * DAY }]);
+  assert.deepEqual(await rows(env.DB, 'SELECT * FROM sessions'), [{ id_hash: await hmacHex('fake-session-secret', sessionId), kind: 'customer', account_id: id, owner_email: null, viewed_by_owner: 0, created_at: NOW + MIN, expires_at: NOW + MIN + 30 * DAY }]);
   assert.equal(await env.DB.prepare('SELECT used_at FROM login_tokens').first('used_at'), NOW + MIN);
+});
 
-  // The same link a second time fails and makes no second session.
-  const again = await verify(env, token, NOW + 2 * MIN);
-  assert.equal(again.status, 400);
-  assert.deepEqual(await again.json(), { ok: false, error: 'invalid_link', message: 'This sign-in link has expired or has already been used. Ask for a new one below.' });
-  assert.equal(again.headers.get('Set-Cookie'), null);
-  assert.equal(await count(env.DB, 'sessions'), 1);
+test('verify: the same link signs in again until it expires, each time with its own session; used_at keeps the first use', async () => {
+  const env = makeEnv();
+  const id = await addAccount(env.DB);
+  const token = await createLoginToken(env, id, 15, NOW);
+  // First use (a mail scanner, say), then the customer a few minutes later: two sessions, two different cookies.
+  const first = await verify(env, token, NOW + MIN);
+  const second = await verify(env, token, NOW + 5 * MIN);
+  assert.deepEqual([first.status, second.status], [200, 200]);
+  const ids = [first, second].map(r => r.headers.get('Set-Cookie').split(';')[0].split('=')[1]);
+  assert.notEqual(ids[0], ids[1]);
+  assert.deepEqual(await rows(env.DB, 'SELECT id_hash, account_id, created_at FROM sessions ORDER BY created_at'), [
+    { id_hash: await hmacHex('fake-session-secret', ids[0]), account_id: id, created_at: NOW + MIN },
+    { id_hash: await hmacHex('fake-session-secret', ids[1]), account_id: id, created_at: NOW + 5 * MIN },
+  ]);
+  assert.equal(await env.DB.prepare('SELECT used_at FROM login_tokens').first('used_at'), NOW + MIN, 'the first use, not the latest');
+  // Both sessions read the account.
+  for (const sid of ids) assert.equal((await getSession(get('/api/auth/me', `${SESSION_COOKIE}=${sid}`), env, NOW + 6 * MIN)).id, id);
+  // In its last millisecond the link still works; at the expiry time it does not, and makes no session.
+  assert.equal((await verify(env, token, NOW + 15 * MIN - 1)).status, 200);
+  const late = await verify(env, token, NOW + 15 * MIN);
+  assert.equal(late.status, 400);
+  assert.deepEqual(await late.json(), { ok: false, error: 'invalid_link', message: 'This sign-in link has expired or is no longer valid. Ask for a new one below.' });
+  assert.equal(late.headers.get('Set-Cookie'), null);
+  assert.equal(await count(env.DB, 'sessions'), 3);
+  assert.equal(await env.DB.prepare('SELECT used_at FROM login_tokens').first('used_at'), NOW + MIN);
 });
 
 test('verify: expired, tampered, unknown and malformed tokens all answer the same 400 and set no cookie', async () => {
@@ -532,21 +553,26 @@ test('verify: expired, tampered, unknown and malformed tokens all answer the sam
   assert.equal((await verify(env, token, NOW + 15 * MIN - 1)).status, 200);
 });
 
-test('verify: single use under concurrency, decided inside one batch', async () => {
+test('verify: concurrent uses of one link each get their own session, and the first-use time is set once', async () => {
   const env = makeEnv();
   const id = await addAccount(env.DB);
   const token = await createLoginToken(env, id, 15, NOW);
-  const results = await Promise.all(Array.from({ length: 8 }, () => verify(env, token)));
-  assert.deepEqual(results.map(r => r.status).sort(), [200, 400, 400, 400, 400, 400, 400, 400]);
-  assert.equal(results.filter(r => r.headers.get('Set-Cookie')).length, 1);
-  assert.equal(await count(env.DB, 'sessions'), 1);
+  const results = await Promise.all(Array.from({ length: 4 }, () => verify(env, token)));
+  assert.deepEqual(results.map(r => r.status), [200, 200, 200, 200]);
+  const cookies = results.map(r => r.headers.get('Set-Cookie'));
+  assert.equal(new Set(cookies).size, 4, 'four different session ids');
+  assert.equal(await count(env.DB, 'sessions'), 4);
+  assert.equal(await env.DB.prepare('SELECT used_at FROM login_tokens').first('used_at'), NOW);
 
-  // The claim itself: the statement the handler runs returns a row to the first caller only, with no read first.
+  // The first-use mark only touches a token that has not been used, and only when the session it names exists.
   const second = await createLoginToken(env, id, 15, NOW);
   const hash = await hmacHex('fake-session-secret', second);
-  const run = () => env.DB.prepare('UPDATE login_tokens SET used_at = ? WHERE token_hash = ? AND used_at IS NULL AND expires_at > ? RETURNING account_id').bind(NOW, hash, NOW).first();
-  assert.deepEqual(await run(), { account_id: id });
-  assert.equal(await run(), null);
+  const mark = (at, sessionHash) => env.DB.prepare('UPDATE login_tokens SET used_at = ? WHERE token_hash = ? AND used_at IS NULL AND EXISTS (SELECT 1 FROM sessions WHERE id_hash = ?)').bind(at, hash, sessionHash).run();
+  assert.equal((await mark(NOW, 'no-such-session')).meta.changes, 0);
+  const existing = (await rows(env.DB, 'SELECT id_hash FROM sessions LIMIT 1'))[0].id_hash;
+  assert.equal((await mark(NOW + 1, existing)).meta.changes, 1);
+  assert.equal((await mark(NOW + 2, existing)).meta.changes, 0);
+  assert.equal(await env.DB.prepare('SELECT used_at FROM login_tokens WHERE token_hash = ?').bind(hash).first('used_at'), NOW + 1);
 });
 
 test('verify: a failed session insert rolls the claim back, so the link still works', async () => {
@@ -586,7 +612,12 @@ test('verify: 503 without the secret, 403 without the site’s Origin, and no se
   const res = await verify(env, token);
   assert.equal(res.status, 400);
   assert.equal((await res.json()).error, 'invalid_link');
+  assert.equal(res.headers.get('Set-Cookie'), null);
   assert.equal(await count(env.DB, 'sessions'), 0);
+  assert.equal(await env.DB.prepare('SELECT used_at FROM login_tokens').first('used_at'), null, 'no session, so no first use recorded');
+  // The account check is made at verify time: readable again, the same unexpired link signs in.
+  await env.DB.prepare("UPDATE accounts SET status = 'active' WHERE id = ?").bind(id).run();
+  assert.equal((await verify(env, token, NOW + MIN)).status, 200);
   // SESSION_TTL_DAYS sets both the row's expiry and the cookie's Max-Age.
   const week = makeEnv({ SESSION_TTL_DAYS: '7' });
   const other = await addAccount(week.DB);

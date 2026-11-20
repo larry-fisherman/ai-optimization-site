@@ -33,6 +33,7 @@ run(() => { import('./analytics.js').then(m => m.initAnalytics()).catch(console.
 // The sign-in and dashboard pages (<main data-app>) load their own code the same way. If it cannot load,
 // the page says so instead of sitting empty.
 const appFailed = () => {
+  html.classList.remove('login-link'); // the sign-in page leaves "Signing you in…" (js/app/token.js) so the message below shows
   const status = document.querySelector('[data-app] [data-app-status], [data-app] [data-form-status]');
   if (status) status.textContent = 'Sorry, this page didn’t load. Please refresh, or email contact@legibletechnologies.com.';
 };

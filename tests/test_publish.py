@@ -39,7 +39,7 @@ SECRET_PATTERNS = [
 DEV_VARS_SECRETS = [
     'ANTHROPIC_API_KEY', 'RESEND_API_KEY', 'TURNSTILE_SECRET', 'OWNER_NOTIFY_EMAIL', 'STRIPE_SECRET_KEY',
     'STRIPE_WEBHOOK_SECRET', 'OPENAI_API_KEY', 'PERPLEXITY_API_KEY', 'GEMINI_API_KEY', 'ADMIN_API_TOKEN',
-    'SESSION_SECRET',
+    'SESSION_SECRET', 'OWNER_EMAILS',
 ]
 SECRET_SKIP_DIRS = {'.venv', '.git', 'dist', 'node_modules', '.wrangler'}
 SECRET_SKIP_FILES = {'.env', '.dev.vars'}
@@ -247,6 +247,10 @@ class Guardrails(unittest.TestCase):
         self.assertEqual(sorted(prod), sorted(staging), 'production and staging must define the same var names')
         for name in prod:
             self.assertFalse(name.endswith(('_KEY', '_SECRET', '_TOKEN')), f'{name} looks like a secret; use wrangler secret put')
+        # The owner area's addresses are a secret (wrangler secret put OWNER_EMAILS), never a var: a var would put
+        # addresses in the repo, be reset by every deploy, and clash with the secret of the same name.
+        for env_vars in (prod, staging):
+            self.assertNotIn('OWNER_EMAILS', env_vars)
         for env_vars in (prod, staging):
             self.assertEqual(env_vars['ENGINES_STARTER'], 'anthropic,openai,gemini')
             for name in ('ENGINES_GROWTH', 'ENGINES_PRO'):
@@ -258,8 +262,11 @@ class Guardrails(unittest.TestCase):
             self.assertEqual(env_vars['NAMES_MODEL'], 'claude-haiku-5-5')
             # Web search days (Phase 7b): Monday and Friday, UTC weekdays as getUTCDay() numbers.
             self.assertEqual(env_vars['SEARCH_DAYS'], '1,5')
-            # Spend caps raised for web search days (owner, 2026-11-19): per account per month by plan.
-            self.assertEqual([env_vars[k] for k in ('COST_CAP_USD_STARTER', 'COST_CAP_USD_GROWTH', 'COST_CAP_USD_PRO')], ['30', '80', '180'])
+            # Pro and Enterprise search on more days (Phase 10A): Monday, Wednesday and Friday.
+            self.assertEqual(env_vars['SEARCH_DAYS_PRO'], '1,3,5')
+            # Spend caps raised for web search days (owner, 2026-11-19): per account per month by plan; Pro raised
+            # again for its third search day (Phase 10A).
+            self.assertEqual([env_vars[k] for k in ('COST_CAP_USD_STARTER', 'COST_CAP_USD_GROWTH', 'COST_CAP_USD_PRO')], ['30', '80', '230'])
         # The daily spend cap across all accounts: each environment its own.
         self.assertEqual(prod['DAILY_SPEND_CAP_USD'], '100')
         self.assertEqual(staging['DAILY_SPEND_CAP_USD'], '3')

@@ -77,20 +77,64 @@ export function searchMarker(bar, baseline) {
   return [[round(mid), top], [round(mid - width / 2), bottom], [round(mid + width / 2), bottom]];
 }
 
-// The chart's accessible name: what it shows, for which engines and dates, and the totals as counts. `searchDays`,
-// when given, is how many days are marked as live web search days.
-export function chartSummary(points, engineLabels, searchDays = 0) {
-  const checks = points.reduce((n, p) => n + p.checks, 0);
-  const named = points.reduce((n, p) => n + p.named, 0);
+// The chart's numbers split by kind of check, one row per day and kind that has category checks (live web search
+// first), and one empty row for a day with none: { day, kind: 'search' | 'plain' | null, named, notNamed, checks }.
+// The search share is a row's searchCategoryChecks and searchNamed; the built-in knowledge share is the rest. The
+// two kinds are never added together (a day holds one kind, as the run date sets the mode, but a row is kept for
+// each if both ever appear).
+export function chartKindRows(daily, window, engineIds = []) {
+  const keep = engineIds.length ? new Set(engineIds) : null;
+  const zero = () => ({ named: 0, checks: 0 });
+  const byDay = new Map(daysBetween(window.from, window.to).map(day => [day, { search: zero(), plain: zero() }]));
+  for (const row of daily || []) {
+    if (keep && !keep.has(row.engine)) continue;
+    const d = byDay.get(row.day);
+    if (!d) continue;
+    const checks = Number(row.categoryChecks) || 0;
+    const named = Math.min(Number(row.named) || 0, checks);
+    const sChecks = Math.min(Number(row.searchCategoryChecks) || 0, checks);
+    const sNamed = Math.min(Number(row.searchNamed) || 0, sChecks, named);
+    d.search.checks += sChecks;
+    d.search.named += sNamed;
+    d.plain.checks += checks - sChecks;
+    d.plain.named += named - sNamed;
+  }
+  const out = [];
+  for (const [day, d] of byDay) {
+    const kinds = ['search', 'plain'].filter(k => d[k].checks > 0);
+    if (!kinds.length) out.push({ day, kind: null, named: 0, notNamed: 0, checks: 0 });
+    for (const kind of kinds) out.push({ day, kind, named: d[kind].named, notNamed: d[kind].checks - d[kind].named, checks: d[kind].checks });
+  }
+  return out;
+}
+
+// The totals of chartKindRows for each kind: { search: { named, checks, days }, plain: { named, checks, days } }.
+export function chartKindTotals(rows) {
+  const t = { search: { named: 0, checks: 0, days: 0 }, plain: { named: 0, checks: 0, days: 0 } };
+  for (const r of rows || []) {
+    if (r.kind !== 'search' && r.kind !== 'plain') continue;
+    t[r.kind].named += r.named;
+    t[r.kind].checks += r.checks;
+    t[r.kind].days += 1;
+  }
+  return t;
+}
+
+// The chart's accessible name: what it shows, for which engines and dates, and the totals for each kind of check
+// apart (chartKindTotals), as counts, with how many days are marked as live web search days.
+export function chartSummary(points, engineLabels, kinds = chartKindTotals([])) {
   const who = engineLabels.length ? joinList(engineLabels) : 'no engines';
   const span = points.length ? `${formatDay(points[0].day)} to ${formatDay(points[points.length - 1].day)}` : 'no dates';
-  const total = checks
-    ? `named in ${named} of ${checks} category checks`
-    : 'no category checks in this period';
-  const marked = searchDays > 0
-    ? ` ${searchDays === 1 ? '1 day' : `${searchDays} days`} with live web search checks ${searchDays === 1 ? 'is' : 'are'} marked with a triangle under the bar.`
-    : '';
-  return `Bar chart of category checks per day, named and not named, ${span}, ${who}: ${total}.${marked} The same numbers are in the table below the chart.`;
+  const days = n => (n === 1 ? '1 day' : `${n} days`);
+  const s = kinds.search;
+  const p = kinds.plain;
+  const search = s.checks
+    ? `With live web search: named in ${s.named} of ${s.checks} category checks on ${days(s.days)}, each marked with a triangle under its bar.`
+    : 'With live web search: no category checks in this period.';
+  const plain = p.checks
+    ? `From built-in knowledge: named in ${p.named} of ${p.checks} category checks on ${days(p.days)}.`
+    : 'From built-in knowledge: no category checks in this period.';
+  return `Bar chart of category checks per day, named and not named, ${span}, ${who}. ${search} ${plain} The same numbers are in the table below the chart.`;
 }
 
 // "A", "A and B", "A, B and C".
@@ -160,15 +204,16 @@ function label(text, x, y, anchor, baseline) {
 }
 
 // The <svg>. `days` are chartPoints() output; `engines` the labels of the engines included; `searchDays` the
-// days to mark as live web search days (searchDayList() output).
-export function historyChart(days, engines, searchDays = []) {
+// days to mark as live web search days (searchDayList() output); `kinds` the totals by kind (chartKindTotals()).
+// Each bar is one day, and a day's checks are all of one kind, so no bar adds the two kinds together.
+export function historyChart(days, engines, searchDays = [], kinds = chartKindTotals([])) {
   const marked = new Set(searchDays);
   const g = chartGeometry(days);
   const svg = el('svg');
   svg.setAttribute('class', 'chart');
   svg.setAttribute('viewBox', `0 0 ${VIEW.width} ${VIEW.height}`);
   svg.setAttribute('role', 'img');
-  svg.setAttribute('aria-label', chartSummary(days, engines, days.filter(d => marked.has(d.day)).length));
+  svg.setAttribute('aria-label', chartSummary(days, engines, kinds));
   svg.setAttribute('focusable', 'false');
   const art = el('g');
   art.setAttribute('aria-hidden', 'true');

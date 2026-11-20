@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Sign in — Legible</title>
-  <meta name="description" content="Sign in to your Legible dashboard with a one-time link sent to the email on your account.">
+  <meta name="description" content="Sign in to your Legible dashboard with a link sent to the email on your account. No password needed.">
   <!-- Customer sign-in page: noindex, no canonical, not in the sitemap (NOINDEX_PAGES in tests/test_site.py). The form is run by js/app/login.js. -->
   <meta name="robots" content="noindex">
   <meta name="theme-color" content="#071A2E">
@@ -46,34 +46,32 @@
     <section class="page-hero has-bloom" aria-labelledby="page-title">
       <div class="wrap page-hero__inner">
         <h1 class="page-hero__title" id="page-title">Sign in</h1>
-        <p class="lede page-hero__lede">For Legible customers. Enter the email on your account and we will send you a sign-in link.</p>
+        <p class="lede page-hero__lede" data-login-request>For Legible customers. Enter the email on your account and we will send you a sign-in link.</p>
       </div>
     </section>
     <section class="section">
       <div class="wrap">
         <div class="page__body">
-          <p>There is no password. The link works once and expires 15 minutes after it is sent, so use the newest email. Once you are signed in, you stay signed in on this device for 30 days.</p>
-          <div data-login-finish hidden>
-            <h2 class="page__h2">Finish signing in</h2>
-            <p>You opened a sign-in link. Press the button to sign in on this device. You will stay signed in here for 30 days.</p>
-            <div class="page__actions">
-              <button class="button button--pill" type="button" data-login-finish-button>Finish signing in</button>
-              <p class="audit-form__status" role="status" aria-live="polite" data-login-finish-status></p>
-            </div>
+          <div class="login__signing" data-login-signing>
+            <span class="login__spinner" aria-hidden="true"></span>
+            <p role="status" aria-live="polite">Signing you in…</p>
           </div>
-          <form class="audit-form__live" id="sign-in" method="post" data-login-form>
-            <div class="audit-form__field">
-              <label for="lf-email">Your email</label>
-              <input id="lf-email" name="email" type="email" autocomplete="email" required maxlength="254">
-            </div>
-            <div class="cf-turnstile" data-sitekey="0x4AAAAAAF8HABnpek6Z3rcS" data-theme="dark"></div>
-            <div class="audit-form__actions">
-              <button class="button button--pill" type="submit">Email me a sign-in link</button>
-              <p class="audit-form__status" role="status" aria-live="polite" data-form-status></p>
-            </div>
-          </form>
-          <p class="audit-form__fallback">Signing in needs JavaScript. If you cannot turn it on, email <a href="mailto:contact@legibletechnologies.com">contact@legibletechnologies.com</a> and we will help.</p>
-          <p>Not a customer yet? See <a href="/packages">pricing</a>. Trouble signing in: <a href="mailto:contact@legibletechnologies.com">contact@legibletechnologies.com</a>.</p>
+          <div data-login-request>
+            <p>There is no password. The link expires 15 minutes after it is sent, so use the newest email. Once you are signed in, you stay signed in on this device for 30 days.</p>
+            <form class="audit-form__live" id="sign-in" method="post" data-login-form>
+              <div class="audit-form__field">
+                <label for="lf-email">Your email</label>
+                <input id="lf-email" name="email" type="email" autocomplete="email" required maxlength="254">
+              </div>
+              <div class="cf-turnstile" data-sitekey="0x4AAAAAAF8HABnpek6Z3rcS" data-theme="dark"></div>
+              <div class="audit-form__actions">
+                <button class="button button--pill" type="submit">Email me a sign-in link</button>
+                <p class="audit-form__status" role="status" aria-live="polite" data-form-status></p>
+              </div>
+            </form>
+            <p class="audit-form__fallback">Signing in needs JavaScript. If you cannot turn it on, email <a href="mailto:contact@legibletechnologies.com">contact@legibletechnologies.com</a> and we will help.</p>
+            <p>Not a customer yet? See <a href="/packages">pricing</a>. Trouble signing in: <a href="mailto:contact@legibletechnologies.com">contact@legibletechnologies.com</a>.</p>
+          </div>
           <script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit" async defer data-turnstile-script></script>
         </div>
       </div>

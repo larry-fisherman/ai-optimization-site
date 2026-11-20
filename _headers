@@ -8,3 +8,5 @@
   X-Robots-Tag: noindex
 /dashboard
   X-Robots-Tag: noindex
+/owner
+  X-Robots-Tag: noindex

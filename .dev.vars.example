@@ -12,6 +12,9 @@ PERPLEXITY_API_KEY=
 GEMINI_API_KEY=
 ADMIN_API_TOKEN=
 SESSION_SECRET=
+# Owner area sign-in (/owner): the addresses allowed, comma-separated. A secret so the addresses never enter the
+# repo and a deploy never resets it; unset or empty means owner sign-in is off (503).
+OWNER_EMAILS=
 # Non-secret vars live in wrangler.jsonc (ENVIRONMENT, ANTHROPIC_MODEL, ANTHROPIC_EXTRACT_MODEL, EMAIL_FROM,
 # DAILY_AUDIT_CAP, PER_EMAIL_LIMIT, PER_IP_LIMIT, STRIPE_PRICE_*, STRIPE_PORTAL_URL, ENGINES_STARTER, ENGINES_GROWTH,
 # ENGINES_PRO, ANTHROPIC_RUN_MODEL, OPENAI_MODEL, GEMINI_MODEL, PERPLEXITY_MODEL, TRACKING_ENABLED, DAILY_CHECK_CAP,

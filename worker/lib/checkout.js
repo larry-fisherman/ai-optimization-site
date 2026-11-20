@@ -119,7 +119,7 @@ export function renderWelcomeEmail(link, loginPage, tier, { days = DEFAULT_SESSI
   const thanks = `Thank you for subscribing to the Legible ${planName(tier)} plan.`;
   const open = `Use the button below to open your dashboard. This link signs you in on this device, and you’ll stay signed in for ${stayFor}.`;
   const noPassword = 'There’s no password to remember. If you’re signed out later, or use another device, enter your email on the sign-in page and we’ll send you a fresh link:';
-  const once = `The link in this email works once and is valid for ${hours === 1 ? '1 hour' : `${hours} hours`}.`;
+  const once = `This link is valid for ${hours === 1 ? '1 hour' : `${hours} hours`}.`;
   const setup = 'Before the daily checks start, we’ll set up your brands and questions with you. Until then, your dashboard shows that setup is in progress.';
   const text = ['Welcome to Legible', '', thanks, '', open.replace('the button below', 'the link below'), '', link, '', once, '', noPassword, loginPage, '', setup, '', ...textFooter({ why: WELCOME_WHY, dashboard })].join('\n');
   const body = [

@@ -10,7 +10,7 @@ import xml.etree.ElementTree as ET
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BASE = 'https://legibletechnologies.com'
 TOKEN = re.compile(r'PLACEHOLDER_[A-Z0-9_]+')
-NOINDEX_PAGES = {'pricing-thanks.html', 'login.html', 'dashboard.html'}  # left out of the sitemap
+NOINDEX_PAGES = {'pricing-thanks.html', 'login.html', 'dashboard.html', 'owner.html'}  # left out of the sitemap
 NAV = ['/industries', '/packages', '/resources', '/about', '/contact']
 
 
@@ -299,6 +299,28 @@ class Pricing(unittest.TestCase):
                 with self.subTest(item=li[:40]):
                     self.assertIn('class="tier__desc"', li)
 
+    def test_pro_items(self):
+        # Phase 10A: site improvements done with the customer, and more in-depth AI searches, on the page, in the
+        # Pro Offer and in llms.txt; the copy never says on how many days Pro searches.
+        src = read('packages.html')
+        pro = re.search(r'<li class="tier" id="pro".*?<ul class="checklist tier__list">(.*?)</ul>', src, re.S).group(1)
+        items = re.findall(r'<li>(.*?)</li>', pro, re.S)
+        for name in ('Site improvements, done with you', 'More in-depth AI searches'):
+            with self.subTest(item=name):
+                li = next((i for i in items if i.startswith(name + ' <span class="tier__desc">')), None)
+                self.assertIsNotNone(li)
+                self.assertRegex(li, r'<span class="tier__desc">[^<]+\.</span>$')
+        offer = next(json.loads(b) for b in ld_blocks(src) if '#offer-pro' in b)
+        offer = next(o for o in offer['@graph'] if o.get('@id', '').endswith('#offer-pro'))
+        self.assertIn('more in-depth AI searches', offer['description'])
+        self.assertIn('adjusting your site for AI assistants', offer['description'])
+        llms_pro = next(l for l in read('llms.txt').splitlines() if l.startswith('- Pro:'))
+        self.assertIn('site improvements done with the customer', llms_pro)
+        self.assertIn('more in-depth AI searches', llms_pro)
+        for p in ('packages.html', 'llms.txt', 'terms.html'):
+            with self.subTest(page=p):
+                self.assertNotRegex(read(p), r'(?i)wednesday|three (?:days|times) a week|3 days a week')
+
 
 class Terms(unittest.TestCase):
     def test_terms_page(self):
@@ -448,7 +470,7 @@ class Seo(unittest.TestCase):
         self.assertTrue(groups)
         for g in groups:
             with self.subTest(group=g.splitlines()[-1]):
-                for path in ('/api/', '/pricing-thanks', '/pricing-thanks.html', '/login', '/login.html', '/dashboard', '/dashboard.html'):
+                for path in ('/api/', '/pricing-thanks', '/pricing-thanks.html', '/login', '/login.html', '/dashboard', '/dashboard.html', '/owner', '/owner.html'):
                     self.assertIn('Disallow: %s\n' % path, g + '\n')
         self.assertIn('Sitemap: %s/sitemap.xml' % BASE, src)
 
@@ -694,7 +716,7 @@ class Blog(unittest.TestCase):
 
 
 class Dashboard(unittest.TestCase):
-    APP_PAGES = {'login.html': 'login', 'dashboard.html': 'dashboard'}
+    APP_PAGES = {'login.html': 'login', 'dashboard.html': 'dashboard', 'owner.html': 'owner'}
 
     def test_app_pages_are_noindex_with_data_app(self):
         for p, app in self.APP_PAGES.items():
@@ -782,7 +804,8 @@ class Dashboard(unittest.TestCase):
         # js/boot.js and js/main.js on both pages, plus Turnstile on the sign-in page; the dashboard code is loaded
         # by main.js with a dynamic import, never by a script tag, and no page carries inline script.
         expected = {'login.html': ['js/boot.js', 'js/main.js', 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'],
-                    'dashboard.html': ['js/boot.js', 'js/main.js']}
+                    'dashboard.html': ['js/boot.js', 'js/main.js'],
+                    'owner.html': ['js/boot.js', 'js/main.js', 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit']}
         for p, srcs in expected.items():
             src = read(p)
             with self.subTest(page=p):
@@ -820,14 +843,17 @@ class Dashboard(unittest.TestCase):
         self.assertIn('role="alert" data-app-error hidden', src)
         self.assertEqual(src.count('role="status" aria-live="polite" data-section-state'), 3)
         footer_portal = re.search(r'href="(https://billing\.stripe\.com/[^"]+)"', block(read('index.html'), 'footer')).group(1)
-        self.assertIn('<a class="button button--pill button--sm" href="%s" rel="noopener" data-app-portal>Manage subscription</a>' % footer_portal, src)
+        # The portal link is static markup in the account menu's two templates (header menu and phone menu), cloned
+        # by js/app/account.js, never an href set from data.
+        self.assertIn('<a class="account__item" href="%s" rel="noopener" data-app-portal>Manage subscription</a>' % footer_portal, src)
+        self.assertIn('<a class="account-nav__link" href="%s" rel="noopener" data-app-portal>Manage subscription</a>' % footer_portal, src)
         self.assertEqual(len(re.findall(r'<h1[\s>]', src)), 1)
 
     def test_sign_in_token_lives_only_in_the_holder(self):
         login, token = self.code_only(read('js/app/login.js')), read('js/app/token.js')
         # login.js gets the token from the holder and never reads the address itself (its comments may describe
         # the #t= link; its code may not touch it).
-        self.assertIn("import { linkArrived, takeLinkToken } from './token.js';", login)
+        self.assertIn("import { linkArrived, takeLinkToken, showRequestForm } from './token.js';", login)
         for word in ('location.hash', 'location.href', '#t=', 'document.URL', 'URLSearchParams', 'new URL('):
             with self.subTest(word=word):
                 self.assertNotIn(word, login)
@@ -853,7 +879,8 @@ class Dashboard(unittest.TestCase):
                     continue
                 with self.subTest(file=name, word=word):
                     self.assertNotIn(word, src)
-        # Attributes: only the chart (chart.js) and the dashboard views (views.js) set them, each by a literal name,
+        # Attributes: only the chart (chart.js), the dashboard views (views.js) and the account menu (account.js) set
+        # them, each by a literal name,
         # and never one that styles the page, runs code or loads or links anything (style, on..., href, src,
         # action, formaction, srcdoc). Links are set through the .href property, checked below.
         unsafe = lambda attr: attr.lower() in ('style', 'src', 'action', 'formaction', 'srcdoc') or attr.lower().startswith('on') \
@@ -861,7 +888,7 @@ class Dashboard(unittest.TestCase):
         for name, src in self.app_sources():
             code = self.code_only(src)
             calls = re.findall(r'setAttribute(?:NS)?\(', code)
-            if not (name.endswith('chart.js') or name.endswith('views.js')):
+            if not name.endswith(('chart.js', 'views.js', 'account.js')):
                 with self.subTest(file=name, word='setAttribute'):
                     self.assertEqual(calls, [])
                 continue
@@ -909,7 +936,8 @@ class Dashboard(unittest.TestCase):
         # Every request goes to a fixed path written as a plain string; values travel only in api()'s `query`
         # option (encoded by api.js with URLSearchParams) or a JSON body, so no value can change which endpoint
         # is called. fetch is called only from api.js. (Comments are left out: they describe calls in prose.)
-        no_api = ('token.js', 'chart.js', 'boot.js')  # the holder, the pure chart and the page starter make no requests
+        # the holder, the pure chart, the page starter, the account menu and the owner area's pure helpers make no requests
+        no_api = ('token.js', 'chart.js', 'boot.js', 'account.js', 'owner-data.js')
         for name, src in self.app_sources():
             if name.endswith('api.js'):
                 continue
@@ -933,15 +961,22 @@ class Dashboard(unittest.TestCase):
         views = self.code_only(read('js/app/views.js'))
         for path in ('/api/dashboard/overview', '/api/dashboard/prompts', '/api/auth/logout'):
             self.assertIn("api('%s'" % path, views)
-        # The token is posted in a JSON body, on a click, and only to the verify endpoint.
+        # The token is posted in a JSON body, once, on load, and only to the verify endpoint (Phase 10B: no
+        # "Finish signing in" click). It goes from the holder straight into signInFromLink and nowhere else.
         self.assertEqual(len(re.findall(r'\btoken\b(?=\s*})', login)), 1)
         self.assertIn("api('/api/auth/verify', { method: 'POST', body: { token } })", login)
-        click = login.index("finishBtn.addEventListener('click'")
-        self.assertGreater(login.index("api('/api/auth/verify'"), click)
         self.assertEqual(login.count("api('/api/auth/verify'"), 1)
+        self.assertEqual(re.findall(r'takeLinkToken\(\)', login), ['takeLinkToken()'])
+        self.assertIn("const linkToken = takeLinkToken();\n    if (linkToken) signInFromLink(linkToken);", login)
+        verify_fn = re.search(r'async function signInFromLink\(token\) \{\n(.*?)\n  \}\n', login, re.S).group(1)
+        self.assertIn("api('/api/auth/verify'", verify_fn)
+        for word in ('addEventListener', 'finish', 'Finish'):
+            with self.subTest(word=word):
+                self.assertNotIn(word, verify_fn)
+        self.assertNotIn('finishBtn', login)
         # After a 200 from verify the page checks the session took before it leaves.
-        self.assertGreater(login.index("api('/api/auth/me', { stayOn401: true })"), login.index("api('/api/auth/verify'"))
-        self.assertGreater(login.index("window.location.replace('/dashboard')"), login.index("api('/api/auth/me'"))
+        self.assertGreater(verify_fn.index("api('/api/auth/me', { stayOn401: true })"), verify_fn.index("api('/api/auth/verify'"))
+        self.assertGreater(verify_fn.index("window.location.replace('/dashboard')"), verify_fn.index("api('/api/auth/me'"))
         # The holder removes the fragment with replaceState and only on the sign-in page.
         self.assertIn("history.replaceState(null, '', window.location.pathname + window.location.search);", token)
         self.assertIn("""document.querySelector('[data-app="login"]')""", token)
@@ -968,6 +1003,12 @@ class Dashboard(unittest.TestCase):
         keys = re.findall(r"\.(?:get|set|has|delete|append)\(\s*'([^']*)'", views)
         self.assertTrue(keys)
         self.assertEqual(set(keys), {'brand', 'range', 'view'})
+        # view holds one kind of answer at a time, search or plain: no combined "all" view (the two kinds are never
+        # added together on the page), and stateFromParams drops any other value, an old view=all included.
+        self.assertIn("export const VIEWS = Object.freeze(['search', 'plain']);", views)
+        self.assertIn("view: VIEWS.includes(view) ? view : DEFAULT_VIEW,", views)
+        self.assertIn("export const DEFAULT_VIEW = 'search';", views)
+        self.assertNotIn("'all'", views)
         # every get/set/has/delete/append call in views.js names its key literally, so the list above is complete
         self.assertEqual(re.findall(r"\.(?:get|set|has|delete|append)\(\s*(?!')\S", views), [])
         self.assertEqual(views.count('history.replaceState('), 1)
@@ -1001,13 +1042,144 @@ class Dashboard(unittest.TestCase):
         # The free preview keeps its implicit widget.
         self.assertIn('<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>', read('ai-visibility-audit.html'))
 
-    def test_finish_block_is_hidden_until_a_link_arrives(self):
+    def test_dashboard_has_no_account_bar_and_the_account_menu_is_safe(self):
+        # Phase 10C: the account bar under the title is gone; the account menu in the header replaces it. The menu is
+        # built at runtime by js/app/account.js from static templates in dashboard.html; the shared header stays
+        # byte-identical (EveryPage and the header tests), and the code finds the header's pill and phone-menu item
+        # by class, so it works with the "Free AI check" header and with the "Sign in" one.
+        src = read('dashboard.html')
+        main = re.search(r'<main\b.*?</main>', src, re.S).group(0)
+        outside_templates = re.sub(r'<template\b.*?</template>', '', main, flags=re.S)
+        for gone in ('dash__account', 'dash__who', 'dash__actions', 'data-app-email', 'data-app-plan', 'Signed in as', 'data-app-portal', 'data-app-signout'):
+            with self.subTest(gone=gone):
+                self.assertNotIn(gone, outside_templates)
+        self.assertEqual(re.findall(r'<template (data-app-account-[a-z-]+)>', main), ['data-app-account-template', 'data-app-account-menu-item'])
+        self.assertIn('aria-expanded="false" aria-controls="account-menu" data-account-button', main)
+        self.assertIn('<div class="account__menu" id="account-menu" hidden data-account-menu>', main)
+        code = self.code_only(read('js/app/account.js'))
+        self.assertIn("doc.querySelector('.site-header__cta')", code)
+        self.assertIn("doc.querySelector('.site-nav__cta-item')", code)
+        self.assertIn("if (!doc.querySelector('[data-app=\"dashboard\"]')) return false;", code)
+        for word in ('Free AI check', 'Sign in', 'textContent ===', 'innerText', 'href', 'api(', 'location', 'replaceState', 'fetch('):
+            with self.subTest(word=word):
+                self.assertNotIn(word, code)
+        self.assertEqual(re.findall(r"setAttribute\(\s*'([^']*)'", code), ['aria-expanded'])
+        self.assertIn('template.content.cloneNode(true)', code)
+        self.assertIn('itemTemplate.content.cloneNode(true)', code)
+        # Escape, a click outside and focus leaving all close it.
+        for event in ("'keydown'", "'pointerdown'", "'focusout'"):
+            with self.subTest(event=event):
+                self.assertIn(event, code)
+        # Only the dashboard mounts it, after GET /api/auth/me answers; the sign-out call stays in views.js.
+        views = self.code_only(read('js/app/views.js'))
+        self.assertIn("const res = await api('/api/auth/me');", views)
+        self.assertIn('mountAccountMenu(document, res.data, planLabel(res.data.tier), signOut)', views)
+        self.assertNotIn('mountAccountMenu', self.code_only(read('js/app/login.js')))
+
+    def test_sign_in_link_shows_only_signing_in(self):
+        # Phase 10B: a page opened from a sign-in link shows only "Signing you in…" (the request form and the rest
+        # of the copy hidden by the login-link class that token.js sets), posts the token on load, and brings the
+        # form back with a message only when the link fails. The "Finish signing in" step is gone.
         src = read('login.html')
-        self.assertIn('<div data-login-finish hidden>', src)
-        block_ = re.search(r'<div data-login-finish hidden>.*?\n          </div>', src, re.S).group(0)
-        self.assertIn('<h2 class="page__h2">Finish signing in</h2>', block_)
-        self.assertIn('<button class="button button--pill" type="button" data-login-finish-button>Finish signing in</button>', block_)
-        self.assertNotIn('<form', block_)
+        for gone in ('data-login-finish', 'Finish signing in', 'works once'):
+            with self.subTest(gone=gone):
+                self.assertNotIn(gone, src)
+        self.assertIn('<p role="status" aria-live="polite">Signing you in…</p>', src)
+        main = re.search(r'<main\b.*?</main>', src, re.S).group(0)
+        request = re.search(r'<div data-login-request>.*?\n          </div>\n', main, re.S).group(0)
+        self.assertIn('<form', request)
+        self.assertIn('There is no password. The link expires 15 minutes after it is sent', request)
+        self.assertIn('data-login-request>For Legible customers.', main)  # the lede hides too
+        css = read('css/dashboard.css')
+        self.assertIn('.js.login-link [data-app="login"] [data-login-request] { display: none; }', css)
+        self.assertIn('.login__signing { display: none; }', css)
+        token = read('js/app/token.js')
+        self.assertIn("export const LINK_CLASS = 'login-link';", token)
+        self.assertLess(token.index('held.arrived = true;'), token.index('classList.add(LINK_CLASS)'))
+        login = self.code_only(read('js/app/login.js'))
+        self.assertIn("const BAD_LINK = 'This sign-in link has expired or is no longer valid. Ask for a new one below.';", login)
+        self.assertIn('else showForm(BAD_LINK);', login)
+        self.assertIn('showForm(NO_COOKIE)', login)  # the cookies-blocked message stays
+        self.assertIn("html.classList.remove('login-link');", self.code_only(read('js/main.js')))  # a failed load shows the form
+
+    def test_signed_in_visitor_goes_from_login_to_the_dashboard(self):
+        # /login without a link asks /api/auth/me (staying on the page on a 401) and goes to /dashboard when signed in.
+        login = self.code_only(read('js/app/login.js'))
+        self.assertIn('} else {\n    goIfSignedIn();\n  }', login)
+        fn = re.search(r'async function goIfSignedIn\(\) \{\n(.*?)\n  \}\n', login, re.S).group(1)
+        self.assertIn("await api('/api/auth/me', { stayOn401: true })", fn)
+        self.assertIn("window.location.replace('/dashboard')", fn)
+        self.assertNotIn('token', fn)
+
+
+    def test_owner_area(self):
+        # Phase 10D: the owner area (owner.html) keeps every app-page rule above (noindex, robots, the shared header
+        # and footer, no HTML insertion, literal API paths, no attribute writes outside chart/views/account), and these.
+        self.assertIn('/owner\n  X-Robots-Tag: noindex', read('_headers'))
+        page = read('owner.html')
+        self.assertEqual(page.count('challenges.cloudflare.com'), 1)
+        self.assertIn('<script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit" async defer data-turnstile-script></script>', page)
+        self.assertNotIn('<iframe', page)
+        self.assertNotIn('srcdoc', page)
+        # The menu has no portal link: the owner has no subscription. Sign out only.
+        main = re.search(r'<main\b.*?</main>', page, re.S).group(0)
+        self.assertNotIn('data-app-portal', main)
+        self.assertNotIn('billing.stripe.com', main)
+        self.assertEqual(re.findall(r'<template (data-app-account-[a-z-]+)>', main), ['data-app-account-template', 'data-app-account-menu-item'])
+        self.assertEqual(main.count('data-app-signout'), 2)
+        # Only the two sign-in pages' code takes values from the token holder, which captures on those two pages only.
+        for name, src in self.app_sources():
+            if name.endswith('/token.js'):
+                continue
+            with self.subTest(file=name):
+                if 'token.js' in self.code_only(src):
+                    self.assertIn(os.path.basename(name), ('login.js', 'owner-login.js'))
+        token = read('js/app/token.js')
+        self.assertIn("""if (!document.querySelector('[data-app="login"]') && !document.querySelector('[data-app="owner"]')) return;""", token)
+        # The owner sign-in follows login.js's rules: the token from the holder, posted once on load in a JSON body to
+        # the owner verify endpoint, then /api/owner/me, then a reload of /owner; nothing else reads the address.
+        owner_login = self.code_only(read('js/app/owner-login.js'))
+        self.assertIn("import { linkArrived, takeLinkToken, showRequestForm } from './token.js';", owner_login)
+        for word in ('location.hash', 'location.href', '#t=', 'document.URL', 'URLSearchParams', 'new URL(', 'location.search'):
+            with self.subTest(word=word):
+                self.assertNotIn(word, owner_login)
+        self.assertEqual(len(re.findall(r'\btoken\b(?=\s*})', owner_login)), 1)
+        self.assertEqual(owner_login.count("api('/api/owner/auth/verify', { method: 'POST', body: { token }, stayOn401: true })"), 1)
+        self.assertEqual(re.findall(r'takeLinkToken\(\)', owner_login), ['takeLinkToken()'])
+        self.assertIn("const linkToken = takeLinkToken();\n    if (linkToken) signInFromLink(linkToken);", owner_login)
+        verify_fn = re.search(r'async function signInFromLink\(token\) \{\n(.*?)\n  \}\n', owner_login, re.S).group(1)
+        self.assertGreater(verify_fn.index("api('/api/owner/me', { stayOn401: true })"), verify_fn.index("api('/api/owner/auth/verify'"))
+        self.assertGreater(verify_fn.index("window.location.replace('/owner')"), verify_fn.index("api('/api/owner/me'"))
+        self.assertNotIn('addEventListener', verify_fn)
+        # Owner code calls only /api/owner/*, always staying on the page on a 401 (no jump to the customer sign-in);
+        # no other app file calls /api/owner/*.
+        for name, src in self.app_sources():
+            code = self.code_only(src)
+            calls = re.findall(r"\bapi\('([^']*)'", code)
+            with self.subTest(file=name):
+                if os.path.basename(name).startswith('owner'):
+                    self.assertTrue(all(c.startswith('/api/owner/') for c in calls), calls)
+                    self.assertEqual(len(calls), code.count('stayOn401: true'))
+                else:
+                    self.assertFalse(any(c.startswith('/api/owner/') for c in calls), calls)
+        # The report preview is the email's text in a <pre>, through textContent; the HTML version never reaches the page.
+        reports = self.code_only(read('js/app/owner-reports.js'))
+        self.assertIn('text.textContent = shown.text;', reports)
+        self.assertIn('<pre class="owner__pre" tabindex="0" data-or-preview-text></pre>', page)
+        for name, src in self.app_sources():
+            if os.path.basename(name).startswith('owner'):
+                with self.subTest(file=name):
+                    self.assertNotRegex(self.code_only(src), r'\.html\b(?!\')')
+        # The menu: account.js mounts the owner's only on the owner page, from owner.html's own templates.
+        account = self.code_only(read('js/app/account.js'))
+        self.assertIn("""if (!doc.querySelector('[data-app="owner"]')) return false;""", account)
+        self.assertIn('mountOwnerMenu(document, me, signOut)', self.code_only(read('js/app/owner.js')))
+        # The dashboard's owner-view banner: static copy, shown only when /api/auth/me says ownerView, with the way back.
+        dash = read('dashboard.html')
+        self.assertIn('<p class="dash__banner dash__banner--owner" data-app-owner-view hidden>Viewing as <strong data-app-owner-view-email></strong> (owner view). Nothing here can be changed. <a href="/owner">Back to the owner area</a></p>', dash)
+        views = self.code_only(read('js/app/views.js'))
+        self.assertIn('if (res.ok && res.data && res.data.ownerView === true) {', views)
+        self.assertIn("$('[data-app-owner-view-email]').textContent = res.data.email;", views)
 
 
 class Research(unittest.TestCase):

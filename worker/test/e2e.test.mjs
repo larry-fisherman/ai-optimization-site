@@ -33,7 +33,7 @@ const env = {
   ADMIN_API_TOKEN: 'fake-admin-token',
   TRACKING_ENABLED: 'true',
   DAILY_CHECK_CAP: '60',
-  COST_CAP_USD_STARTER: '30', COST_CAP_USD_GROWTH: '80', COST_CAP_USD_PRO: '180',
+  COST_CAP_USD_STARTER: '30', COST_CAP_USD_GROWTH: '80', COST_CAP_USD_PRO: '230',
   DAILY_SPEND_CAP_USD: '3',
   RAW_RETENTION_DAYS: '90', ROLLUP_RETENTION_DAYS: '730', CANCELLED_RETENTION_DAYS: '30',
   OWNER_NOTIFY_EMAIL: 'owner@legible.test', RESEND_API_KEY: 'fake-resend-key',
@@ -390,7 +390,7 @@ async function visit(path, init) {
 }
 const linkToken = mail => mail.text.match(/^https:\/\/site\.test\/login#t=([A-Za-z0-9_-]{43})$/m)[1];
 
-test('sign-in: request a link, verify it once, read the account, sign out', async () => {
+test('sign-in: request a link, sign in from it (again within its 15 minutes), read the account, sign out', async () => {
   clock.now = at('2026-11-23', 9);
   const mailsBefore = net.mail.length;
 
@@ -403,7 +403,7 @@ test('sign-in: request a link, verify it once, read the account, sign out', asyn
   const mail = net.mail[net.mail.length - 1];
   assert.deepEqual(mail.to, [SEED.email]);
   assert.equal(mail.subject, 'Your Legible sign-in link');
-  assert.ok(mail.text.includes('The link works once and expires in 15 minutes.'));
+  assert.ok(mail.text.includes('The link expires in 15 minutes.'));
   assert.ok(mail.text.includes('If you didn’t ask for this, you can ignore it.'));
   assert.ok(mail.text.includes('You’ll stay signed in there for 30 days'));
   const token = linkToken(mail);
@@ -440,10 +440,20 @@ test('sign-in: request a link, verify it once, read the account, sign out', asyn
   assert.equal(res.headers.get('cache-control'), 'no-store');
   assert.equal(res.headers.get('Access-Control-Allow-Origin'), null);
 
-  // The same link a second time fails.
+  // The same link again within its 15 minutes (a mail scanner opened it first, say): a second, separate session.
+  // The login page posts the token on load, so each opening is one verify.
+  clock.now += 60 * 1000;
   res = await visit('/api/auth/verify', { method: 'POST', body: { token } });
-  assert.equal(res.status, 400);
-  assert.equal((await res.json()).error, 'invalid_link');
+  assert.equal(res.status, 200);
+  const cookie2 = res.headers.get('Set-Cookie').split(';')[0];
+  assert.notEqual(cookie2, cookie);
+  assert.equal(await n('SELECT COUNT(*) AS n FROM sessions'), 2);
+  assert.equal((await visit('/api/auth/me', { cookie: cookie2 })).status, 200);
+  assert.deepEqual(await all('SELECT used_at FROM login_tokens'), [{ used_at: at('2026-11-23', 9) + 60 * 1000 }], 'the first use');
+  // Signing out of the second session leaves the first one signed in.
+  assert.equal((await visit('/api/auth/logout', { method: 'POST', cookie: cookie2 })).status, 200);
+  assert.equal((await visit('/api/auth/me', { cookie: cookie2 })).status, 401);
+  assert.equal((await visit('/api/auth/me', { cookie })).status, 200);
   assert.equal(await n('SELECT COUNT(*) AS n FROM sessions'), 1);
 
   // A second link, left for 15 minutes, has expired.
@@ -585,7 +595,9 @@ test('Stripe to dashboard: checkout creates the account, the welcome link signs 
   assert.deepEqual(over.body.daily.map(d => d.engine), ['anthropic', 'openai', 'perplexity', 'gemini']);
   assert.deepEqual(over.body.totals.map(t => [t.engine, t.categoryChecks, t.brandChecks]), [['anthropic', 4, 1], ['openai', 4, 1], ['perplexity', 4, 1], ['gemini', 4, 1]]);
   assert.deepEqual(over.body.totals.find(t => t.engine === 'perplexity').named, 4);
-  assert.ok(over.body.otherNames.some(o => o.name === 'Quayside Tax Help' && o.tracked));
+  // No SEARCH_DAYS yet, so a plain run: its names are in the built-in knowledge list, and the search list is empty.
+  assert.ok(over.body.otherNames.plain.some(o => o.name === 'Quayside Tax Help' && o.tracked));
+  assert.deepEqual(over.body.otherNames.search, []);
   assert.ok(over.body.lastCheckAt.startsWith('2026-12-27T06:'));
   assert.equal(over.body.limits.promptsUsed, 5);
   const prompts = await read('/api/dashboard/prompts?from=2026-12-27&to=2026-12-27', cookie);
@@ -895,5 +907,105 @@ test('search days: with SEARCH_DAYS "1,5" a Monday asks Claude, ChatGPT and Gemi
     assert.ok(digest.text.includes(`Web search spend: Claude ${spend(5 * SEARCH_COST.anthropic)}, ChatGPT (via API) ${spend(5 * SEARCH_COST.openai)}, Gemini ${spend(5 * SEARCH_COST.gemini)} (part of the spend above)`), digest.text);
   } finally {
     env.SEARCH_DAYS = undefined;
+  }
+});
+
+// --- The owner area (Phase 10D), through the same router ---
+
+test('owner area: sign in from the emailed link, the accounts list, an account, a setup change, view as the customer, the dashboard read, a report preview', async () => {
+  clock.now = at('2027-02-10', 9);
+  env.OWNER_EMAILS = 'Boss@Legible.test';
+  try {
+    // A link for the owner's address (any case); a customer's address gets the same answer and no owner link.
+    const before = net.mail.length;
+    let res = await visit('/api/owner/auth/request', { method: 'POST', body: { email: 'boss@LEGIBLE.test', turnstileToken: 'ok' } });
+    const known = { status: res.status, body: await res.text(), headers: [...res.headers.entries()].sort() };
+    res = await visit('/api/owner/auth/request', { method: 'POST', body: { email: SEED.email, turnstileToken: 'ok' } });
+    assert.deepEqual({ status: res.status, body: await res.text(), headers: [...res.headers.entries()].sort() }, known);
+    assert.equal(net.mail.length, before + 1);
+    const mail = net.mail[net.mail.length - 1];
+    assert.deepEqual([mail.to, mail.subject], [['boss@legible.test'], 'Your Legible owner sign-in link']);
+    const token = mail.text.match(/^https:\/\/site\.test\/owner#t=([A-Za-z0-9_-]{43})$/m)[1];
+
+    // The owner page posts it on load: an owner cookie, which reads nothing as a customer.
+    clock.now += 60 * 1000;
+    res = await visit('/api/owner/auth/verify', { method: 'POST', body: { token } });
+    assert.equal(res.status, 200);
+    const owner = res.headers.get('Set-Cookie').split(';')[0];
+    assert.ok(owner.startsWith('__Host-legible_owner='));
+    assert.equal((await visit('/api/auth/me', { cookie: owner })).status, 401);
+    assert.deepEqual(await (await visit('/api/owner/me', { cookie: owner })).json(), { email: 'boss@legible.test' });
+
+    // Accounts: the seed account with its Starter limits, January's report sent, December's too.
+    res = await visit('/api/owner/accounts', { cookie: owner });
+    const list = await res.json();
+    const seed = list.accounts.find(a => a.email === SEED.email);
+    assert.deepEqual([seed.id, seed.tier, seed.status, seed.setup, seed.promptsUsed, seed.promptsAllowed], [1, 'starter', 'active', true, 5, 50]);
+    assert.deepEqual(seed.latestReport, { month: '2027-01', status: 'sent' });
+    assert.equal(seed.lastCheckAt, new Date(await n("SELECT MAX(created_at) AS n FROM checks WHERE account_id = 1 AND run_date = '2027-02-09'")).toISOString(), 'the last check, on 9 February');
+    assert.equal(typeof seed.spendUsd, 'number');
+    assert.ok(seed.spendUsd > 0, 'February’s search and plain checks cost something');
+
+    // The account: its setup, the week's checks, its reports.
+    res = await visit('/api/owner/account?id=1', { cookie: owner });
+    const account = await res.json();
+    assert.equal(account.brands[0].name, 'Sample Ledger Co.');
+    assert.deepEqual([account.checks.from, account.checks.to], ['2027-02-04', '2027-02-10']);
+    const counted = mode => account.checks.rows.filter(r => r.mode === mode).reduce((t, r) => t + r.n, 0);
+    assert.deepEqual([counted('search'), counted('plain')], [15, 15], 'Monday searched, Tuesday plain');
+    assert.deepEqual(account.reports.map(r => [r.month, r.status]), [['2027-01', 'sent'], ['2026-12', 'sent']]);
+
+    // A setup change through the owner area: one competitor more; the token API sees the same.
+    const brand = account.brands[0];
+    const body = {
+      accountId: 1,
+      brands: [{
+        name: brand.name, domain: brand.domain, aliases: brand.aliases,
+        prompts: brand.prompts.map(p => ({ kind: p.kind, text: p.text })),
+        competitors: [...brand.competitors.map(c => ({ name: c.name, aliases: c.aliases })), { name: 'Harbour Lane Accounts', aliases: [] }],
+      }],
+    };
+    assert.equal((await visit('/api/owner/account/setup', { method: 'POST', body, cookie: owner, origin: 'https://evil.test' })).status, 403);
+    res = await visit('/api/owner/account/setup', { method: 'POST', body, cookie: owner });
+    assert.equal(res.status, 200);
+    const shown = await (await admin('/api/admin/account', { accountId: 1 })).json();
+    assert.deepEqual(shown.brands[0].competitors.map(c => c.name), [...brand.competitors.map(c => c.name), 'Harbour Lane Accounts']);
+    assert.deepEqual(shown.brands[0].prompts.map(p => p.id), brand.prompts.map(p => p.id), 'the prompts keep their ids and history');
+
+    // View as the customer: a customer cookie for an hour, the banner flag, and the customer's own dashboard.
+    res = await visit('/api/owner/view-as', { method: 'POST', body: { accountId: 1 }, cookie: owner });
+    assert.equal(res.status, 200);
+    // The browser carries both cookies; the view counts only beside a live owner session.
+    const view = `${res.headers.get('Set-Cookie').split(';')[0]}; ${owner}`;
+    assert.match(res.headers.get('Set-Cookie'), /Max-Age=3600;/);
+    assert.deepEqual(await (await visit('/api/auth/me', { cookie: view })).json(), { email: SEED.email, tier: 'starter', status: 'active', setup: true, ownerView: true });
+    res = await visit('/api/dashboard/overview?range=7d', { cookie: view });
+    assert.equal(res.status, 200);
+    assert.deepEqual((await res.json()).brands.map(b => b.name), ['Sample Ledger Co.']);
+    assert.deepEqual((await (await visit('/api/dashboard/reports', { cookie: view })).json()).reports.map(r => r.month), ['2027-01', '2026-12']);
+    clock.now += 60 * 60 * 1000;
+    assert.equal((await visit('/api/auth/me', { cookie: view })).status, 401, 'an hour later the view has ended');
+    assert.equal((await visit('/api/owner/me', { cookie: owner })).status, 200, 'the owner is still signed in');
+
+    // Reports: the list across accounts and a preview of a sent one, exactly as sent.
+    res = await visit('/api/owner/reports', { cookie: owner });
+    const reports = (await res.json()).reports;
+    const january = reports.find(r => r.month === '2027-01');
+    assert.equal(january.status, 'sent');
+    res = await visit(`/api/owner/report?id=${january.id}`, { cookie: owner });
+    const preview = await res.json();
+    const sent = net.mail.find(m => m.subject === preview.subject && m.to[0] === SEED.email);
+    assert.equal(preview.text, sent.text);
+
+    // Signing out of the owner area, with a fresh view open: the view ends with it.
+    res = await visit('/api/owner/view-as', { method: 'POST', body: { accountId: 1 }, cookie: owner });
+    const view2 = `${res.headers.get('Set-Cookie').split(';')[0]}; ${owner}`;
+    assert.equal((await visit('/api/auth/me', { cookie: view2 })).status, 200);
+    assert.equal((await visit('/api/owner/auth/logout', { method: 'POST', cookie: view2 })).status, 200);
+    assert.equal((await visit('/api/owner/accounts', { cookie: owner })).status, 401);
+    assert.equal((await visit('/api/auth/me', { cookie: view2 })).status, 401);
+    assert.equal(await n('SELECT COUNT(*) AS n FROM sessions WHERE viewed_by_owner = 1 AND expires_at > ?', clock.now), 0);
+  } finally {
+    env.OWNER_EMAILS = undefined;
   }
 });

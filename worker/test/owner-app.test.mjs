@@ -1,0 +1,174 @@
+// The owner area's pure helpers (js/app/owner-data.js), run under Node with no DOM: sorting and filtering the
+// accounts table, the setup form's model, checks and body, the Worker's errors in words, the recent checks table,
+// the notes body, the send confirm step and the digest rows. The DOM wiring (owner.js, owner-accounts.js,
+// owner-reports.js) needs a browser; see README, Owner area.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  formatUsd, formatWhen, monthName, statusLabel, isRunning, latestReportText, usedOf, planName,
+  sortAccounts, nextSort, filterAccounts, SORT_KEYS,
+  setupModel, setupBody, setupProblems, promptCount, domainOf, splitAliases, emptyBrand, saveErrorText,
+  checkTable, checkCountText, notesBody, linesOf, recentMonths, sendStep, canSend, digestRows, digestDays,
+} from '../../js/app/owner-data.js';
+
+const ACCOUNTS = [
+  { id: 1, email: 'b@brand.test', tier: 'pro', status: 'canceled', lastCheckAt: '2026-11-18T06:00:00.000Z', spendUsd: 12.5 },
+  { id: 2, email: 'A@brand.test', tier: 'starter', status: 'active', lastCheckAt: null, spendUsd: 0 },
+  { id: 3, email: 'c@other.test', tier: 'growth', status: 'past_due', lastCheckAt: '2026-11-19T06:00:00.000Z', spendUsd: 3 },
+];
+
+test('owner: money, times, months, statuses and counts as text', () => {
+  assert.deepEqual([formatUsd(0), formatUsd(0.004), formatUsd(0.25), formatUsd(12.3), formatUsd('x')], ['$0.00', '<$0.01', '$0.25', '$12.30', '$0.00']);
+  assert.equal(formatWhen('2026-11-19T06:05:00.000Z'), '19 Nov 2026, 06:05 UTC');
+  assert.equal(formatWhen(null), 'Never');
+  assert.equal(formatWhen('nonsense'), 'Never');
+  assert.deepEqual([monthName('2026-11'), monthName('2026-13'), monthName(undefined)], ['November 2026', '2026-13', '']);
+  assert.deepEqual([statusLabel('past_due'), statusLabel('canceled'), statusLabel('new_one')], ['Past due', 'Cancelled', 'new_one']);
+  assert.deepEqual(['active', 'trialing', 'past_due', 'canceled', 'unpaid'].map(isRunning), [true, true, true, false, false]);
+  assert.equal(latestReportText({ month: '2026-10', status: 'draft' }), 'Draft, October 2026');
+  assert.equal(latestReportText(null), 'None');
+  assert.deepEqual([usedOf(12, 50), usedOf(3, null)], ['12 of 50', '3']);
+  assert.deepEqual([planName('pro'), planName('enterprise'), planName(undefined)], ['Pro', 'Enterprise', '']);
+});
+
+test('owner: the accounts table sorts by plan, status, last check and spend, and a second click reverses', () => {
+  const ids = (key, dir) => sortAccounts(ACCOUNTS, key, dir).map(a => a.id);
+  assert.deepEqual(ids('plan', 'ascending'), [2, 3, 1]);
+  assert.deepEqual(ids('plan', 'descending'), [1, 3, 2]);
+  assert.deepEqual(ids('status', 'ascending'), [2, 3, 1], 'running statuses first');
+  assert.deepEqual(ids('lastCheck', 'ascending'), [2, 1, 3], 'never checked first');
+  assert.deepEqual(ids('lastCheck', 'descending'), [3, 1, 2]);
+  assert.deepEqual(ids('spend', 'descending'), [1, 3, 2]);
+  assert.deepEqual(ids('email', 'ascending'), [2, 1, 3], 'any case');
+  assert.deepEqual(ids('nope'), [2, 1, 3], 'an unknown key sorts by address');
+  assert.deepEqual(ACCOUNTS.map(a => a.id), [1, 2, 3], 'a copy: the list itself is not reordered');
+  assert.deepEqual(SORT_KEYS, ['email', 'plan', 'status', 'lastCheck', 'spend']);
+  let s = nextSort(null, 'spend');
+  assert.deepEqual(s, { key: 'spend', dir: 'ascending' });
+  s = nextSort(s, 'spend');
+  assert.deepEqual(s, { key: 'spend', dir: 'descending' });
+  assert.deepEqual(nextSort(s, 'plan'), { key: 'plan', dir: 'ascending' });
+});
+
+test('owner: the filter matches every word typed against address, plan, status and id', () => {
+  const ids = text => filterAccounts(ACCOUNTS, text).map(a => a.id);
+  assert.deepEqual(ids(''), [1, 2, 3]);
+  assert.deepEqual(ids('  '), [1, 2, 3]);
+  assert.deepEqual(ids('brand.test'), [1, 2]);
+  assert.deepEqual(ids('a@BRAND'), [2]);
+  assert.deepEqual(ids('pro'), [1]);
+  assert.deepEqual(ids('past due'), [3], 'the status in words');
+  assert.deepEqual(ids('cancelled brand'), [1]);
+  assert.deepEqual(ids('#3'), [3]);
+  assert.deepEqual(ids('nothing'), []);
+});
+
+const ACCOUNT = {
+  brands: [{
+    id: 1, name: 'Sample Ledger Co.', domain: 'sampleledger.example', aliases: ['Sample Ledger', 'SLC Books'],
+    prompts: [{ id: 5, kind: 'category', text: 'Which bookkeepers?' }, { id: 6, kind: 'brand', text: 'What about Sample Ledger?' }],
+    competitors: [{ id: 9, name: 'Example Books', aliases: ['Ex Books'] }],
+  }],
+};
+const LIMITS = { prompts: 3, brands: 1, competitors: 1, engines: 3 };
+
+test('owner: the setup form’s model round-trips into the body the token API takes', () => {
+  const model = setupModel(ACCOUNT);
+  assert.deepEqual(model, [{
+    name: 'Sample Ledger Co.', domain: 'sampleledger.example', aliases: 'Sample Ledger, SLC Books',
+    prompts: [{ kind: 'category', text: 'Which bookkeepers?' }, { kind: 'brand', text: 'What about Sample Ledger?' }],
+    competitors: [{ name: 'Example Books', aliases: 'Ex Books' }],
+  }]);
+  assert.equal(promptCount(model), 2);
+  model[0].aliases = ' Sample Ledger ,, SLC Books ,';
+  model[0].prompts[0].text = '  Which bookkeepers?  ';
+  assert.deepEqual(setupBody(7, model), {
+    accountId: 7,
+    brands: [{
+      name: 'Sample Ledger Co.', domain: 'sampleledger.example', aliases: ['Sample Ledger', 'SLC Books'],
+      prompts: [{ kind: 'category', text: 'Which bookkeepers?' }, { kind: 'brand', text: 'What about Sample Ledger?' }],
+      competitors: [{ name: 'Example Books', aliases: ['Ex Books'] }],
+    }],
+  });
+  assert.deepEqual(setupBody(7, [], true), { accountId: 7, brands: [], confirmEmpty: true });
+  assert.deepEqual(setupModel(null), []);
+  assert.deepEqual(splitAliases(' a , ,b '), ['a', 'b']);
+  assert.deepEqual([domainOf('https://www.Brand.com/about'), domainOf('brand'), domainOf('a.b'), domainOf('x.example')], ['brand.com', null, null, 'x.example']);
+});
+
+test('owner: the setup form’s checks mirror the token API’s rules and the plan limits', () => {
+  assert.deepEqual(setupProblems(setupModel(ACCOUNT), LIMITS), []);
+  const model = setupModel(ACCOUNT);
+  model[0].prompts.push({ kind: 'category', text: 'Which bookkeepers?' }, { kind: 'category', text: '' });
+  model[0].competitors.push({ name: 'example books', aliases: 'ab' });
+  model.push({ ...emptyBrand(), name: 'Second', domain: 'sampleledger.example' });
+  const problems = setupProblems(model, LIMITS).map(p => `${p.where}: ${p.message}`);
+  assert.deepEqual(problems, [
+    'Brands: 2 brands; the plan allows 1.',
+    'Prompts: 4 prompts; the plan allows 3 across all brands.',
+    'Brand 1 (Sample Ledger Co.), prompt 3: The same prompt is listed twice.',
+    'Brand 1 (Sample Ledger Co.), prompt 4: The prompt must be 1 to 200 characters.',
+    'Brand 1 (Sample Ledger Co.): 2 competitors; the plan allows 1 per brand.',
+    'Brand 1 (Sample Ledger Co.), competitor 2: The same competitor is listed twice.',
+    'Brand 1 (Sample Ledger Co.), competitor 2: Other spellings: “ab” must be 3 to 80 characters.',
+    'Brand 2 (Second): Another brand already has the domain sampleledger.example.',
+  ]);
+  const bad = [{ ...emptyBrand(), domain: 'not a domain', prompts: [{ kind: 'other', text: 'x' }] }];
+  assert.deepEqual(setupProblems(bad, null).map(p => p.message), [
+    'The name must be 1 to 80 characters.', 'The domain must be a site address such as brand.com.', 'Choose what the prompt is about.',
+  ]);
+});
+
+test('owner: the Worker’s refusals in words, with where they are', () => {
+  assert.equal(saveErrorText({ error: 'over_limit', limit: 'prompts', allowed: 50, got: 51 }), 'Not saved: 51 prompts is over the plan’s 50.');
+  assert.equal(saveErrorText({ error: 'invalid_prompt_text', brand: 0, prompt: 2 }), 'Not saved: a prompt is empty or longer than 200 characters (brand 1, prompt 3).');
+  assert.equal(saveErrorText({ error: 'invalid_month' }), 'Not saved: the month must be this month or an earlier one.');
+  assert.equal(saveErrorText({ error: 'something_new' }), 'Not saved: the Worker said “something_new”.');
+  assert.equal(saveErrorText(null), 'Not saved: the Worker did not answer.');
+});
+
+test('owner: recent checks per engine and mode, the plan’s engines first; NULL mode is plain', () => {
+  const rows = [
+    { engine: 'openai', mode: 'plain', status: 'ok', n: 10 },
+    { engine: 'anthropic', mode: 'search', status: 'ok', n: 4 },
+    { engine: 'anthropic', mode: 'search', status: 'failed', n: 1 },
+    { engine: 'anthropic', mode: null, status: 'skipped', n: 2 },
+    { engine: 'retired', mode: 'plain', status: 'ok', n: 1 },
+  ];
+  const labels = [{ id: 'anthropic', label: 'Claude' }, { id: 'openai', label: 'ChatGPT (via API)' }, { id: 'gemini', label: 'Gemini' }];
+  const t = checkTable(rows, ['anthropic', 'openai', 'gemini'], labels);
+  assert.deepEqual(t.map(r => r.label), ['Claude', 'ChatGPT (via API)', 'Gemini', 'retired']);
+  assert.deepEqual(t[0].search, { ok: 4, failed: 1, skipped: 0 });
+  assert.deepEqual(t[0].plain, { ok: 0, failed: 0, skipped: 2 });
+  assert.deepEqual(t[2].plain, { ok: 0, failed: 0, skipped: 0 });
+  assert.equal(checkCountText(t[0].search), '4 ok · 1 failed · 0 skipped');
+});
+
+test('owner: the notes body: one item per line, a review only with a verdict and text', () => {
+  assert.deepEqual(linesOf(' a \n\n b\n'), ['a', 'b']);
+  assert.deepEqual(notesBody(3, '2026-11', 'One.\n\nTwo.', 'First.', [
+    { engine: 'anthropic', status: 'correct', text: ' Right. ' },
+    { engine: 'openai', status: '', text: 'ignored' },
+    { engine: 'gemini', status: 'outdated', text: '  ' },
+  ]), { brandId: 3, month: '2026-11', readability: ['One.', 'Two.'], recommendations: ['First.'], descriptions: [{ engine: 'anthropic', status: 'correct', text: 'Right.' }] });
+  assert.deepEqual(recentMonths(Date.UTC(2026, 1, 10), 4), ['2026-02', '2026-01', '2025-12', '2025-11']);
+});
+
+test('owner: Send asks first; cancel or anything else puts it back; only drafts can be sent', () => {
+  assert.equal(sendStep('idle', 'press'), 'confirm');
+  assert.equal(sendStep('confirm', 'press'), 'send');
+  assert.equal(sendStep('confirm', 'cancel'), 'idle');
+  assert.equal(sendStep('confirm', 'reset'), 'idle');
+  assert.deepEqual(['draft', 'sending', 'sent', 'failed'].map(status => canSend({ status })), [true, true, false, false]);
+  assert.equal(canSend(null), false);
+});
+
+test('owner: the digest lines as label and value rows, and the two days offered', () => {
+  assert.deepEqual(digestRows(['Daily checks for 2026-11-19 (UTC)', 'Checks: 15 (ok 15, failed 0, skipped 0)', 'That is above 7000 operations in a day: it is time to move to Workers Paid.', 'No colon here']), [
+    { label: 'Checks', value: '15 (ok 15, failed 0, skipped 0)' },
+    { label: 'That is above 7000 operations in a day', value: 'it is time to move to Workers Paid.' },
+    { label: '', value: 'No colon here' },
+  ]);
+  assert.deepEqual(digestRows([]), []);
+  assert.deepEqual(digestDays(Date.UTC(2026, 10, 1, 2)), ['2026-11-01', '2026-10-31']);
+});

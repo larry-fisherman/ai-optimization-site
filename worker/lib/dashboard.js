@@ -229,13 +229,16 @@ export async function handleOverview(request, env, ctx, account, deps = {}) {
 
 // --- GET /api/dashboard/prompts ---
 
-// Without `prompt`: one row per active prompt of the brand and engine of the plan, for the window, counted in
-// SQL from `checks` (on its brand_id, run_date index). D1 calls: the session lookup, the account's brands, one
-// batch for the brand's prompts and the counts. 3 at most. Each row has the all-mode counts and, beside them,
+// Without `prompt`: one row per prompt of the brand and engine of the plan, for the window, counted in SQL from
+// `checks` (on its brand_id, run_date index). The prompts are the brand's active ones, then (Phase 11A) the ones
+// switched off (removed by the customer or the owner) that have checks in the raw window, each with `active`; their
+// rows come from the same grouped count, which is not filtered by `active`. D1 calls: the session lookup, the
+// account's brands, one batch for the brand's prompts and the counts. 3 at most. Each row has the all-mode counts and, beside them,
 // `search` { checked, positive, cited, failed, skipped, latest } and `plain` { checked, positive, failed, skipped,
 // latest }. The page shows only the two kinds apart; the all-mode counts stay for other readers.
 // With `prompt=<id>&day=<YYYY-MM-DD>`: that day's answers and other names, one entry per engine of the plan, each
-// with its `mode` ('search', 'plain', or null for a row from before 0008 or no row) and `citations`.
+// with its `mode` ('search', 'plain', or null for a row from before 0008 or no row) and `citations`. The prompt may
+// be a removed one (inactive) of an active brand of the account, so its past answers stay readable.
 // D1 calls: the session lookup and one batch. 2.
 export async function handlePrompts(request, env, ctx, account, deps = {}) {
   const now = deps.now || Date.now();
@@ -257,8 +260,13 @@ export async function handlePrompts(request, env, ctx, account, deps = {}) {
 
     // latest: the latest day with an ok answer and its result, as 'YYYY-MM-DD' plus '1' or '0', so one MAX finds both.
     // The same per mode: search (mode 'search') and plain (mode 'plain', or NULL on rows from before 0008).
+    const inEngines = engineIds.length ? marks(engineIds) : "''";
     const [p, c] = await db.batch([
-      db.prepare('SELECT id, kind, text FROM prompts WHERE brand_id = ? AND account_id = ? AND active = 1 ORDER BY id').bind(brand.id, account.id),
+      // The active prompts, then the removed ones with a check in the raw window (on checks' (prompt_id, engine,
+      // run_date) unique index).
+      db.prepare(`SELECT p.id, p.kind, p.text, p.active FROM prompts p WHERE p.brand_id = ? AND p.account_id = ?
+          AND (p.active = 1 OR EXISTS (SELECT 1 FROM checks c WHERE c.prompt_id = p.id AND c.engine IN (${inEngines}) AND c.run_date >= ? AND c.run_date <= ?))
+        ORDER BY p.active DESC, p.id`).bind(brand.id, account.id, ...engineIds, w.from, w.to),
       db.prepare(`SELECT prompt_id, engine,
           SUM(status = 'ok') AS checked,
           SUM(status = 'ok' AND COALESCE(named, recognised, 0) = 1) AS positive,
@@ -277,7 +285,7 @@ export async function handlePrompts(request, env, ctx, account, deps = {}) {
           SUM(status = 'ok' AND COALESCE(mode, 'plain') = 'plain' AND COALESCE(named, recognised, 0) = 1) AS p_positive,
           MAX(CASE WHEN status = 'ok' AND COALESCE(mode, 'plain') = 'plain' THEN run_date || COALESCE(named, recognised, 0) END) AS p_latest
         FROM checks WHERE brand_id = ? AND account_id = ? AND run_date >= ? AND run_date <= ?
-          AND engine IN (${engineIds.length ? marks(engineIds) : "''"})
+          AND engine IN (${inEngines})
         GROUP BY prompt_id, engine`).bind(brand.id, account.id, w.from, w.to, ...engineIds),
     ]);
     const counted = new Map(c.results.map(r => [`${r.prompt_id}:${r.engine}`, r]));
@@ -300,7 +308,7 @@ export async function handlePrompts(request, env, ctx, account, deps = {}) {
         });
       }
     }
-    return jsonResponse({ ...base, prompts: p.results.map(x => ({ id: x.id, kind: x.kind, text: x.text })), rows }, 200);
+    return jsonResponse({ ...base, prompts: p.results.map(x => ({ id: x.id, kind: x.kind, text: x.text, active: x.active === 1 })), rows }, 200);
   } catch (e) {
     console.error('dashboard_prompts_failed', errorCode(e));
     return fail('server_error', 500);
@@ -332,7 +340,7 @@ async function promptDay(request, env, account, q) {
   const engines = planEngines(env, account);
   try {
     const [p, c, m] = await db.batch([
-      db.prepare('SELECT p.id, p.brand_id, p.kind, p.text FROM prompts p JOIN brands b ON b.id = p.brand_id WHERE p.id = ? AND p.account_id = ? AND b.account_id = ? AND p.active = 1 AND b.active = 1')
+      db.prepare('SELECT p.id, p.brand_id, p.kind, p.text FROM prompts p JOIN brands b ON b.id = p.brand_id WHERE p.id = ? AND p.account_id = ? AND b.account_id = ? AND b.active = 1')
         .bind(promptId, account.id, account.id),
       db.prepare('SELECT id, engine, status, error, answer, named, recognised, model, mode, citations_json FROM checks WHERE prompt_id = ? AND run_date = ? AND account_id = ?')
         .bind(promptId, day, account.id),

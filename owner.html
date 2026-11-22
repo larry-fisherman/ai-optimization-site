@@ -86,6 +86,17 @@
 
           <!-- Accounts: the table, or one account -->
           <section class="tabs__panel" id="opanel-accounts" role="tabpanel" aria-labelledby="otab-accounts" tabindex="-1">
+            <section class="card" aria-labelledby="owner-help-title" data-owner-help>
+              <div class="card__head">
+                <div>
+                  <h2 class="card__title" id="owner-help-title">Open help requests</h2>
+                  <p class="dash__note">Sent from the dashboard with “Get help from Legible”; each one was also emailed to you. Mark a request resolved once you have answered it.</p>
+                </div>
+              </div>
+              <p class="dash__state" role="status" aria-live="polite" data-owner-help-state></p>
+              <ul class="owner__list" data-owner-help-list></ul>
+            </section>
+
             <div class="card" data-owner-list>
               <div class="card__head">
                 <div>
@@ -96,6 +107,7 @@
                   <label for="owner-filter">Filter</label>
                   <input id="owner-filter" type="search" autocomplete="off" spellcheck="false" placeholder="Address, plan or status" data-owner-filter>
                 </div>
+                <label class="owner__check"><input type="checkbox" data-owner-help-only> Help requested only</label>
               </div>
               <p class="dash__state" role="status" aria-live="polite" data-owner-list-state></p>
               <div class="table-scroll" role="region" aria-label="Accounts, scrollable table" tabindex="0" data-owner-list-table hidden>
@@ -139,6 +151,13 @@
                   <dl class="owner__facts" data-oa-facts></dl>
                 </section>
 
+                <section class="card" aria-labelledby="oa-help-title">
+                  <h2 class="card__title" id="oa-help-title">Help requests</h2>
+                  <p class="dash__note" data-oa-help-note></p>
+                  <p class="audit-form__status" role="status" aria-live="polite" data-oa-help-state></p>
+                  <ul class="owner__list" data-oa-help></ul>
+                </section>
+
                 <section class="card" aria-labelledby="oa-checks-title">
                   <div class="card__head">
                     <div>
@@ -153,6 +172,13 @@
                       <tbody data-oa-checks></tbody>
                     </table>
                   </div>
+                </section>
+
+                <section class="card" aria-labelledby="oa-sites-title">
+                  <h2 class="card__title" id="oa-sites-title">Brand names and websites</h2>
+                  <p class="dash__note">Once a brand is set up, customers cannot change its name or website themselves. “Change website” and “Rename brand” keep the brand, with its results, notes and reports; checks from before keep their stored “cited” result. Changing the domain in the setup below instead starts a new brand with no history.</p>
+                  <p class="audit-form__status" role="status" aria-live="polite" data-oa-sites-state></p>
+                  <ul class="owner__list" data-oa-sites></ul>
                 </section>
 
                 <section class="card" aria-labelledby="oa-setup-title">

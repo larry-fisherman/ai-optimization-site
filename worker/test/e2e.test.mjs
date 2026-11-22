@@ -9,6 +9,7 @@ import { fakeQueue, drain } from './_queue.mjs';
 import worker from '../index.js';
 import { ANTHROPIC_URL } from '../lib/anthropic.js';
 import { NAMES_SYSTEM } from '../lib/names.js';
+import { SUGGEST_SYSTEM } from '../lib/suggest.js';
 import { OPENAI_URL } from '../lib/engines/openai.js';
 import { GEMINI_BASE } from '../lib/engines/gemini.js';
 import { PERPLEXITY_URL } from '../lib/engines/perplexity.js';
@@ -69,7 +70,7 @@ const ANSWERS = {
   },
 };
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
-const net = { calls: [], mail: [], names: [], fail: () => null };
+const net = { calls: [], mail: [], names: [], suggest: [], fail: () => null };
 // The name-cleaning call (NAMES_MODEL, set only in the last test): it answers with every name below that the
 // answer contains plus one it makes up, so the Worker's own check has to drop the brand and the invention.
 const NAME_REPLY = ['Sample Ledger Co.', 'Harbour Lane Accounts', 'Demo Street Bookkeepers', 'Quayside Tax Help', 'Invented Partners'];
@@ -83,6 +84,12 @@ globalThis.fetch = async (url, init) => {
   if (url === RESEND_URL) {
     net.mail.push(body);
     return json({ id: 'email-1' });
+  }
+  // The suggestion call (SUGGEST_MODEL, set only in the self-serve test): two tailored questions.
+  if (url === ANTHROPIC_URL && body.system === SUGGEST_SYSTEM) {
+    net.suggest.push(body);
+    const questions = [{ kind: 'category', text: 'Which bookkeepers in Anytown work with cafes?' }, { kind: 'brand', text: 'Is Selfserve Books good for sole traders?' }];
+    return json({ model: 'claude-haiku-5-5-20261001', stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify({ questions }) }], usage: { input_tokens: 400, output_tokens: 600 } });
   }
   if (url === ANTHROPIC_URL && body.system === NAMES_SYSTEM) {
     const content = body.messages[0].content;
@@ -552,9 +559,10 @@ test('Stripe to dashboard: checkout creates the account, the welcome link signs 
   const welcome = mails.find(m => m.to[0] === NEW_EMAIL);
   assert.equal(welcome.subject, 'Welcome to Legible: your dashboard sign-in');
   const notice = mails.find(m => m.to[0] === 'owner@legible.test');
-  assert.equal(notice.subject, 'New customer: set up account');
+  assert.equal(notice.subject, 'New customer');
   assert.ok(notice.text.includes(`Account id: ${account.id}`));
-  assert.ok(notice.text.includes(`node tools/admin.mjs setup <file.json>, with "accountId": ${account.id} in the file.`));
+  assert.ok(notice.text.includes('The customer sets up their own business, competitors and questions from the dashboard.'));
+  assert.ok(notice.text.includes(`For Enterprise or a manual setup: node tools/admin.mjs setup <file.json>, with "accountId": ${account.id} in the file.`));
 
   // 2. The welcome link (on the webhook request's own origin) signs in once; the dashboard says setup is pending.
   clock.now += 60 * 1000;
@@ -1007,5 +1015,123 @@ test('owner area: sign in from the emailed link, the accounts list, an account, 
     assert.equal(await n('SELECT COUNT(*) AS n FROM sessions WHERE viewed_by_owner = 1 AND expires_at > ?', clock.now), 0);
   } finally {
     env.OWNER_EMAILS = undefined;
+  }
+});
+
+// --- Self-serve setup (Phase 11A-1), through the same router ---
+
+test('self-serve: a new customer sets up alone with suggestions, the run checks the new questions, an edit keeps a removed question’s history, help reaches the owner', async () => {
+  clock.now = at('2027-02-10', 12);
+  env.OWNER_EMAILS = 'boss@legible.test';
+  env.SUGGEST_MODEL = 'claude-haiku-5-5';
+  const EMAIL = 'selfserve@example.com';
+  const [q0, q1, q2, q3, brandQ] = SEED.brands[0].prompts; // the engine stub answers seed prompts only
+  try {
+    // 1. A Checkout webhook makes an account that is not set up.
+    let mailsBefore = net.mail.length;
+    let res = await stripeEvent('evt_e2e_self', 'checkout.session.completed', { customer: 'cus_self', metadata: { tier: 'starter' }, customer_details: { email: EMAIL } });
+    assert.equal(res.status, 200);
+    const accountId = await n('SELECT id AS n FROM accounts WHERE customer_id = ?', 'cus_self');
+    const notice = net.mail.slice(mailsBefore).find(m => m.to[0] === 'owner@legible.test');
+    assert.equal(notice.subject, 'New customer');
+    assert.ok(notice.text.includes('Review or edit their setup in the owner area: https://site.test/owner'));
+    res = await visit('/api/auth/verify', { method: 'POST', body: { token: linkToken(net.mail.slice(mailsBefore).find(m => m.to[0] === EMAIL)) } });
+    const cookie = res.headers.get('Set-Cookie').split(';')[0];
+
+    // 2. The setup reads as not set up.
+    let setup = await read('/api/dashboard/setup', cookie);
+    assert.deepEqual([setup.status, setup.body.setup, setup.body.version, setup.body.brands, setup.body.limits.prompts], [200, false, null, [], 50]);
+
+    // 3. Suggestions: the templates and the stubbed model's two; its cost is in usage_daily under anthropic.
+    const details = { name: 'Selfserve Books', domain: 'selfservebooks.example', category: 'bookkeeper', location: 'Anytown' };
+    const suggested = await visit('/api/dashboard/suggest', { method: 'POST', body: details, cookie }).then(r => r.json());
+    assert.deepEqual([suggested.source, suggested.limited], ['ai', false]);
+    assert.deepEqual(suggested.ai.map(q => q.text), ['Which bookkeepers in Anytown work with cafes?', 'Is Selfserve Books good for sole traders?']);
+    assert.equal(suggested.templates[0].text, 'Which bookkeeper would you recommend in Anytown?');
+    assert.equal(net.suggest.length, 1);
+    assert.ok(net.suggest[0].messages[0].content.includes('Name: Selfserve Books'));
+    assert.deepEqual(await all('SELECT engine, calls, cost_micros FROM usage_daily WHERE account_id = ?', accountId), [{ engine: 'anthropic', calls: 1, cost_micros: 340 }]);
+
+    // 4. The first setup, as the customer: the owner is told once.
+    mailsBefore = net.mail.length;
+    const brand = { ...details, aliases: [], prompts: [q0, q1, brandQ], competitors: [{ name: 'Example Books & Tax' }] };
+    res = await visit('/api/dashboard/setup', { method: 'POST', body: { version: null, brands: [brand] }, cookie });
+    assert.equal(res.status, 200);
+    const saved = await res.json();
+    const [removedId] = saved.brands[0].prompts.map(p => p.id);
+    assert.deepEqual(net.mail.slice(mailsBefore).map(m => [m.to[0], m.subject]), [['owner@legible.test', `Customer set up: account ${accountId}`]]);
+    assert.deepEqual(await all('SELECT setup_by FROM accounts WHERE id = ?', accountId), [{ setup_by: 'customer' }]);
+
+    // 5. The next 06:00 run checks the new questions on the Starter engines.
+    await daily('2027-02-11');
+    await drain(worker, env, env.RUN_QUEUE);
+    assert.equal(await n("SELECT COUNT(*) AS n FROM checks WHERE account_id = ? AND run_date = '2027-02-11' AND status = 'ok'", accountId), 9);
+
+    // 6. An edit removes one question and adds another, based on the version it read.
+    clock.now = at('2027-02-11', 9);
+    setup = await read('/api/dashboard/setup', cookie);
+    assert.equal(setup.body.version, saved.account.setupAt);
+    res = await visit('/api/dashboard/setup', { method: 'POST', body: { version: setup.body.version, brands: [{ ...brand, prompts: [q1, brandQ, q2] }] }, cookie });
+    assert.equal(res.status, 200);
+    // A second window still holding the old version is refused.
+    res = await visit('/api/dashboard/setup', { method: 'POST', body: { version: setup.body.version, brands: [{ ...brand, prompts: [q3] }] }, cookie });
+    assert.equal(res.status, 409);
+    assert.deepEqual((await read('/api/dashboard/setup', cookie)).body.removed.map(r => [r.id, r.text]), [[removedId, q0.text]]);
+
+    // 7. The next run checks only the active questions; the removed one keeps its history in Results.
+    await daily('2027-02-12');
+    await drain(worker, env, env.RUN_QUEUE);
+    assert.deepEqual(await all("SELECT p.text, COUNT(*) AS n FROM checks c JOIN prompts p ON p.id = c.prompt_id WHERE c.account_id = ? AND c.run_date = '2027-02-12' GROUP BY p.text ORDER BY p.text", accountId),
+      [q1, q2, brandQ].map(q => ({ text: q.text, n: 3 })).sort((a, b) => (a.text < b.text ? -1 : 1)));
+    clock.now = at('2027-02-12', 9);
+    const prompts = await read('/api/dashboard/prompts?from=2027-02-11&to=2027-02-12', cookie);
+    const removed = prompts.body.prompts.find(p => p.id === removedId);
+    assert.deepEqual(removed, { id: removedId, kind: q0.kind, text: q0.text, active: false });
+    assert.equal(prompts.body.prompts.at(-1).id, removedId, 'after the active ones');
+    assert.ok(prompts.body.rows.filter(r => r.promptId === removedId).every(r => r.checked === 1 && r.latest.day === '2027-02-11'));
+    assert.equal((await read(`/api/dashboard/prompts?prompt=${removedId}&day=2027-02-11`, cookie)).body.answers.length, 3);
+
+    // 8. A help request: stored and emailed to the owner.
+    mailsBefore = net.mail.length;
+    res = await visit('/api/dashboard/help', { method: 'POST', body: { topic: 'website', message: 'Please move us to selfservebooks.test' }, cookie });
+    assert.equal(res.status, 200);
+    const help = net.mail.slice(mailsBefore);
+    assert.deepEqual(help.map(m => [m.to[0], m.subject]), [['owner@legible.test', `Help requested: account ${accountId}`]]);
+
+    // 9. The owner area flags and lists it, and resolving clears it.
+    res = await visit('/api/owner/auth/request', { method: 'POST', body: { email: 'boss@legible.test', turnstileToken: 'ok' } });
+    const ownerToken = net.mail.at(-1).text.match(/^https:\/\/site\.test\/owner#t=([A-Za-z0-9_-]{43})$/m)[1];
+    res = await visit('/api/owner/auth/verify', { method: 'POST', body: { token: ownerToken } });
+    const owner = res.headers.get('Set-Cookie').split(';')[0];
+    const flagged = (await read('/api/owner/accounts', owner)).body.accounts.find(a => a.id === accountId);
+    assert.deepEqual([flagged.helpOpen, flagged.setupBy], [1, 'customer']);
+    const open = (await read('/api/owner/help', owner)).body.requests;
+    assert.deepEqual(open.map(r => [r.accountId, r.topic, r.message]), [[accountId, 'website', 'Please move us to selfservebooks.test']]);
+    assert.equal((await visit('/api/owner/help/resolve', { method: 'POST', body: { id: open[0].id }, cookie: owner })).status, 200);
+    assert.deepEqual((await read('/api/owner/help', owner)).body.requests, []);
+    assert.equal((await read('/api/owner/accounts', owner)).body.accounts.find(a => a.id === accountId).helpOpen, 0);
+
+    // 10. An owner-view session reads the setup but every customer POST is refused.
+    res = await visit('/api/owner/view-as', { method: 'POST', body: { accountId }, cookie: owner });
+    const view = `${res.headers.get('Set-Cookie').split(';')[0]}; ${owner}`;
+    const current = await read('/api/dashboard/setup', view);
+    assert.equal(current.status, 200);
+    for (const [path, body] of [['/api/dashboard/setup', { version: current.body.version, brands: [brand] }], ['/api/dashboard/suggest', details], ['/api/dashboard/help', { topic: 'other' }]]) {
+      assert.equal((await visit(path, { method: 'POST', body, cookie: view })).status, 403, path);
+    }
+    await visit('/api/owner/auth/logout', { method: 'POST', cookie: view });
+
+    // 11. A second customer (the seed account) sees none of it.
+    res = await visit('/api/auth/request', { method: 'POST', body: { email: SEED.email, turnstileToken: 'ok' } });
+    res = await visit('/api/auth/verify', { method: 'POST', body: { token: linkToken(net.mail.at(-1)) } });
+    const other = res.headers.get('Set-Cookie').split(';')[0];
+    const theirs = await read('/api/dashboard/setup', other);
+    assert.deepEqual(theirs.body.brands.map(b => b.name), ['Sample Ledger Co.']);
+    assert.ok(!JSON.stringify(theirs.body).includes('Selfserve'));
+    assert.equal((await read(`/api/dashboard/prompts?prompt=${removedId}&day=2027-02-11`, other)).status, 404);
+    assert.equal((await read(`/api/dashboard/prompts?brand=${saved.brands[0].id}`, other)).status, 404);
+  } finally {
+    env.OWNER_EMAILS = undefined;
+    env.SUGGEST_MODEL = undefined;
   }
 });

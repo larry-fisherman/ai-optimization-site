@@ -119,13 +119,14 @@ export const readOwnerCookie = request => readCookie(request, OWNER_COOKIE);
 // session counts only while the same request also carries a live owner session (getOwnerSession: the owner cookie,
 // unexpired, its address still in OWNER_EMAILS), so owner sign-out or removal from OWNER_EMAILS ends the view at
 // once; without one it reads as no session. One D1 call when the request carries a cookie (two for a view session),
-// none otherwise.
+// none otherwise. The row carries every account column setupAccount needs (inactive_since included), so the
+// customer's own setup (self-serve.js) passes it as opts.account with no lookup of its own.
 export async function getSession(request, env, now = Date.now()) {
   if (!sessionSecret(env)) return null;
   const id = readSessionCookie(request);
   if (!id) return null;
   const account = await env.DB.prepare(
-    "SELECT a.id, a.customer_id, a.email, a.normalised_email, a.tier, a.status, a.limits_json, a.setup_at, s.viewed_by_owner AS owner_view FROM sessions s JOIN accounts a ON a.id = s.account_id WHERE s.id_hash = ? AND s.kind = 'customer' AND s.expires_at > ?"
+    "SELECT a.id, a.customer_id, a.email, a.normalised_email, a.tier, a.status, a.limits_json, a.setup_at, a.setup_by, a.inactive_since, s.viewed_by_owner AS owner_view FROM sessions s JOIN accounts a ON a.id = s.account_id WHERE s.id_hash = ? AND s.kind = 'customer' AND s.expires_at > ?"
   ).bind(await hashToken(env, id), now).first();
   if (!(account && canRead(account.status))) return null;
   if (account.owner_view === 1 && !(await getOwnerSession(request, env, now))) return null;

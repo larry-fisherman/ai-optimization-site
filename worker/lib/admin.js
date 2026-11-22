@@ -1,12 +1,13 @@
 // /api/admin/*: owner-only account setup, used through tools/admin.mjs. Authenticated by a bearer token
-// (ADMIN_API_TOKEN), not by Origin. Customers cannot edit brands, prompts or competitors.
+// (ADMIN_API_TOKEN), not by Origin. setupAccount below is also the owner area's setup (owner.js) and, scoped to the
+// signed-in account with the brand lock, the customer's own (self-serve.js, Phase 11A).
 import { jsonResponse } from './http.js';
 import { timingSafeEqual } from './stripe.js';
 import { parseEmail, parseBrand, accountEmailKey, cleanText, MAX_PROMPT } from './validate.js';
 import { ENGINE_IDS, engineById, configured } from './engines/index.js';
 import { estimateCostMicros } from './engines/pricing.js';
 import {
-  ACCOUNT_TIERS, ACCOUNT_STATUSES, limitsFor, enginesFor, parseLimits, overLimit, canRun,
+  ACCOUNT_TIERS, ACCOUNT_STATUSES, RUN_STATUSES, limitsFor, enginesFor, parseLimits, overLimit, canRun,
 } from './plans.js';
 import { enqueueDaily, sendDigest, dayOf, isDay } from './pipeline.js';
 import { cleanupTracking } from './retention.js';
@@ -92,7 +93,7 @@ async function resolveAccount(db, selector, emailKey) {
 export async function loadSetup(env, account) {
   const db = env.DB;
   const [brands, prompts, competitors] = await db.batch([
-    db.prepare('SELECT id, name, domain, aliases_json FROM brands WHERE account_id = ? AND active = 1 ORDER BY id').bind(account.id),
+    db.prepare('SELECT id, name, domain, aliases_json, category, location FROM brands WHERE account_id = ? AND active = 1 ORDER BY id').bind(account.id),
     db.prepare('SELECT id, brand_id, kind, text FROM prompts WHERE account_id = ? AND active = 1 ORDER BY id').bind(account.id),
     db.prepare('SELECT c.id, c.brand_id, c.name, c.aliases_json FROM competitors c JOIN brands b ON b.id = c.brand_id WHERE b.account_id = ? AND b.active = 1 ORDER BY c.id').bind(account.id),
   ]);
@@ -122,6 +123,8 @@ export async function loadSetup(env, account) {
       name: b.name,
       domain: b.domain,
       aliases: parseList(b.aliases_json),
+      category: b.category ?? null,
+      location: b.location ?? null,
       prompts: livePrompts.filter(p => p.brand_id === b.id).map(p => ({ id: p.id, kind: p.kind, text: p.text })),
       competitors: competitors.results.filter(c => c.brand_id === b.id).map(c => ({ id: c.id, name: c.name, aliases: parseList(c.aliases_json) })),
     })),
@@ -150,14 +153,38 @@ export async function handleAdminAccounts(request, env, ctx, deps = {}) {
 }
 
 // The setup itself, after the caller has authenticated the request and read its JSON body: validation, limits,
-// the replace rules and the one batch, for POST /api/admin/accounts and POST /api/owner/account/setup alike.
-// Returns the Response. D1 calls: the account lookup, the existing rows (when the account exists), the write
-// batch and the setup read back: 4 at most.
-export async function setupAccount(env, body, now = Date.now()) {
-  const sel = parseSelector(body);
+// the replace rules and the one batch, for POST /api/admin/accounts, POST /api/owner/account/setup and the
+// customer's POST /api/dashboard/setup alike. Returns the Response. D1 calls: the account lookup, the existing rows
+// (when the account exists), the write batch and the setup read back: 4 at most, 3 with opts.account.
+// A brand's category and location (Phase 11A) are written only when the body gives them ("" or null clears one);
+// left out, the stored value stays.
+// opts (Phase 11A):
+// - account: the account row the caller has already loaded and scoped (the customer's session row). No lookup is
+//   made, and a selector or address in the body is refused (400 invalid_field).
+// - lockBrands: every currently active brand must still be listed, by its domain, under the same name (ignoring case
+//   and surrounding spaces); otherwise 400 brand_locked with that domain and `field` 'domain' (removing a brand or
+//   changing its website) or 'name' (renaming it). New brands within the limit are fine.
+// - setupBy: 'customer', 'owner' or 'token' (the default), stamped into accounts.setup_by.
+// Billing state (tier, status, limits_json and with the status inactive_since) is written on an existing account only
+// when the body gives it (the token API, on purpose); otherwise the account row's update writes setup_at, setup_by and
+// updated_at only, so a Stripe webhook that lands while a save is in flight is never written back over.
+// With opts.account the list lengths are checked against the plan's limits before any item is parsed, and repeats
+// are found with Sets, so an oversized body is refused (over_limit) before any per-item work.
+// - version: the setup_at the save was based on (null before the first save), for an existing account. Every write
+//   in the batch is then conditional on the account's setup_at still being that value, and the account row is
+//   written last; if another save got there first, nothing is written and the answer is 409 setup_changed. The new
+//   setup_at always differs from `version` (one more than it if the clock has not moved past it), so of two saves
+//   made from the same version only the first can write. No extra D1 call.
+export const SETUP_BY = Object.freeze(['customer', 'owner', 'token']);
+export async function setupAccount(env, body, now = Date.now(), opts = {}) {
+  const setupBy = opts.setupBy === undefined ? 'token' : opts.setupBy;
+  if (!SETUP_BY.includes(setupBy)) throw new Error('setup_by_invalid');
+  const given = opts.account || null;
+  if (given && ['accountId', 'customerId', 'email'].some(k => body[k] !== undefined)) return invalid('invalid_field');
+  const sel = given ? { selector: null } : parseSelector(body);
   if (sel.response) return sel.response;
   let email = null;
-  if (body.email !== undefined || !sel.selector) {
+  if (!given && (body.email !== undefined || !sel.selector)) {
     email = parseEmail(body.email);
     if (!email.ok) return invalid('invalid_email');
   }
@@ -171,21 +198,33 @@ export async function setupAccount(env, body, now = Date.now()) {
     limitsJson = Object.keys(parsed).length ? JSON.stringify(parsed) : null;
   }
   if (!Array.isArray(body.brands)) return invalid('invalid_brands');
+  // The customer's save: the list lengths against the plan, before anything is parsed (a body may be 256 KB).
+  if (given) {
+    const planLimits = limitsFor(given);
+    if (!planLimits) return invalid('limits_required', { tier: given.tier });
+    const over = overLimit(planLimits, body.brands.map(b => ({
+      prompts: b && Array.isArray(b.prompts) ? b.prompts : [],
+      competitors: b && Array.isArray(b.competitors) ? b.competitors : [],
+    })));
+    if (over) return jsonResponse({ ok: false, error: 'over_limit', ...over, tier: given.tier }, 400);
+  }
   const brands = [];
+  const domains = new Set();
   for (let i = 0; i < body.brands.length; i++) {
     const b = parseBrand(body.brands[i]);
     if (!b.ok) {
       const { ok, reason, ...where } = b; // where: { prompt: index } or { competitor: index } when it applies
       return invalid(reason, { brand: i, ...where });
     }
-    if (brands.some(o => o.domain === b.domain)) return invalid('duplicate_brand', { brand: i });
+    if (domains.has(b.domain)) return invalid('duplicate_brand', { brand: i });
+    domains.add(b.domain);
     brands.push(b);
   }
 
   const db = env.DB;
   try {
     const emailKey = email ? accountEmailKey(email.email) : null;
-    const found = await resolveAccount(db, sel.selector, emailKey);
+    const found = given ? { account: given } : await resolveAccount(db, sel.selector, emailKey);
     if (found.response) return found.response;
     const existing = found.account;
     // A selector addresses an account; it never moves it to another address.
@@ -206,11 +245,22 @@ export async function setupAccount(env, body, now = Date.now()) {
     let oldPrompts = [];
     if (existing) {
       const [b, p] = await db.batch([
-        db.prepare('SELECT id, domain, active FROM brands WHERE account_id = ? ORDER BY id').bind(existing.id),
+        db.prepare('SELECT id, name, domain, active FROM brands WHERE account_id = ? ORDER BY id').bind(existing.id),
         db.prepare('SELECT id, brand_id, kind, text FROM prompts WHERE account_id = ? ORDER BY id').bind(existing.id),
       ]);
       oldBrands = b.results;
       oldPrompts = p.results;
+    }
+    // The brand lock (D16, and the owner's decision of 2026-11-21 on names): a live brand cannot be dropped, have its
+    // website changed or be renamed this way. The name is compared ignoring case and surrounding spaces; other
+    // names, category and location stay editable, and a new brand is named freely until its first save.
+    if (opts.lockBrands) {
+      const listed = new Map(brands.map(b => [b.domain, b]));
+      const gone = oldBrands.find(b => b.active && !listed.has(b.domain));
+      if (gone) return invalid('brand_locked', { domain: gone.domain, field: 'domain' });
+      const sameName = (a, b) => String(a).trim().toLowerCase() === String(b).trim().toLowerCase();
+      const renamed = oldBrands.find(b => b.active && !sameName(listed.get(b.domain).name, b.name));
+      if (renamed) return invalid('brand_locked', { domain: renamed.domain, field: 'name' });
     }
     // An empty list would switch a live setup off: a truncated file must not do that by accident.
     if (!brands.length && oldBrands.some(b => b.active) && body.confirmEmpty !== true) return invalid('empty_brands');
@@ -223,27 +273,56 @@ export async function setupAccount(env, body, now = Date.now()) {
       ? { sql: '?', args: [existing.id] }
       : { sql: '(SELECT MAX(id) FROM accounts WHERE normalised_email = ?)', args: [emailKey] };
     const writes = [];
+    // The version guard (opts.version): '' when off; otherwise a condition every write below adds.
+    const versioned = !!existing && opts.version !== undefined;
+    const guard = versioned ? ' AND EXISTS (SELECT 1 FROM accounts WHERE id = ? AND setup_at IS ?)' : '';
+    const guardArgs = versioned ? [existing.id, opts.version] : [];
+    const stamp = versioned && opts.version !== null && now <= opts.version ? opts.version + 1 : now;
+    // An INSERT ... VALUES, or under the guard the same row as INSERT ... SELECT ... WHERE the guard holds.
+    const insert = (head, values, args) => (versioned
+      ? db.prepare(`${head} SELECT ${values} WHERE 1${guard}`).bind(...args, ...guardArgs)
+      : db.prepare(`${head} VALUES (${values})`).bind(...args));
+    const change = (sql, args) => db.prepare(`${sql}${guard}`).bind(...args, ...guardArgs);
+    // Only what this save is about: billing fields only when the body names them (never on the customer's path,
+    // whose body cannot carry them), and inactive_since then follows the status from the row's current value.
+    const sets = ['setup_at = ?', 'setup_by = ?', 'updated_at = ?'];
+    const setArgs = [stamp, setupBy, now];
+    if (body.tier !== undefined) { sets.push('tier = ?'); setArgs.push(tier); }
+    if (body.status !== undefined) {
+      sets.push('status = ?', `inactive_since = CASE WHEN ? IN (${RUN_STATUSES.map(() => '?').join(', ')}) THEN NULL ELSE COALESCE(inactive_since, ?) END`);
+      setArgs.push(status, status, ...RUN_STATUSES, now);
+    }
+    if (limitsJson !== undefined) { sets.push('limits_json = ?'); setArgs.push(limitsJsonNext); }
+    const accountUpdate = existing && db.prepare(`UPDATE accounts SET ${sets.join(', ')} WHERE id = ?${versioned ? ' AND setup_at IS ?' : ''}`)
+      .bind(...setArgs, existing.id, ...(versioned ? [opts.version] : []));
     if (existing) {
-      writes.push(db.prepare('UPDATE accounts SET tier = ?, status = ?, limits_json = ?, setup_at = ?, inactive_since = ?, updated_at = ? WHERE id = ?')
-        .bind(tier, status, limitsJsonNext, now, inactive, now, existing.id));
+      // Under the guard the account row goes last, so every write before it still sees the old setup_at.
+      if (!versioned) writes.push(accountUpdate);
     } else {
       writes.push(db.prepare(
-        'INSERT INTO accounts (customer_id, email, normalised_email, tier, status, limits_json, setup_at, inactive_since, created_at, updated_at) VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-      ).bind(email.email, emailKey, tier, status, limitsJsonNext, now, inactive, now, now));
+        'INSERT INTO accounts (customer_id, email, normalised_email, tier, status, limits_json, setup_at, setup_by, inactive_since, created_at, updated_at) VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+      ).bind(email.email, emailKey, tier, status, limitsJsonNext, now, setupBy, inactive, now, now));
     }
 
-    // Brands: keep the ones listed (matched by domain), add the new ones, deactivate the rest.
-    const brandIdByDomain = new Map(oldBrands.map(b => [b.domain, b.id])); // a repeated domain resolves to the newest row
-    writes.push(db.prepare(`UPDATE brands SET active = 0 WHERE account_id = ${acc.sql}`).bind(...acc.args));
+    // Brands: keep the ones listed (matched by domain), add the new ones, deactivate the rest. Category and
+    // location: omitted keeps (NULL bound: COALESCE keeps the stored value), '' clears (NULLIF), a value sets.
+    // A domain held by more than one row resolves to the account's active brand, and only when no active brand has it
+    // to the newest inactive one, so a save can never switch a live brand (and its history) for an old one.
+    const brandIdByDomain = new Map();
+    for (const b of oldBrands) if (!b.active) brandIdByDomain.set(b.domain, b.id);
+    for (const b of oldBrands) if (b.active) brandIdByDomain.set(b.domain, b.id);
+    const detail = v => (v === undefined ? null : v === null ? '' : v);
+    writes.push(change(`UPDATE brands SET active = 0 WHERE account_id = ${acc.sql}`, acc.args));
     for (const b of brands) {
       const id = brandIdByDomain.get(b.domain);
       if (id) {
         b.ref = { sql: '?', args: [id] };
-        writes.push(db.prepare('UPDATE brands SET name = ?, aliases_json = ?, active = 1 WHERE id = ?').bind(b.name, JSON.stringify(b.aliases), id));
+        writes.push(change("UPDATE brands SET name = ?, aliases_json = ?, category = NULLIF(COALESCE(?, category), ''), location = NULLIF(COALESCE(?, location), ''), active = 1 WHERE id = ?",
+          [b.name, JSON.stringify(b.aliases), detail(b.category), detail(b.location), id]));
       } else {
         b.ref = { sql: `(SELECT MAX(id) FROM brands WHERE account_id = ${acc.sql} AND domain = ?)`, args: [...acc.args, b.domain] };
-        writes.push(db.prepare(`INSERT INTO brands (account_id, name, domain, aliases_json, active, created_at) VALUES (${acc.sql}, ?, ?, ?, 1, ?)`)
-          .bind(...acc.args, b.name, b.domain, JSON.stringify(b.aliases), now));
+        writes.push(insert('INSERT INTO brands (account_id, name, domain, aliases_json, category, location, active, created_at)', `${acc.sql}, ?, ?, ?, ?, ?, 1, ?`,
+          [...acc.args, b.name, b.domain, JSON.stringify(b.aliases), b.category ?? null, b.location ?? null, now]));
       }
       b.id = id || null;
     }
@@ -252,23 +331,26 @@ export async function setupAccount(env, body, now = Date.now()) {
     // Competitors carry no history, so each listed brand's are replaced.
     const promptKey = (brandId, kind, text) => `${brandId}\n${kind}\n${text}`;
     const promptIdByKey = new Map(oldPrompts.map(p => [promptKey(p.brand_id, p.kind, p.text), p.id]));
-    writes.push(db.prepare(`UPDATE prompts SET active = 0 WHERE account_id = ${acc.sql}`).bind(...acc.args));
+    writes.push(change(`UPDATE prompts SET active = 0 WHERE account_id = ${acc.sql}`, acc.args));
     for (const b of brands) {
       for (const p of b.prompts) {
         const id = b.id ? promptIdByKey.get(promptKey(b.id, p.kind, p.text)) : undefined;
         writes.push(id
-          ? db.prepare('UPDATE prompts SET active = 1 WHERE id = ?').bind(id)
-          : db.prepare(`INSERT INTO prompts (account_id, brand_id, kind, text, active, created_at) VALUES (${acc.sql}, ${b.ref.sql}, ?, ?, 1, ?)`)
-            .bind(...acc.args, ...b.ref.args, p.kind, p.text, now));
+          ? change('UPDATE prompts SET active = 1 WHERE id = ?', [id])
+          : insert('INSERT INTO prompts (account_id, brand_id, kind, text, active, created_at)', `${acc.sql}, ${b.ref.sql}, ?, ?, 1, ?`,
+            [...acc.args, ...b.ref.args, p.kind, p.text, now]));
       }
-      writes.push(db.prepare(`DELETE FROM competitors WHERE brand_id = ${b.ref.sql}`).bind(...b.ref.args));
+      writes.push(change(`DELETE FROM competitors WHERE brand_id = ${b.ref.sql}`, b.ref.args));
       for (const c of b.competitors) {
-        writes.push(db.prepare(`INSERT INTO competitors (brand_id, name, aliases_json, created_at) VALUES (${b.ref.sql}, ?, ?, ?)`)
-          .bind(...b.ref.args, c.name, JSON.stringify(c.aliases), now));
+        writes.push(insert('INSERT INTO competitors (brand_id, name, aliases_json, created_at)', `${b.ref.sql}, ?, ?, ?`,
+          [...b.ref.args, c.name, JSON.stringify(c.aliases), now]));
       }
     }
+    if (versioned) writes.push(accountUpdate);
     writes.push(db.prepare(`SELECT * FROM accounts WHERE id = ${acc.sql}`).bind(...acc.args));
     const results = await db.batch(writes);
+    // Under the guard, no account row changed means another save came first: its guard made every write a no-op.
+    if (versioned && results[results.length - 2].meta.changes === 0) return jsonResponse({ ok: false, error: 'setup_changed' }, 409);
     const account = results[results.length - 1].results[0];
     return jsonResponse({ ...(await loadSetup(env, account)), created: !existing }, 200);
   } catch (e) {

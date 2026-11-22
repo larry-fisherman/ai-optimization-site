@@ -1,6 +1,6 @@
 // The owner area's pure helpers (owner.html, Phase 10D): sorting and filtering the accounts table, the setup form's
 // model, its client-side checks and the body it sends, the server's error codes in words, and the text of the
-// figures. No request and no page access: each function takes values and returns values, so the Node tests in
+// figures; since Phase 11A-1 also the help requests' words and who set an account up. No request and no page access: each function takes values and returns values, so the Node tests in
 // worker/test/owner-app.test.mjs can run them. The one exception is el(), the small element builder the owner
 // pages share; it uses the document only when called.
 //
@@ -98,6 +98,15 @@ export function nextSort(current, key) {
   if (current && current.key === key) return { key, dir: current.dir === 'ascending' ? 'descending' : 'ascending' };
   return { key, dir: 'ascending' };
 }
+// The accounts with at least one open help request (the "Help requested" filter).
+export const withOpenHelp = accounts => (accounts || []).filter(a => Number(a.helpOpen) > 0);
+// The accounts table's flag: "Help requested", with the count when there is more than one; '' for none.
+export function helpFlag(n) {
+  const count = Number(n) || 0;
+  if (count <= 0) return '';
+  return count === 1 ? 'Help requested' : `Help requested (${count})`;
+}
+
 // The accounts whose address, plan, status or id contain every word typed (any case).
 export function filterAccounts(accounts, text) {
   const words = String(text ?? '').toLowerCase().split(/\s+/).filter(Boolean);
@@ -113,41 +122,54 @@ export function filterAccounts(accounts, text) {
 const joinAliases = list => (Array.isArray(list) ? list.join(', ') : '');
 export const splitAliases = text => String(text ?? '').split(',').map(s => s.trim()).filter(Boolean);
 
-// The form's model from GET /api/owner/account: brands with their prompts and competitors, aliases as typed text.
+// The form's model from GET /api/owner/account: brands with their prompts and competitors, aliases as typed text,
+// and the brand's category and location ('' when none).
 export function setupModel(data) {
   return (data && Array.isArray(data.brands) ? data.brands : []).map(b => ({
     name: b.name || '',
     domain: b.domain || '',
     aliases: joinAliases(b.aliases),
+    category: b.category || '',
+    location: b.location || '',
     prompts: (b.prompts || []).map(p => ({ kind: PROMPT_KINDS.includes(p.kind) ? p.kind : 'category', text: p.text || '' })),
     competitors: (b.competitors || []).map(c => ({ name: c.name || '', aliases: joinAliases(c.aliases) })),
   }));
 }
-export const emptyBrand = () => ({ name: '', domain: '', aliases: '', prompts: [], competitors: [] });
+export const emptyBrand = () => ({ name: '', domain: '', aliases: '', category: '', location: '', prompts: [], competitors: [] });
 export const emptyPrompt = () => ({ kind: 'category', text: '' });
 export const emptyCompetitor = () => ({ name: '', aliases: '' });
 
 // Prompts counted across every brand, as the plan limit counts them.
 export const promptCount = model => (model || []).reduce((n, b) => n + (b.prompts || []).length, 0);
 
-// The body for POST /api/owner/account/setup.
-export function setupBody(accountId, model, confirmEmpty = false) {
+// The body for POST /api/owner/account/setup. Category and location are always sent: '' clears one. `version` is the
+// account's setupAt as loaded (null before its first setup); when given, the Worker refuses the save with 409
+// setup_changed if the setup has changed since.
+export function setupBody(accountId, model, confirmEmpty = false, version = undefined) {
   const body = {
     accountId,
     brands: (model || []).map(b => ({
       name: b.name.trim(),
       domain: b.domain.trim(),
       aliases: splitAliases(b.aliases),
+      category: String(b.category ?? '').trim(),
+      location: String(b.location ?? '').trim(),
       prompts: b.prompts.map(p => ({ kind: p.kind, text: p.text.trim() })),
       competitors: b.competitors.map(c => ({ name: c.name.trim(), aliases: splitAliases(c.aliases) })),
     })),
   };
   if (confirmEmpty) body.confirmEmpty = true;
+  if (version !== undefined) body.version = version;
   return body;
 }
 
 const clean = v => String(v ?? '').replace(/\s+/g, ' ').trim();
 const DOMAIN = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})$/;
+// A brand name as the Worker stores it (whitespace collapsed and trimmed), or null when it is not 1 to 80 characters.
+export function brandNameOf(v) {
+  const name = clean(v);
+  return name.length >= 1 && name.length <= MAX_NAME ? name : null;
+}
 // The domain as the Worker stores it: no scheme, path or leading "www.", lowercased. null when it is not one.
 export function domainOf(v) {
   const host = String(v ?? '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/[/?#].*$/, '').replace(/\.$/, '').replace(/^www\./, '');
@@ -180,6 +202,8 @@ export function setupProblems(model, limits) {
     else domains.add(domain);
     const aliases = aliasProblem(b.aliases);
     if (aliases) add(where, `Other spellings: ${aliases}.`);
+    if (clean(b.category).length > MAX_NAME) add(where, `What the business does must be at most ${MAX_NAME} characters.`);
+    if (clean(b.location).length > MAX_NAME) add(where, `Where its customers are must be at most ${MAX_NAME} characters.`);
     const seen = new Set();
     b.prompts.forEach((p, j) => {
       const text = clean(p.text);
@@ -207,6 +231,13 @@ const ERROR_WORDS = Object.freeze({
   invalid_brand_name: 'a brand name is missing or too long',
   invalid_brand_domain: 'a brand domain is not a site address',
   invalid_brand_aliases: 'a brand’s other spellings are not valid (each 3 to 80 characters, at most 10)',
+  invalid_brand_category: 'what a business does must be at most 80 characters',
+  invalid_brand_location: 'where its customers are must be at most 80 characters',
+  invalid_brand_id: 'the brand is not valid',
+  brand_not_found: 'the brand no longer exists',
+  help_not_found: 'that request is already resolved',
+  setup_changed: 'the setup was changed after this page loaded it (by the customer, or in another window or tab); reload the account to see the latest version, then make your change again',
+  duplicate_brand_name: 'another brand of this account already has that name',
   invalid_prompt_kind: 'a prompt has no kind',
   invalid_prompt_text: 'a prompt is empty or longer than 200 characters',
   invalid_prompt: 'a prompt is not valid',
@@ -221,7 +252,6 @@ const ERROR_WORDS = Object.freeze({
   tier_mismatch: 'the plan differs from Stripe’s',
   account_not_found: 'the account no longer exists',
   invalid_month: 'the month must be this month or an earlier one',
-  brand_not_found: 'the brand no longer exists',
   invalid_readability: 'a site readability finding is empty or longer than 500 characters',
   invalid_recommendations: 'a recommendation is empty or longer than 500 characters',
   invalid_description_text: 'a description review is empty or longer than 500 characters',
@@ -242,6 +272,29 @@ export function saveErrorText(body) {
   const words = ERROR_WORDS[b.error] || (b.error ? `the Worker said “${b.error}”` : 'the Worker did not answer');
   return `Not saved: ${words}${where.length ? ` (${where.join(', ')})` : ''}.`;
 }
+
+// --- Who set the account up, and help requests (Phase 11A-1) ---
+
+const SETUP_BY_WORDS = Object.freeze({ customer: 'the customer', owner: 'Legible', token: 'the admin tool' });
+// "Set up by the customer, on 21 Nov 2026, 10:00 UTC"; "Set up on …" when it is not known who (saved before
+// migration 0011); "Not yet" before the first save. `setupAt` is an ISO time or milliseconds.
+export function setupByText(setupBy, setupAt) {
+  if (setupAt === null || setupAt === undefined || setupAt === '') return 'Not yet';
+  const when = formatWhen(typeof setupAt === 'number' ? new Date(setupAt).toISOString() : setupAt);
+  const who = SETUP_BY_WORDS[setupBy];
+  return who ? `Set up by ${who}, on ${when}` : `Set up on ${when}`;
+}
+
+export const HELP_TOPIC_LABELS = Object.freeze({ setup: 'Setting up', questions: 'Questions', website: 'Website change', other: 'Something else' });
+export const helpTopicLabel = t => HELP_TOPIC_LABELS[t] || String(t ?? '');
+// One help request's heading line: "Website change · 20 Nov 2026, 09:30 UTC", with the address when given.
+export function helpLine(r, withEmail = false) {
+  const parts = [helpTopicLabel(r.topic), formatWhen(r.createdAt)];
+  if (withEmail) parts.unshift(`${r.email} (#${r.accountId})`);
+  return parts.join(' · ');
+}
+// "Resolved on …" or "Open".
+export const helpState = r => (r && r.resolvedAt ? `Resolved on ${formatWhen(r.resolvedAt)}` : 'Open');
 
 // --- Recent checks ---
 

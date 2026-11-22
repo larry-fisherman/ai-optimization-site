@@ -48,3 +48,25 @@ test('the entry file exports only functions and handler objects (the Workers run
     assert.ok(typeof value === 'function' || (value && typeof value === 'object'), `export ${name} is a ${typeof value}`);
   }
 });
+
+test('the self-serve routes (Phase 11A): customer-only, Origin-checked, with their methods; the owner’s new routes', async () => {
+  assert.deepEqual(routes['/api/dashboard/setup'].methods, ['GET', 'POST']);
+  assert.deepEqual(routes['/api/dashboard/suggest'].methods, ['POST']);
+  assert.deepEqual(routes['/api/dashboard/help'].methods, ['POST']);
+  for (const path of ['/api/dashboard/setup', '/api/dashboard/suggest', '/api/dashboard/help']) {
+    assert.equal(routes[path].auth, true, path);
+    assert.ok(!routes[path].owner && !routes[path].skipOrigin, path);
+    assert.equal((await worker.fetch(req(path, { method: 'PUT' }), {}, {})).status, 405, path);
+    assert.equal((await worker.fetch(req(path, { method: 'POST' }), {}, {})).status, 403, `${path} without Origin`);
+    // Signed out (here, sign-in not configured at all): the router answers before the handler.
+    assert.equal((await worker.fetch(req(path, { method: 'POST', headers: { Origin: 'https://site.test' } }), {}, {})).status, 503, path);
+  }
+  // The owner area's help requests and "Change website": owner-only, Origin-checked.
+  for (const path of ['/api/owner/help', '/api/owner/help/resolve', '/api/owner/brand/domain', '/api/owner/brand/name']) {
+    assert.ok(routes[path] && routes[path].owner && !routes[path].auth && !routes[path].skipOrigin, path);
+  }
+  assert.deepEqual(routes['/api/owner/help'].methods, ['GET']);
+  assert.deepEqual(routes['/api/owner/help/resolve'].methods, ['POST']);
+  assert.deepEqual(routes['/api/owner/brand/domain'].methods, ['POST']);
+  assert.deepEqual(routes['/api/owner/brand/name'].methods, ['POST']);
+});

@@ -8,7 +8,7 @@ import {
 } from './stripe.js';
 import { ACCOUNT_STATUSES, RUN_STATUSES, canRun } from './plans.js';
 import { accountEmailKey } from './validate.js';
-import { createLoginToken, sessionSecret, sessionTtlDays, LOGIN_PATH, DEFAULT_SESSION_TTL_DAYS } from './auth.js';
+import { createLoginToken, sessionSecret, sessionTtlDays, LOGIN_PATH, OWNER_PATH, DEFAULT_SESSION_TTL_DAYS } from './auth.js';
 import { C, FONT, dashboardUrl, emailHtml, textFooter, h1, p, button, fallbackLink, link as emailLink } from './email-layout.js';
 import { requireAdmin } from './admin.js';
 
@@ -17,7 +17,9 @@ const MAX_WEBHOOK_BODY = 512 * 1024;
 const UNAVAILABLE = 'Sorry, checkout isn’t available right now. Please try again later.';
 const clip = (s, n) => String(s ?? '').replace(/[\r\n]+/g, ' ').slice(0, n);
 
-async function notifyOwner(env, fetchFn, subject, lines) {
+// Emails OWNER_NOTIFY_EMAIL the lines as text, each escaped in the HTML part. Nothing when the var is empty; a
+// failure is logged as its code and never thrown. Also used for the self-serve emails (worker/lib/self-serve.js).
+export async function notifyOwner(env, fetchFn, subject, lines) {
   if (!env.OWNER_NOTIFY_EMAIL) return;
   const text = lines.join('\n');
   const html = `<p>${lines.map(escapeHtml).join('<br>')}</p>`;
@@ -101,7 +103,8 @@ export const UPSERT_SQL = 'INSERT INTO subscriptions (customer_id, tier, status,
 
 export const WELCOME_SUBJECT = 'Welcome to Legible: your dashboard sign-in';
 export const WELCOME_LINK_MINUTES = 24 * 60;
-export const NEW_CUSTOMER_SUBJECT = 'New customer: set up account';
+// Draft (Phase 11A-1): customers now set themselves up; final wording in 11D (O29).
+export const NEW_CUSTOMER_SUBJECT = 'New customer';
 const errorCode = e => String((e && e.message) || 'error').split(':')[0].slice(0, 60);
 const planName = tier => (Object.hasOwn(TIERS, tier) ? TIERS[tier].name : String(tier || ''));
 const marks = list => list.map(() => '?').join(', ');
@@ -120,7 +123,8 @@ export function renderWelcomeEmail(link, loginPage, tier, { days = DEFAULT_SESSI
   const open = `Use the button below to open your dashboard. This link signs you in on this device, and you’ll stay signed in for ${stayFor}.`;
   const noPassword = 'There’s no password to remember. If you’re signed out later, or use another device, enter your email on the sign-in page and we’ll send you a fresh link:';
   const once = `This link is valid for ${hours === 1 ? '1 hour' : `${hours} hours`}.`;
-  const setup = 'Before the daily checks start, we’ll set up your brands and questions with you. Until then, your dashboard shows that setup is in progress.';
+  // Draft (Phase 11A-1, self-serve setup); its final text comes from 11D (O29).
+  const setup = 'When you open your dashboard, a short setup asks about your business and suggests questions to check. Your daily checks start after you finish it. If you’d like help, choose Get help from Legible.';
   const text = ['Welcome to Legible', '', thanks, '', open.replace('the button below', 'the link below'), '', link, '', once, '', noPassword, loginPage, '', setup, '', ...textFooter({ why: WELCOME_WHY, dashboard })].join('\n');
   const body = [
     h1('Welcome to Legible'),
@@ -151,15 +155,18 @@ export async function sendWelcome(env, account, origin, now, fetchFn) {
   }
 }
 
-// The owner's lines for a new account.
-export function newCustomerLines(account, welcome) {
+// The owner's lines for a new account. Customers set up their own questions (Phase 11A); `origin` is the site the
+// webhook came in on, for the owner area's address. Draft wording; final in 11D (O29).
+export function newCustomerLines(account, welcome, origin) {
   return [
     NEW_CUSTOMER_SUBJECT,
     `Account id: ${account.id}`,
     `Email: ${clip(account.email, 254)}`,
     `Tier: ${account.tier}`,
     `Welcome email: ${welcome}`,
-    `Set up their brands, prompts and competitors: node tools/admin.mjs setup <file.json>, with "accountId": ${account.id} in the file.`,
+    'The customer sets up their own business, competitors and questions from the dashboard. You will get a "Customer set up" email when they finish, and a "Help requested" email if they ask for help.',
+    `Review or edit their setup in the owner area: ${origin}${OWNER_PATH}`,
+    `For Enterprise or a manual setup: node tools/admin.mjs setup <file.json>, with "accountId": ${account.id} in the file.`,
   ];
 }
 
@@ -270,7 +277,7 @@ export async function handleStripeWebhook(request, env, ctx, deps = {}) {
           const welcome = canRun(account.account.status)
             ? await sendWelcome(env, account.account, origin, now, fetchFn)
             : 'not sent (the stored status cannot run checks)';
-          extra.push(...newCustomerLines(account.account, welcome));
+          extra.push(...newCustomerLines(account.account, welcome, origin));
         }
         await notifyOwner(env, fetchFn, account.created ? NEW_CUSTOMER_SUBJECT : `Stripe: ${event.type}`, [
           `Event: ${event.type}`, `Customer: ${clip(row.customer, 80)}`, `Tier: ${row.tier || '(unchanged)'}`,

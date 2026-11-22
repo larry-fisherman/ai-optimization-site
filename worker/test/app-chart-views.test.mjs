@@ -9,7 +9,7 @@
 // dashboard, for the browser checks).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chartPoints, chartSummary, chartGeometry, daysBetween, joinList, VIEW, searchDayList, searchMarker, chartKindRows, chartKindTotals } from '../../js/app/chart.js';
+import { chartPoints, chartSummary, chartGeometry, daysBetween, joinList, VIEW, searchDayList, searchMarker, chartKindRows, chartKindTotals, SEGMENT_GAP } from '../../js/app/chart.js';
 import {
   stateFromParams, stateQuery, rangeDates, todayUtc, formatDay, formatTime, planLabel, engineLabel, inPlanOrder,
   countLines, cellText, answerResult, kindLabel, usageLines, namesNote, mentionCount, gridWindowNote, lastCheckLine,
@@ -18,7 +18,9 @@ import {
   VIEWS, DEFAULT_VIEW, modeCounts, cardLines, notCountedLine, notCountedLines, searchDaysText, searchDaysLine, viewCell, viewNote, answerMode,
   kindOfCheck, namesLists,
   isOwnDomain, sourceItems, cardSummary, tabIndexFor, pageTitle,
+  SECTIONS, DEFAULT_SECTION, SECTION_LABELS, controlsFor, documentTitle, kpiCards, citedFigure, citedCell,
 } from '../../js/app/views.js';
+import { isPlainClick, drawerNext } from '../../js/app/shell.js';
 import { shortEmail, accountInitial, menuNext, EMAIL_MAX } from '../../js/app/account.js';
 
 const ENGINES = [
@@ -72,9 +74,10 @@ test('chart: geometry stacks named under not named inside the plot and scales to
   assert.equal(g.max, 4);
   const plotH = VIEW.height - VIEW.top - VIEW.bottom;
   const [first, second] = g.bars;
-  assert.equal(first.named.height + first.notNamed.height, plotH);
+  // Phase 11B: a SEGMENT_GAP between the two segments, so the tallest day is its two segments plus the gap
+  assert.equal(first.named.height + SEGMENT_GAP + first.notNamed.height, plotH);
   assert.equal(first.named.y + first.named.height, g.baseline);
-  assert.equal(first.notNamed.y + first.notNamed.height, first.named.y);
+  assert.equal(first.notNamed.y + first.notNamed.height + SEGMENT_GAP, first.named.y);
   assert.equal(second.named.height, 0);
   assert.ok(second.named.x > first.named.x);
   for (const bar of g.bars) assert.ok(bar.named.x + bar.named.width <= VIEW.width - VIEW.right + 0.01);
@@ -82,10 +85,11 @@ test('chart: geometry stacks named under not named inside the plot and scales to
 });
 
 test('views: the address state holds only a well-formed brand id, a known range and a known view', () => {
-  assert.deepEqual(stateFromParams(new URLSearchParams('brand=12&range=90d')), { brand: '12', range: '90d', view: 'search' });
-  assert.deepEqual(stateFromParams(new URLSearchParams('brand=x1&range=5y&t=abc&view=raw')), { brand: null, range: DEFAULT_RANGE, view: DEFAULT_VIEW });
-  assert.deepEqual(stateFromParams(new URLSearchParams('brand=0')), { brand: null, range: DEFAULT_RANGE, view: DEFAULT_VIEW });
-  assert.deepEqual(stateFromParams(new URLSearchParams('view=plain')), { brand: null, range: DEFAULT_RANGE, view: 'plain' });
+  // Phase 11B: `section` is the fourth key, the overview by default
+  assert.deepEqual(stateFromParams(new URLSearchParams('brand=12&range=90d')), { brand: '12', range: '90d', view: 'search', section: 'overview' });
+  assert.deepEqual(stateFromParams(new URLSearchParams('brand=x1&range=5y&t=abc&view=raw')), { brand: null, range: DEFAULT_RANGE, view: DEFAULT_VIEW, section: DEFAULT_SECTION });
+  assert.deepEqual(stateFromParams(new URLSearchParams('brand=0')), { brand: null, range: DEFAULT_RANGE, view: DEFAULT_VIEW, section: DEFAULT_SECTION });
+  assert.deepEqual(stateFromParams(new URLSearchParams('view=plain')), { brand: null, range: DEFAULT_RANGE, view: 'plain', section: DEFAULT_SECTION });
   assert.equal(stateQuery({ brand: null, range: DEFAULT_RANGE, view: DEFAULT_VIEW }), '');
   assert.equal(stateQuery({ brand: '7', range: '12m', view: 'search' }), 'brand=7&range=12m');
   assert.equal(stateQuery({ brand: '7', range: '12m', view: 'plain' }), 'brand=7&range=12m&view=plain');
@@ -93,7 +97,7 @@ test('views: the address state holds only a well-formed brand id, a known range 
   assert.deepEqual(RANGES, ['7d', '30d', '90d', '12m']);
   assert.deepEqual(VIEWS, ['search', 'plain']);
   // there is no combined view: an old address with view=all reads as the default, and is not written back
-  assert.deepEqual(stateFromParams(new URLSearchParams('view=all&range=7d')), { brand: null, range: '7d', view: 'search' });
+  assert.deepEqual(stateFromParams(new URLSearchParams('view=all&range=7d')), { brand: null, range: '7d', view: 'search', section: 'overview' });
   assert.equal(stateQuery({ brand: null, range: '7d', view: 'all' }), 'range=7d');
   assert.equal(DEFAULT_VIEW, 'search');
 });
@@ -161,7 +165,7 @@ test('views: answer results, dates, notes and labels', () => {
   assert.equal(planLabel('growth'), 'Growth');
   assert.equal(kindLabel('brand'), 'Question about your brand');
   assert.deepEqual(usageLines({ promptsUsed: 40, promptsAllowed: 125, brandsUsed: 2, brandsAllowed: 3 }),
-    ['Prompts used: 40 of 125 across all brands.', 'Brands: 2 of 3.']);
+    ['Questions used: 40 of 125 across all brands.', 'Brands: 2 of 3.']); // D19: "questions" in customer copy
   assert.equal(mentionCount(1), 'in 1 answer');
   assert.equal(mentionCount(4), 'in 4 answers');
   assert.match(namesNote({ from: '2026-10-18', to: '2026-11-17', clipped: true }, 3), /18 Oct 2026 to 17 Nov 2026.*latest 31 days/);
@@ -509,4 +513,90 @@ test('views: tab keys wrap with the arrows and jump with Home and End; the title
   assert.equal(pageTitle({ brand: null, brands: [] }), 'Your dashboard');
   assert.equal(pageTitle({ brand: 3, brands: [{ id: 1, name: 'A' }] }), 'Your dashboard');
   assert.equal(pageTitle(null), 'Your dashboard');
+});
+
+test('views: section is a fourth address key; a bad section is dropped; only a non-default section is written', () => {
+  assert.deepEqual(SECTIONS, ['overview', 'results', 'sources', 'competitors', 'questions', 'reports', 'account', 'help']);
+  assert.equal(DEFAULT_SECTION, 'overview');
+  assert.equal(stateFromParams(new URLSearchParams('section=sources')).section, 'sources');
+  for (const bad of ['', 'Sources', 'owner', 'overview ', '../x', 'toString', '__proto__']) {
+    assert.equal(stateFromParams(new URLSearchParams(`section=${encodeURIComponent(bad)}`)).section, 'overview', bad);
+  }
+  assert.equal(stateQuery({ brand: null, range: DEFAULT_RANGE, view: DEFAULT_VIEW, section: 'overview' }), '');
+  assert.equal(stateQuery({ brand: '7', range: '7d', view: 'plain', section: 'results' }), 'brand=7&range=7d&view=plain&section=results');
+  assert.equal(stateQuery({ brand: null, range: DEFAULT_RANGE, view: DEFAULT_VIEW, section: 'nope' }), '');
+  assert.equal(stateUrl('/dashboard', stateQuery({ brand: null, range: DEFAULT_RANGE, view: DEFAULT_VIEW, section: 'help' })), '/dashboard?section=help');
+  // each section has its label, and the title names it
+  for (const s of SECTIONS) assert.ok(SECTION_LABELS[s], s);
+  assert.equal(SECTION_LABELS.results, 'Results by question');
+  assert.equal(documentTitle('sources'), 'Sources and citations — Your dashboard — Legible');
+  assert.equal(documentTitle('bad'), 'Overview — Your dashboard — Legible');
+  assert.equal(documentTitle('toString'), 'Overview — Your dashboard — Legible');
+  // the period picker is hidden on Your questions, Account and Help; the brand picker on Account and Help
+  assert.deepEqual(controlsFor('overview'), { brand: true, range: true });
+  assert.deepEqual(controlsFor('questions'), { brand: true, range: false });
+  assert.deepEqual(controlsFor('account'), { brand: false, range: false });
+  assert.deepEqual(controlsFor('help'), { brand: false, range: false });
+});
+
+test('chart: a gap the surface shows through separates the named and not-named segments; a one-segment bar has none', () => {
+  assert.ok(SEGMENT_GAP >= 2.5, 'at least 1 CSS px at a 300 px wide chart');
+  const g = chartGeometry([{ day: 'a', named: 3, notNamed: 1, checks: 4 }, { day: 'b', named: 0, notNamed: 4, checks: 4 }, { day: 'c', named: 4, notNamed: 0, checks: 4 }]);
+  const [both, onlyNot, onlyNamed] = g.bars;
+  assert.equal(both.named.y - (both.notNamed.y + both.notNamed.height), SEGMENT_GAP);
+  assert.equal(onlyNot.notNamed.y + onlyNot.notNamed.height, g.baseline, 'a not-named-only bar sits on the axis');
+  assert.equal(onlyNamed.notNamed.height, 0);
+  for (const bar of g.bars) assert.ok(bar.notNamed.y >= VIEW.top - 0.01 && bar.named.y >= VIEW.top - 0.01);
+  // the same scale for every bar: 4 checks are the same height whether split or not
+  assert.ok(Math.abs((both.named.height + both.notNamed.height) - onlyNot.notNamed.height) < 0.02);
+});
+
+test('views: the overview figures sum the assistants per kind of answer, never the two kinds together; counts only', () => {
+  const totals = [
+    { engine: 'anthropic', categoryChecks: 30, named: 12, brandChecks: 6, recognised: 5, failed: 1, skipped: 0,
+      searchCategoryChecks: 8, searchNamed: 5, searchBrandChecks: 2, searchRecognised: 2, cited: 3, searchFailed: 1, searchSkipped: 0 },
+    { engine: 'openai', categoryChecks: 20, named: 4, brandChecks: 4, recognised: 1, failed: 0, skipped: 2,
+      searchCategoryChecks: 6, searchNamed: 1, searchBrandChecks: 1, searchRecognised: 0, cited: 1, searchFailed: 0, searchSkipped: 0 },
+  ];
+  const k = kpiCards(totals);
+  assert.deepEqual(k.map(c => c.id), ['named-search', 'named-plain', 'recognised-search', 'recognised-plain', 'cited']);
+  const by = Object.fromEntries(k.map(c => [c.id, c]));
+  assert.equal(by['named-search'].value, '6');
+  assert.equal(by['named-search'].of, 'of 14 checks');
+  assert.equal(by['named-search'].mode, 'With live web search');
+  assert.equal(by['named-plain'].value, '10');
+  assert.equal(by['named-plain'].of, 'of 36 checks');
+  assert.equal(by['named-plain'].mode, 'From built-in knowledge');
+  assert.equal(by['recognised-search'].value, '2');
+  assert.equal(by['recognised-search'].of, 'of 3 checks');
+  assert.equal(by['recognised-plain'].value, '4');
+  assert.equal(by['recognised-plain'].of, 'of 7 checks');
+  assert.equal(by.cited.value, '4');
+  assert.equal(by.cited.of, 'of 17 search answers');
+  assert.equal(by['named-search'].notCounted, 'Not counted: 1 failed check');
+  assert.equal(by['named-plain'].notCounted, 'Not counted: 2 skipped checks');
+  const text = JSON.stringify(k);
+  assert.doesNotMatch(text, /of 50 checks|"16"/, 'the two kinds are never added together');
+  assert.doesNotMatch(text, /%|percent|rate|score/i);
+  const none = kpiCards([]);
+  assert.equal(none[0].value, '0');
+  assert.equal(none[0].of, 'no checks in this period');
+  assert.equal(none[4].of, 'no search answers in this period');
+  assert.deepEqual(citedFigure(totals[0]), { value: '3', of: 'of 10 search answers' });
+  assert.deepEqual(citedFigure(undefined), { value: '0', of: 'no search answers in this period' });
+  assert.deepEqual(citedCell({ search: { checked: 4, cited: 2 } }), { text: 'Cited on 2 of 4 days', tone: 'positive' });
+  assert.deepEqual(citedCell({ search: { checked: 1, cited: 0 } }), { text: 'Cited on 0 of 1 day', tone: 'negative' });
+  assert.deepEqual(citedCell({ search: { checked: 0 } }), { text: 'No web search answer', tone: 'none' });
+  assert.deepEqual(citedCell(undefined), { text: 'No web search answer', tone: 'none' });
+});
+
+test('shell: plain clicks are handled, modified ones left to the browser; the drawer returns focus to More', () => {
+  assert.equal(isPlainClick({ button: 0 }), true);
+  for (const mod of ['metaKey', 'ctrlKey', 'shiftKey', 'altKey']) assert.equal(isPlainClick({ button: 0, [mod]: true }), false, mod);
+  assert.equal(isPlainClick({ button: 1 }), false);
+  assert.equal(isPlainClick(null), false);
+  assert.deepEqual(drawerNext(false, 'open'), { open: true, focus: 'first' });
+  assert.deepEqual(drawerNext(true, 'close'), { open: false, focus: 'opener' });
+  assert.deepEqual(drawerNext(false, 'close'), { open: false, focus: null });
+  assert.deepEqual(drawerNext(true, 'chosen'), { open: false, focus: null });
 });

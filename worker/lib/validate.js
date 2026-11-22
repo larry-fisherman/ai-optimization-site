@@ -81,8 +81,9 @@ export function cleanText(v) {
     .replace(/\s+/g, ' ').trim();
 }
 
-// A display name: 1 to 80 characters after cleaning. Returns the name or null.
-function parseName(v) {
+// A display name: 1 to 80 characters after cleaning. Returns the name or null. Exported for the owner's
+// "Rename brand" (worker/lib/owner.js), which takes a brand name on its own.
+export function parseName(v) {
   const name = cleanText(v);
   return name.length >= 1 && name.length <= MAX_NAME ? name : null;
 }
@@ -132,9 +133,22 @@ export function parseCompetitor(input) {
   return { ok: true, name, aliases };
 }
 
-// { name, domain, aliases?, prompts?, competitors? }. Repeated prompts (same kind and text) and repeated
-// competitor names are refused. Returns { ok: true, name, domain, aliases, prompts, competitors } or
-// { ok: false, reason }, with the item's index as `prompt` or `competitor` when one of those is at fault.
+// An optional brand detail (category or location, Phase 11A): left out (undefined) keeps the stored value; null or a
+// string that cleans to '' clears it; otherwise 1 to 80 characters after cleaning. Returns { value } (undefined:
+// keep, null: clear, string: set) or null when it is not valid.
+function parseDetail(v) {
+  if (v === undefined) return { value: undefined };
+  if (v === null) return { value: null };
+  if (typeof v !== 'string') return null;
+  const text = cleanText(v);
+  if (!text) return { value: null };
+  return text.length <= MAX_NAME ? { value: text } : null;
+}
+
+// { name, domain, aliases?, category?, location?, prompts?, competitors? }. Repeated prompts (same kind and text)
+// and repeated competitor names are refused. Returns { ok: true, name, domain, aliases, prompts, competitors } (plus
+// `category` and `location` when they were given: a string to set, null to clear; left out, the stored value stays)
+// or { ok: false, reason }, with the item's index as `prompt` or `competitor` when one of those is at fault.
 export function parseBrand(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return { ok: false, reason: 'invalid_brand' };
   const name = parseName(input.name);
@@ -143,23 +157,37 @@ export function parseBrand(input) {
   if (!domain) return { ok: false, reason: 'invalid_brand_domain' };
   const aliases = parseAliases(input.aliases);
   if (!aliases) return { ok: false, reason: 'invalid_brand_aliases' };
+  const category = parseDetail(input.category);
+  if (!category) return { ok: false, reason: 'invalid_brand_category' };
+  const location = parseDetail(input.location);
+  if (!location) return { ok: false, reason: 'invalid_brand_location' };
+  const details = {};
+  if (category.value !== undefined) details.category = category.value;
+  if (location.value !== undefined) details.location = location.value;
   const rawPrompts = input.prompts === undefined ? [] : input.prompts;
   const rawCompetitors = input.competitors === undefined ? [] : input.competitors;
   if (!Array.isArray(rawPrompts)) return { ok: false, reason: 'invalid_prompt' };
   if (!Array.isArray(rawCompetitors)) return { ok: false, reason: 'invalid_competitor' };
+  // Repeats are found with Sets (one pass), so a long list costs no more than its length.
   const prompts = [];
+  const seenPrompts = new Set();
   for (let i = 0; i < rawPrompts.length; i++) {
     const p = parsePrompt(rawPrompts[i]);
     if (!p.ok) return { ...p, prompt: i };
-    if (prompts.some(o => o.kind === p.kind && o.text === p.text)) return { ok: false, reason: 'duplicate_prompt', prompt: i };
+    const key = `${p.kind}\n${p.text}`;
+    if (seenPrompts.has(key)) return { ok: false, reason: 'duplicate_prompt', prompt: i };
+    seenPrompts.add(key);
     prompts.push({ kind: p.kind, text: p.text });
   }
   const competitors = [];
+  const seenCompetitors = new Set();
   for (let i = 0; i < rawCompetitors.length; i++) {
     const c = parseCompetitor(rawCompetitors[i]);
     if (!c.ok) return { ...c, competitor: i };
-    if (competitors.some(o => o.name.toLowerCase() === c.name.toLowerCase())) return { ok: false, reason: 'duplicate_competitor', competitor: i };
+    const key = c.name.toLowerCase();
+    if (seenCompetitors.has(key)) return { ok: false, reason: 'duplicate_competitor', competitor: i };
+    seenCompetitors.add(key);
     competitors.push({ name: c.name, aliases: c.aliases });
   }
-  return { ok: true, name, domain, aliases, prompts, competitors };
+  return { ok: true, name, domain, aliases, ...details, prompts, competitors };
 }

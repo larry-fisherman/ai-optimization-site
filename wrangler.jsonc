@@ -58,6 +58,9 @@
 		// The small model that picks the real business names out of a category answer (worker/lib/names.js), about
 		// $0.00004 a check. Empty switches it off: other names then come from the list-line rule.
 		"NAMES_MODEL": "claude-haiku-5-5",
+		// The small model that suggests questions during the customer's setup (worker/lib/suggest.js), about $0.0003 to
+		// $0.0005 a call, at most 10 calls an account a day. Empty switches it off: the setup then offers the templates only.
+		"SUGGEST_MODEL": "claude-haiku-5-5",
 		// Daily checks. TRACKING_ENABLED is the switch: anything but "true" enqueues nothing (production: off until go-live).
 		"TRACKING_ENABLED": "false",
 		// UTC weekdays (0 Sunday to 6 Saturday, comma-separated) on which every engine (Claude, ChatGPT, Perplexity,
@@ -153,6 +156,9 @@
 				// The small model that picks the real business names out of a category answer (worker/lib/names.js), about
 				// $0.00004 a check. Empty switches it off: other names then come from the list-line rule.
 				"NAMES_MODEL": "claude-haiku-5-5",
+				// The small model that suggests questions during the customer's setup (worker/lib/suggest.js), about $0.0003 to
+				// $0.0005 a call, at most 10 calls an account a day. Empty switches it off: the setup then offers the templates only.
+				"SUGGEST_MODEL": "claude-haiku-5-5",
 				// Daily checks. TRACKING_ENABLED is the switch: anything but "true" enqueues nothing.
 				"TRACKING_ENABLED": "true",
 				// UTC weekdays (0 Sunday to 6 Saturday) with live web search. Same as production.

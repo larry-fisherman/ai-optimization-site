@@ -10,7 +10,10 @@
    Midnight is the raised surface (inputs, panels, the Lens stage).
    Accessible tints of Blue (derived, for text):
      blue-600 #2563EB · blue-700 #1D4ED8 · blue-400 #60A5FA · slate #4B5563.
-   One dark theme on every page. Contrast (WCAG 2.x, measured):
+   One dark theme on every marketing page and the sign-in page; the app pages
+   (dashboard.html from Phase 11B, owner.html from 11C) use the light app
+   theme below (--app-*), under the same header and footer markup.
+   Contrast (WCAG 2.x, measured):
      mist on night 14.2 · mist on midnight 12.5
      fg-soft (mist at .66) on night 6.7 · on midnight 6.2
        · on the bloom's brightest point (blue at .22 over night, #12315A) 5.5
@@ -39,6 +42,25 @@
        375, "Free AI check" at 768; non-text, ≥ 3)
      print / light contexts: charcoal on white 14.7 · slate on white 7.6
        · blue-700 on white 6.7 · midnight on white 15.5
+   Light app theme (Phase 11B, D21 (a), D22; two new neutrals: cloud #F4F6FA,
+   the canvas, and steel #7F8898, the boundary grey; three status hues used only
+   beside a word and an icon: green-700 #15803D, amber-700 #B45309,
+   red-700 #B91C1C). Measured (WCAG 2.x):
+     text: charcoal on white 14.7 · on cloud 13.6 · on the active nav tint
+       (blue at .10 over white, #EBF3FE) 13.1
+       · slate on white 7.6 · on cloud 7.0 (nothing lighter for text)
+       · blue-700 on white 6.7 · on cloud 6.2 · on the nav tint 6.0
+       · white on blue-600 (filled buttons) 5.2 · white on midnight 15.5
+       · mist on midnight (help card) 12.5
+       · green-700 on white 5.0 · amber-700 5.0 · red-700 6.5
+     boundaries (non-text, WCAG 1.4.11 ≥ 3, and the project rule for cards and
+       tables): steel on white 3.6 · on cloud 3.3 (cards, tables, inputs,
+       selects, buttons, segmented controls, row dividers, the chart axis and
+       the not-named bars) · blue (named bars) on white 3.7 · blue-600 (focus
+       ring, the active nav bar and pressed controls) on white 5.2 · on cloud 4.8
+       · mist (--app-divider) on white 1.2: decorative only, never a boundary
+     tools/browser/app-contrast.mjs measures every section and state at 375,
+       768 and 1440 against the rendered pixels (see README, Browser checks).
    Rules: raw Blue (#3B82F6) is for fills, graphics, the logo, the bloom and
    small dots only — never text. Blue text, where any remains, is blue-400 on
    night or Midnight. Hairlines (--line, --line-strong, --grid-line) are
@@ -79,6 +101,14 @@
   --blue-700: #1D4ED8;
   --slate: #4B5563;
 
+  /* --- light app theme neutrals (Phase 11B; see the header) --- */
+  --cloud: #F4F6FA;
+  --steel: #7F8898;
+  /* --- status hues: only beside a word and an icon, never alone --- */
+  --green-700: #15803D;
+  --amber-700: #B45309;
+  --red-700: #B91C1C;
+
   /* --- fictional mock (not Legible's brand): the saas client's chart remainder --- */
   --mock-chart-rest: #CDC6FD;
 
@@ -93,6 +123,41 @@
   --field-line: rgba(229, 231, 235, .45); /* ≥ 3:1 against the field and the panel (measured 3.8 / 3.4) */
   --accent-text: var(--blue-400);
   --focus: var(--blue-400);
+
+  /* --- the light app theme (dashboard, owner area from 11C); figures in the header --- */
+  --app-canvas: var(--cloud);
+  --app-surface: var(--white);
+  --app-surface-muted: var(--cloud);           /* table headers, quiet panels */
+  --app-fg: var(--charcoal);                    /* 14.7 on white */
+  --app-fg-muted: var(--slate);                 /* 7.6 on white, 7.0 on cloud */
+  --app-border: var(--steel);                   /* 3.6 on white, 3.3 on cloud */
+  --app-divider: var(--mist);                   /* decorative only */
+  --app-accent-text: var(--blue-700);           /* 6.7 */
+  --app-accent-fill: var(--blue-600);
+  --app-on-accent: var(--white);                /* 5.2 on blue-600 */
+  --app-accent-tint: rgba(59, 130, 246, .10);   /* #EBF3FE over white */
+  --app-focus: var(--blue-600);                 /* 5.2 on white, 4.8 on cloud */
+  --app-nav-bg: var(--white);
+  --app-nav-fg: var(--charcoal);
+  --app-nav-fg-muted: var(--slate);
+  --app-nav-active-bg: var(--app-accent-tint);
+  --app-nav-active-fg: var(--blue-700);         /* 6.0 on the tint */
+  --app-nav-active-bar: var(--blue-600);
+  --app-chart-named: var(--blue);               /* 3.7 on white */
+  --app-chart-not-named: var(--steel);          /* 3.6 on white; a 1px white gap between the two */
+  --app-chart-axis: var(--steel);
+  --app-chart-grid: var(--mist);                /* decorative */
+  --app-status-ok: var(--green-700);
+  --app-status-warn: var(--amber-700);
+  --app-status-bad: var(--red-700);
+  --app-shadow: 0 1px 2px rgba(31, 41, 55, .06), 0 1px 3px rgba(31, 41, 55, .04);
+  --app-shadow-pop: 0 20px 40px -12px rgba(31, 41, 55, .28);
+  --app-help-bg: linear-gradient(160deg, var(--blue-700) 0%, var(--midnight) 85%);
+  --app-sidebar-w: 15rem;
+  --app-rail-w: 4.5rem;
+  --app-tabbar-h: 4rem;
+  --app-radius: 16px;
+  --app-fs-kpi: 1.75rem;
 
   /* --- gradients --- */
   --bloom: radial-gradient(closest-side, rgba(59, 130, 246, .22), rgba(59, 130, 246, .08) 55%, rgba(59, 130, 246, 0));

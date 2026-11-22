@@ -143,24 +143,33 @@ export function joinList(items) {
   return items.slice(0, -1).join(', ') + ' and ' + items[items.length - 1];
 }
 
-// Bar positions in viewBox units. The y scale's top is the largest day's total (at least 1).
-export function chartGeometry(points, view = VIEW) {
+// The gap between a day's named and not-named segments, in viewBox units (Phase 11B, WCAG 1.4.11): the card's
+// surface shows through it, so each segment is bounded by the surface, against which each meets 3:1, rather than
+// by the other segment. 5 units is about 2 CSS pixels at the narrowest chart (about 310 px wide for 720 units at
+// 375), so at least one whole pixel row of surface shows however the edges are anti-aliased (measured by
+// tools/browser/app-contrast.mjs). The bars are scaled over the plot height less this gap, so the tallest day still fits.
+export const SEGMENT_GAP = 5;
+
+// Bar positions in viewBox units. The y scale's top is the largest day's total (at least 1). A bar with both
+// segments has SEGMENT_GAP between them; the named segment always sits on the baseline.
+export function chartGeometry(points, view = VIEW, segmentGap = SEGMENT_GAP) {
   const plotW = view.width - view.left - view.right;
   const plotH = view.height - view.top - view.bottom;
   const max = Math.max(1, ...points.map(p => p.checks));
   const slot = points.length ? plotW / points.length : plotW;
   const gap = slot > 4 ? Math.min(2, slot * 0.2) : 0;
   const baseline = view.top + plotH;
-  const scale = v => (v / max) * plotH;
+  const scale = v => (v / max) * (plotH - segmentGap);
   const bars = points.map((p, i) => {
     const x = round(view.left + i * slot + gap / 2);
     const width = round(Math.max(slot - gap, 0.5));
     const namedH = round(scale(p.named));
     const notH = round(scale(p.notNamed));
+    const split = namedH > 0 && notH > 0 ? segmentGap : 0;
     return {
       day: p.day,
       named: { x, y: round(baseline - namedH), width, height: namedH },
-      notNamed: { x, y: round(baseline - namedH - notH), width, height: notH },
+      notNamed: { x, y: round(baseline - namedH - split - notH), width, height: notH },
     };
   });
   return { max, baseline, plotW, plotH, bars };
@@ -217,10 +226,17 @@ export function historyChart(days, engines, searchDays = [], kinds = chartKindTo
   svg.setAttribute('focusable', 'false');
   const art = el('g');
   art.setAttribute('aria-hidden', 'true');
-  // Grid line at the top value and the axis at zero, with their numbers.
-  art.append(line(VIEW.left, VIEW.top, VIEW.width - VIEW.right, VIEW.top, 'chart__grid'));
+  // Grid lines at the top value and half way (decorative), and the axis at zero, with their numbers. The values
+  // sit where the scale puts them (the plot height less the segment gap).
+  const top = round(g.baseline - (g.plotH - SEGMENT_GAP));
+  art.append(line(VIEW.left, top, VIEW.width - VIEW.right, top, 'chart__grid'));
+  if (g.max % 2 === 0) {
+    const mid = round(g.baseline - (g.plotH - SEGMENT_GAP) / 2);
+    art.append(line(VIEW.left, mid, VIEW.width - VIEW.right, mid, 'chart__grid'));
+    art.append(label(String(g.max / 2), VIEW.left - 8, mid, 'end', 'middle'));
+  }
   art.append(line(VIEW.left, g.baseline, VIEW.width - VIEW.right, g.baseline, 'chart__axis'));
-  art.append(label(String(g.max), VIEW.left - 8, VIEW.top, 'end', 'middle'));
+  art.append(label(String(g.max), VIEW.left - 8, top, 'end', 'middle'));
   art.append(label('0', VIEW.left - 8, g.baseline, 'end', 'middle'));
   for (const bar of g.bars) {
     if (bar.named.height > 0) art.append(rect(bar.named, 'chart__named'));

@@ -281,8 +281,8 @@ test('prompts: one row per prompt and engine in plan order, counted in SQL; 3 D1
     brand: ids.brandA,
     engines: ENGINE_LIST.starter,
     prompts: [
-      { id: ids.p1, kind: 'category', text: 'Which bookkeepers would you recommend in Anytown?' },
-      { id: ids.p2, kind: 'brand', text: 'What do you know about Sample Ledger Co?' },
+      { id: ids.p1, kind: 'category', text: 'Which bookkeepers would you recommend in Anytown?', active: true },
+      { id: ids.p2, kind: 'brand', text: 'What do you know about Sample Ledger Co?', active: true },
     ],
     rows: [
       { promptId: ids.p1, engine: 'anthropic', checked: 2, positive: 1, failed: 0, skipped: 1, latest: { day: '2026-11-12', positive: false } },
@@ -327,8 +327,9 @@ test('prompts drill-down: a day’s answers and other names per engine, plan ord
   // The brand prompt's recognised result.
   const brandPrompt = (await counted(env, `/api/dashboard/prompts?prompt=${ids.p2}&day=2026-11-10`, cookie)).body;
   assert.deepEqual([brandPrompt.answers[0].named, brandPrompt.answers[0].recognised], [null, true]);
-  // An inactive prompt, and a prompt of an inactive brand, answer 404 like an inactive brand does elsewhere.
-  assert.equal((await get(env, `/api/dashboard/prompts?prompt=${ids.off}&day=2026-11-10`, cookie)).status, 404);
+  // A removed (inactive) prompt of an active brand still opens (Phase 11A: its past answers stay readable); a prompt
+  // of an inactive brand answers 404 like an inactive brand does elsewhere.
+  assert.equal((await get(env, `/api/dashboard/prompts?prompt=${ids.off}&day=2026-11-10`, cookie)).status, 200);
   const oldPrompt = await addPrompt(env.DB, ids.a, ids.oldBrand, 'category', 'A question of the old brand');
   assert.equal((await get(env, `/api/dashboard/prompts?prompt=${oldPrompt}&day=2026-11-10`, cookie)).status, 404);
   await env.DB.prepare('UPDATE brands SET active = 0 WHERE id = ?').bind(ids.brandA).run();
@@ -337,6 +338,45 @@ test('prompts drill-down: a day’s answers and other names per engine, plan ord
   for (const qs of ['?prompt=x&day=2026-11-10', `?prompt=${ids.p1}`, `?day=2026-11-10`, `?prompt=${ids.p1}&day=2026-11-31`]) {
     assert.equal((await get(env, `/api/dashboard/prompts${qs}`, cookie)).status, 400, qs);
   }
+});
+
+test('removed questions (Phase 11A): listed after the active ones with their counts while they have checks in the raw window, and their day view opens; still 3 and 2 D1 calls', async () => {
+  const { env, ids } = await world();
+  const cookie = await signIn(env, ids.a);
+  // `off` was checked on 2026-11-11 before it was removed; another removed question was checked only long ago.
+  await addCheck(env.DB, { account: ids.a, brand: ids.brandA, prompt: ids.off, kind: 'category', engine: 'openai', day: '2026-11-11', positive: 1, answer: 'An old answer.', names: [['Harbour Lane', false]] });
+  const older = await addPrompt(env.DB, ids.a, ids.brandA, 'category', 'A question removed long ago', 0);
+  await addCheck(env.DB, { account: ids.a, brand: ids.brandA, prompt: older, kind: 'category', engine: 'openai', day: '2026-09-01', positive: 1 });
+  // Account B's removed question, with a check in the window.
+  const offB = await addPrompt(env.DB, ids.b, ids.brandB, 'category', 'A removed question of account B', 0);
+  await addCheck(env.DB, { account: ids.b, brand: ids.brandB, prompt: offB, kind: 'category', engine: 'openai', day: '2026-11-11', answer: 'Account B removed answer' });
+
+  const { calls, body } = await counted(env, `/api/dashboard/prompts?from=${FROM}&to=${TO}`, cookie);
+  assert.equal(calls, 3);
+  assert.deepEqual(body.prompts, [
+    { id: ids.p1, kind: 'category', text: 'Which bookkeepers would you recommend in Anytown?', active: true },
+    { id: ids.p2, kind: 'brand', text: 'What do you know about Sample Ledger Co?', active: true },
+    { id: ids.off, kind: 'category', text: 'An old question', active: false },
+  ], 'the removed question follows the active ones; the one checked only before the window is left out');
+  const offRows = body.rows.filter(r => r.promptId === ids.off);
+  assert.deepEqual(offRows.map(r => [r.engine, r.checked, r.positive, r.latest]), [
+    ['anthropic', 0, 0, null], ['openai', 1, 1, { day: '2026-11-11', positive: true }], ['gemini', 0, 0, null],
+  ]);
+  // A window that holds none of its checks leaves it out.
+  assert.deepEqual((await counted(env, '/api/dashboard/prompts?from=2026-11-12&to=2026-11-12', cookie)).body.prompts.map(p => p.id), [ids.p1, ids.p2]);
+
+  const day = await counted(env, `/api/dashboard/prompts?prompt=${ids.off}&day=2026-11-11`, cookie);
+  assert.equal(day.calls, 2);
+  assert.deepEqual(day.body.prompt, { id: ids.off, brand: ids.brandA, kind: 'category', text: 'An old question' });
+  assert.deepEqual(day.body.answers[1], { engine: 'openai', status: 'ok', error: null, answer: 'An old answer.', named: true, recognised: null, model: 'model-x', mode: null, citations: [], otherNames: [{ name: 'Harbour Lane', tracked: false }] });
+
+  // Another account's removed question stays 404 and out of the list, both ways.
+  assert.equal((await get(env, `/api/dashboard/prompts?prompt=${offB}&day=2026-11-11`, cookie)).status, 404);
+  const cookieB = await signIn(env, ids.b);
+  assert.equal((await get(env, `/api/dashboard/prompts?prompt=${ids.off}&day=2026-11-11`, cookieB)).status, 404);
+  const listB = await (await get(env, `/api/dashboard/prompts?from=${FROM}&to=${TO}`, cookieB)).json();
+  assert.deepEqual(listB.prompts.map(p => [p.id, p.active]), [[ids.pB, true], [offB, false]]);
+  assert.ok(!JSON.stringify(body).includes('account B'));
 });
 
 test('cross-account: every id parameter of another account answers 404 and reveals nothing; no account id is read from the client', async () => {

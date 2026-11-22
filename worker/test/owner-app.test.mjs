@@ -5,6 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  brandNameOf, withOpenHelp, helpFlag, setupByText, helpTopicLabel, helpLine, helpState, MAX_NAME,
   formatUsd, formatWhen, monthName, statusLabel, isRunning, latestReportText, usedOf, planName,
   sortAccounts, nextSort, filterAccounts, SORT_KEYS,
   setupModel, setupBody, setupProblems, promptCount, domainOf, splitAliases, emptyBrand, saveErrorText,
@@ -75,7 +76,7 @@ const LIMITS = { prompts: 3, brands: 1, competitors: 1, engines: 3 };
 test('owner: the setup form’s model round-trips into the body the token API takes', () => {
   const model = setupModel(ACCOUNT);
   assert.deepEqual(model, [{
-    name: 'Sample Ledger Co.', domain: 'sampleledger.example', aliases: 'Sample Ledger, SLC Books',
+    name: 'Sample Ledger Co.', domain: 'sampleledger.example', aliases: 'Sample Ledger, SLC Books', category: '', location: '',
     prompts: [{ kind: 'category', text: 'Which bookkeepers?' }, { kind: 'brand', text: 'What about Sample Ledger?' }],
     competitors: [{ name: 'Example Books', aliases: 'Ex Books' }],
   }]);
@@ -85,7 +86,7 @@ test('owner: the setup form’s model round-trips into the body the token API ta
   assert.deepEqual(setupBody(7, model), {
     accountId: 7,
     brands: [{
-      name: 'Sample Ledger Co.', domain: 'sampleledger.example', aliases: ['Sample Ledger', 'SLC Books'],
+      name: 'Sample Ledger Co.', domain: 'sampleledger.example', aliases: ['Sample Ledger', 'SLC Books'], category: '', location: '',
       prompts: [{ kind: 'category', text: 'Which bookkeepers?' }, { kind: 'brand', text: 'What about Sample Ledger?' }],
       competitors: [{ name: 'Example Books', aliases: ['Ex Books'] }],
     }],
@@ -171,4 +172,57 @@ test('owner: the digest lines as label and value rows, and the two days offered'
   ]);
   assert.deepEqual(digestRows([]), []);
   assert.deepEqual(digestDays(Date.UTC(2026, 10, 1, 2)), ['2026-11-01', '2026-10-31']);
+});
+
+// --- Phase 11A-1: category and location, who set the account up, help requests ---
+
+test('owner: a brand’s category and location round-trip; "" clears; over 80 characters is a problem before saving', () => {
+  const model = setupModel({ brands: [{ ...ACCOUNT.brands[0], category: 'bookkeepers', location: 'Anytown' }] });
+  assert.deepEqual([model[0].category, model[0].location], ['bookkeepers', 'Anytown']);
+  model[0].category = '  small business bookkeepers ';
+  model[0].location = '';
+  const body = setupBody(7, model);
+  assert.deepEqual([body.brands[0].category, body.brands[0].location], ['small business bookkeepers', '']);
+  assert.deepEqual(setupBody(7, [{ ...emptyBrand(), name: 'A', domain: 'a.example' }]).brands[0], { name: 'A', domain: 'a.example', aliases: [], category: '', location: '', prompts: [], competitors: [] });
+  assert.deepEqual(setupProblems(model, LIMITS), []);
+  model[0].category = 'c'.repeat(MAX_NAME + 1);
+  model[0].location = 'l'.repeat(MAX_NAME + 1);
+  assert.deepEqual(setupProblems(model, LIMITS).map(p => p.message), [
+    'What the business does must be at most 80 characters.', 'Where its customers are must be at most 80 characters.',
+  ]);
+  assert.equal(saveErrorText({ error: 'invalid_brand_location', brand: 0 }), 'Not saved: where its customers are must be at most 80 characters (brand 1).');
+  assert.equal(saveErrorText({ error: 'help_not_found' }), 'Not saved: that request is already resolved.');
+});
+
+test('owner: who set the account up, in words', () => {
+  const at = '2026-11-21T10:00:00.000Z';
+  assert.equal(setupByText('customer', at), 'Set up by the customer, on 21 Nov 2026, 10:00 UTC');
+  assert.equal(setupByText('owner', Date.parse(at)), 'Set up by Legible, on 21 Nov 2026, 10:00 UTC');
+  assert.equal(setupByText('token', at), 'Set up by the admin tool, on 21 Nov 2026, 10:00 UTC');
+  assert.equal(setupByText(null, at), 'Set up on 21 Nov 2026, 10:00 UTC', 'saved before 0011: not known who');
+  assert.equal(setupByText('customer', null), 'Not yet');
+});
+
+test('owner: the help flag and filter, and a request’s lines', () => {
+  const accounts = [{ id: 1, helpOpen: 0 }, { id: 2, helpOpen: 2 }, { id: 3, helpOpen: 1 }, { id: 4 }];
+  assert.deepEqual(withOpenHelp(accounts).map(a => a.id), [2, 3]);
+  assert.deepEqual(withOpenHelp(null), []);
+  assert.deepEqual([helpFlag(0), helpFlag(1), helpFlag(3), helpFlag(undefined)], ['', 'Help requested', 'Help requested (3)', '']);
+  assert.deepEqual(['setup', 'questions', 'website', 'other', 'new'].map(helpTopicLabel), ['Setting up', 'Questions', 'Website change', 'Something else', 'new']);
+  const r = { id: 5, accountId: 2, email: 'a@brand.test', topic: 'website', message: 'Hi', createdAt: '2026-11-20T09:30:00.000Z', resolvedAt: null };
+  assert.equal(helpLine(r), 'Website change · 20 Nov 2026, 09:30 UTC');
+  assert.equal(helpLine(r, true), 'a@brand.test (#2) · Website change · 20 Nov 2026, 09:30 UTC');
+  assert.deepEqual([helpState(r), helpState({ ...r, resolvedAt: '2026-11-21T08:00:00.000Z' })], ['Open', 'Resolved on 21 Nov 2026, 08:00 UTC']);
+});
+
+test('owner: the setup body carries the version it was loaded with; a stale save and a name clash in words; a brand name as the Worker stores it', () => {
+  const model = setupModel(ACCOUNT);
+  assert.equal(setupBody(7, model, false, 1763000000000).version, 1763000000000);
+  assert.equal(setupBody(7, model, false, null).version, null, 'an account not set up yet');
+  assert.ok(!('version' in setupBody(7, model)), 'none given: none sent');
+  assert.equal(saveErrorText({ error: 'setup_changed' }),
+    'Not saved: the setup was changed after this page loaded it (by the customer, or in another window or tab); reload the account to see the latest version, then make your change again.');
+  assert.equal(saveErrorText({ error: 'duplicate_brand_name' }), 'Not saved: another brand of this account already has that name.');
+  assert.deepEqual([brandNameOf('  Sample   Ledger Group '), brandNameOf(''), brandNameOf('   '), brandNameOf('x'.repeat(81)), brandNameOf('x'.repeat(80)).length],
+    ['Sample Ledger Group', null, null, null, 80]);
 });

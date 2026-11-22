@@ -4,7 +4,9 @@ import { createD1, migrationFiles } from './_d1.mjs';
 import {
   PLAN_LIMITS, limitsFor, enginesFor, canRun, canRead, countPrompts, overLimit, parseLimits, costCapUsd,
 } from '../lib/plans.js';
-import { requireAdmin, handleAdminAccounts, handleAdminAccount } from '../lib/admin.js';
+import { requireAdmin, handleAdminAccounts, handleAdminAccount, setupAccount } from '../lib/admin.js';
+import { countD1 } from './_queue.mjs';
+import { cleanupTracking, HELP_RETENTION_DAYS } from '../lib/retention.js';
 import worker from '../index.js';
 import { parseBrand, parsePrompt, parseCompetitor, parseDomain, cleanText } from '../lib/validate.js';
 
@@ -240,6 +242,23 @@ test('parseBrand: name, domain, aliases, prompts and competitors', () => {
   assert.equal(parseBrand({ ...base, competitors: [{ name: 'B' }, { name: 'b' }] }).reason, 'duplicate_competitor');
   assert.equal(parseBrand({ ...base, competitors: [{}] }).reason, 'invalid_competitor_name');
   for (const bad of [null, 'A', []]) assert.equal(parseBrand(bad).reason, 'invalid_brand');
+});
+
+test('parseBrand: optional category and location, 1 to 80 characters after cleaning; "" or null clears; left out keeps', () => {
+  const base = { name: 'A', domain: 'a.example' };
+  assert.deepEqual(parseBrand({ ...base, category: ' family law​ solicitors ', location: 'Anytown\n' }),
+    { ok: true, name: 'A', domain: 'a.example', aliases: [], category: 'family law solicitors', location: 'Anytown', prompts: [], competitors: [] });
+  const omitted = parseBrand(base);
+  assert.equal('category' in omitted || 'location' in omitted, false, 'left out: no key, so the stored value stays');
+  for (const clear of ['', '   ', '​', null]) {
+    const b = parseBrand({ ...base, category: clear, location: clear });
+    assert.deepEqual([b.ok, b.category, b.location], [true, null, null], JSON.stringify(clear));
+  }
+  assert.equal(parseBrand({ ...base, category: 'x'.repeat(80) }).category.length, 80);
+  for (const bad of ['x'.repeat(81), 7, ['a'], {}, true]) {
+    assert.deepEqual(parseBrand({ ...base, category: bad }), { ok: false, reason: 'invalid_brand_category' }, JSON.stringify(bad));
+    assert.deepEqual(parseBrand({ ...base, location: bad }), { ok: false, reason: 'invalid_brand_location' }, JSON.stringify(bad));
+  }
 });
 
 // --- Admin setup (worker/lib/admin.js) ---
@@ -712,4 +731,147 @@ test('admin: inactive_since is set when the status stops being runnable, kept, a
   assert.equal(await db.prepare('SELECT inactive_since FROM accounts').first('inactive_since'), NOW + 6);
   // A new account created in a non-runnable status starts its clock at once.
   assert.equal(await at({ ...seed(), email: 'late@brand.test', status: 'incomplete' }, NOW + 7), NOW + 7);
+});
+
+// --- setupAccount's options (Phase 11A-1: the customer's own setup) ---
+
+const accountRow = (db, id = 1) => db.prepare('SELECT * FROM accounts WHERE id = ?').bind(id).first();
+const answer = async res => ({ status: res.status, body: await res.json() });
+
+test('setupAccount: setupBy is stamped into accounts.setup_by, token by default', async () => {
+  const db = createD1();
+  const env = { ...ADMIN_ENV, DB: db };
+  assert.equal((await setup(env, seed())).status, 200);
+  assert.equal((await accountRow(db)).setup_by, 'token');
+  for (const by of ['owner', 'customer', 'token']) {
+    const res = await answer(await setupAccount(env, { accountId: 1, brands: seed().brands }, NOW + 1, { setupBy: by }));
+    assert.deepEqual([res.status, (await accountRow(db)).setup_by], [200, by]);
+  }
+  // A new account made by the token API is stamped too.
+  const made = await answer(await setupAccount(env, { ...seed(), email: 'new@brand.test' }, NOW));
+  assert.deepEqual([made.status, made.body.created, (await accountRow(db, made.body.account.id)).setup_by], [200, true, 'token']);
+  await assert.rejects(setupAccount(env, { accountId: 1, brands: [] }, NOW, { setupBy: 'admin' }), /setup_by_invalid/);
+});
+
+test('setupAccount: opts.account skips the lookup (3 D1 calls) and refuses a selector or address in the body', async () => {
+  const db = createD1();
+  await setup({ ...ADMIN_ENV, DB: db }, seed());
+  await setup({ ...ADMIN_ENV, DB: db }, { ...seed(), email: 'other@brand.test' });
+  const account = await accountRow(db, 1);
+  const counted = countD1(db);
+  const body = seed();
+  body.brands[0].prompts.pop();
+  const res = await answer(await setupAccount({ ...ADMIN_ENV, DB: counted }, { brands: body.brands }, NOW + 5, { account, setupBy: 'customer' }));
+  assert.equal(counted.counter.calls, 3, 'the existing rows, the write batch and the read back');
+  assert.deepEqual([res.status, res.body.account.id, res.body.account.promptsUsed, res.body.account.setupAt, res.body.created], [200, 1, 4, NOW + 5, false]);
+  // Account 2 is untouched.
+  assert.equal(await count(db, 'SELECT COUNT(*) AS n FROM prompts WHERE account_id = 2 AND active = 1'), 5);
+  for (const extra of [{ accountId: 2 }, { accountId: 1 }, { customerId: 'cus_x' }, { email: 'other@brand.test' }, { email: account.email }]) {
+    const r = await answer(await setupAccount({ ...ADMIN_ENV, DB: db }, { ...extra, brands: body.brands }, NOW + 6, { account }));
+    assert.deepEqual([r.status, r.body.error], [400, 'invalid_field'], JSON.stringify(extra));
+  }
+  assert.equal((await accountRow(db, 1)).setup_at, NOW + 5, 'nothing of the refused bodies was applied');
+  assert.equal((await accountRow(db, 2)).setup_at, NOW);
+});
+
+test('setupAccount: lockBrands refuses a removed brand, a changed website or a rename with brand_locked; new other names, a new brand and re-added questions keep ids', async () => {
+  const db = createD1();
+  const env = { ...ADMIN_ENV, DB: db };
+  const first = await (await setup(env, { ...seed(), tier: 'growth' })).json();
+  const brandId = first.brands[0].id;
+  const promptIds = first.brands[0].prompts.map(p => p.id);
+  const save = async (brands, now = NOW + 10) => answer(await setupAccount(env, { brands }, now, { account: await accountRow(db), lockBrands: true, setupBy: 'customer' }));
+
+  // Removing the brand, or changing its website (a different domain is a different brand), is refused.
+  for (const brands of [[], [{ ...seed().brands[0], domain: 'newsite.example' }], [{ name: 'Other', domain: 'other.example', prompts: [{ kind: 'brand', text: 'Q?' }] }]]) {
+    const r = await save(brands);
+    assert.deepEqual([r.status, r.body], [400, { ok: false, error: 'brand_locked', domain: 'sampleledger.example', field: 'domain' }], JSON.stringify(brands).slice(0, 60));
+  }
+  // Renaming it is refused too (owner decision, 2026-11-21); case and surrounding spaces do not count as a rename.
+  let r = await save([{ ...seed().brands[0], name: 'Sample Ledger Company' }]);
+  assert.deepEqual([r.status, r.body], [400, { ok: false, error: 'brand_locked', domain: 'sampleledger.example', field: 'name' }]);
+  assert.equal((await accountRow(db)).setup_at, NOW, 'nothing written');
+  assert.equal(await count(db, 'SELECT COUNT(*) AS n FROM brands'), 1);
+
+  // New other names keep the brand's id; a second brand within the limit is fine; a removed question is switched off.
+  const renamed = seed().brands[0];
+  renamed.name = ' SAMPLE LEDGER CO. ';
+  renamed.aliases = ['SLC Books'];
+  const removed = renamed.prompts.splice(1, 1)[0];
+  r = await save([renamed, { name: 'Second Brand', domain: 'second.example', prompts: [{ kind: 'brand', text: 'What is Second Brand?' }] }]);
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.body.brands.map(b => [b.id === brandId, b.aliases]), [[true, ['SLC Books']], [false, []]]);
+  assert.equal(await db.prepare('SELECT active FROM prompts WHERE id = ?').bind(promptIds[1]).first('active'), 0);
+  // Re-adding the removed question brings back its id and history.
+  renamed.prompts.splice(1, 0, removed);
+  r = await save([renamed, { name: 'Second Brand', domain: 'second.example', prompts: [{ kind: 'brand', text: 'What is Second Brand?' }] }], NOW + 20);
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.body.brands[0].prompts.map(p => p.id), promptIds);
+  // Now both brands are locked.
+  r = await save([renamed]);
+  assert.deepEqual([r.status, r.body.error, r.body.domain, r.body.field], [400, 'brand_locked', 'second.example', 'domain']);
+  // Without the option (token API and owner area), a brand can still be removed.
+  assert.equal((await setup(env, { ...seed(), tier: 'growth' })).status, 200);
+  assert.equal(await count(db, 'SELECT COUNT(*) AS n FROM brands WHERE active = 1'), 1);
+});
+
+test('setupAccount: a brand’s category and location are written, kept when left out, and cleared by "" or null', async () => {
+  const db = createD1();
+  const env = { ...ADMIN_ENV, DB: db };
+  const stored = () => db.prepare('SELECT category, location FROM brands WHERE id = 1').first();
+  const body = seed();
+  body.brands[0].category = 'bookkeepers';
+  body.brands[0].location = 'Anytown';
+  const made = await (await setup(env, body)).json();
+  assert.deepEqual([made.brands[0].category, made.brands[0].location], ['bookkeepers', 'Anytown']);
+  assert.deepEqual(await stored(), { category: 'bookkeepers', location: 'Anytown' });
+  // Left out: kept.
+  assert.equal((await setup(env, seed())).status, 200);
+  assert.deepEqual(await stored(), { category: 'bookkeepers', location: 'Anytown' });
+  // Changed, then cleared.
+  body.brands[0].category = 'small business accountants';
+  body.brands[0].location = null;
+  await setup(env, body);
+  assert.deepEqual(await stored(), { category: 'small business accountants', location: null });
+  body.brands[0].category = '';
+  delete body.brands[0].location;
+  const out = await (await setup(env, body)).json();
+  assert.deepEqual(await stored(), { category: null, location: null });
+  assert.deepEqual([out.brands[0].category, out.brands[0].location], [null, null]);
+  // Bad values are refused with the brand named.
+  body.brands[0].location = 'x'.repeat(81);
+  assert.deepEqual(await (await setup(env, body)).json(), { ok: false, error: 'invalid_brand_location', brand: 0 });
+});
+
+// --- Retention of help requests (Phase 11A-1) ---
+
+test('retention: help requests resolved over 90 days ago go in the daily counts’ batch (no extra D1 call); open ones stay; the account purge takes the rest first', async () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  const db = createD1();
+  const env = { ...ADMIN_ENV, DB: db, RAW_RETENTION_DAYS: '90', ROLLUP_RETENTION_DAYS: '730', CANCELLED_RETENTION_DAYS: '30' };
+  await setup(env, seed()); // account 1, active
+  await setup(env, { ...seed(), email: 'gone@brand.test', status: 'canceled' }, NOW - 40 * DAY); // account 2, inactive 40 days
+  const help = (account, resolvedAt, created = NOW - 200 * DAY) => db.prepare(
+    "INSERT INTO help_requests (account_id, topic, message, created_at, resolved_at, resolved_by) VALUES (?, 'other', 'A note', ?, ?, ?) RETURNING id",
+  ).bind(account, created, resolvedAt, resolvedAt === null ? null : 1).first('id');
+  const old = await help(1, NOW - (HELP_RETENTION_DAYS + 1) * DAY);
+  const recent = await help(1, NOW - (HELP_RETENTION_DAYS - 1) * DAY);
+  const open = await help(1, null);
+  await help(2, null);
+  await help(2, NOW - DAY);
+  assert.equal(HELP_RETENTION_DAYS, 90);
+
+  const counted = countD1(db);
+  const out = await cleanupTracking({ ...env, DB: counted }, NOW);
+  assert.equal(out.accounts, 1, 'the cancelled account is purged');
+  assert.equal(counted.counter.calls, out.rounds, 'one D1 call per round, as before: the help delete adds none');
+  assert.deepEqual((await db.prepare('SELECT id, account_id FROM help_requests ORDER BY id').all()).results, [{ id: recent, account_id: 1 }, { id: open, account_id: 1 }]);
+  assert.ok(!(await db.prepare('SELECT id FROM help_requests WHERE id = ?').bind(old).first()));
+  assert.equal(await count(db, 'SELECT COUNT(*) AS n FROM accounts'), 1);
+
+  // With ROLLUP_RETENTION_DAYS off, the help delete rides in the expired sign-in rows' own batch.
+  await db.prepare('UPDATE help_requests SET resolved_at = ? WHERE id = ?').bind(NOW - 100 * DAY, recent).run();
+  const off = await cleanupTracking({ ...env, ROLLUP_RETENTION_DAYS: '', RAW_RETENTION_DAYS: '', CANCELLED_RETENTION_DAYS: '' }, NOW);
+  assert.equal(off.rounds, 1);
+  assert.deepEqual((await db.prepare('SELECT id FROM help_requests').all()).results, [{ id: open }]);
 });

@@ -5,7 +5,9 @@
 // 100,000 rows written a day and the 06:00 checks need that allowance too; a backlog continues the next night.
 // The foreign keys have no ON DELETE, so deletes go child-first. Expired sign-in links and sessions
 // (migrations/0005_auth.sql) are deleted on every run, whatever the retention vars say: they ride in the daily
-// counts' batch, so they cost no D1 call of their own, and get their own batch only when that part is off.
+// counts' batch, so they cost no D1 call of their own, and get their own batch only when that part is off. Help
+// requests (migrations/0011_self_serve.sql) resolved more than HELP_RETENTION_DAYS ago ride in the same batch, and an
+// account's help requests go with the account purge, before the account row.
 import { dayOf } from './pipeline.js';
 import { RUN_STATUSES } from './plans.js';
 
@@ -15,6 +17,7 @@ export const RAW_ROUNDS = 10;
 export const PURGE_ROUNDS = 12;
 export const PURGE_ACCOUNTS = 5;
 export const SUBSCRIPTION_CHUNK = 500;
+export const HELP_RETENTION_DAYS = 90;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 // A retention period in whole days: digits only, at least 1 ("1e3" and "90days" are not accepted). Empty or
@@ -71,6 +74,9 @@ export async function cleanupTracking(env, now = Date.now()) {
       WHERE s.updated_at < ? AND s.status NOT IN (${runMarks}) AND NOT EXISTS (SELECT 1 FROM accounts a WHERE a.customer_id = s.customer_id)
       LIMIT ${SUBSCRIPTION_CHUNK})`).bind(subCutoff, ...RUN_STATUSES));
   }
+  // Help requests resolved more than HELP_RETENTION_DAYS ago (D18). Open ones stay until resolved or purged with
+  // their account. Last in the list, so the counts below keep their places.
+  expired.push(db.prepare('DELETE FROM help_requests WHERE resolved_at IS NOT NULL AND resolved_at < ?').bind(now - HELP_RETENTION_DAYS * DAY_MS));
   const expiredCounts = results => {
     out.loginTokens = results[0].meta.changes;
     out.sessions = results[1].meta.changes;
@@ -99,8 +105,8 @@ export async function cleanupTracking(env, now = Date.now()) {
   // Everything for accounts that have not been runnable for longer than the period (accounts.inactive_since)
   // and whose status is not runnable now: the delete cannot be undone, so a stale inactive_since on an active
   // account is never enough. Each round removes up to RAW_CHUNK of the account's checks with their mentions;
-  // the smaller tables (team notes and monthly reports included), the account's sessions and sign-in links and
-  // the account row go in the round that finds no checks left.
+  // the smaller tables (team notes and monthly reports included), the account's sessions, sign-in links and help
+  // requests and the account row go in the round that finds no checks left.
   const goneDays = retentionDays(env.CANCELLED_RETENTION_DAYS, 'CANCELLED_RETENTION_DAYS');
   if (goneDays && budget > 0) {
     const cutoff = now - goneDays * DAY_MS;
@@ -129,6 +135,7 @@ export async function cleanupTracking(env, now = Date.now()) {
           db.prepare(`DELETE FROM brands WHERE account_id = ? AND ${empty}`).bind(id, id),
           db.prepare(`DELETE FROM sessions WHERE account_id = ? AND ${empty}`).bind(id, id),
           db.prepare(`DELETE FROM login_tokens WHERE account_id = ? AND ${empty}`).bind(id, id),
+          db.prepare(`DELETE FROM help_requests WHERE account_id = ? AND ${empty}`).bind(id, id),
           db.prepare(`DELETE FROM accounts WHERE id = ? AND ${empty} AND status NOT IN (${runMarks})`).bind(id, id, ...RUN_STATUSES),
         ];
         const accountAt = statements.length - 1;

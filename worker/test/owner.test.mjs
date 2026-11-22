@@ -327,8 +327,8 @@ const OWNER_ROUTES = Object.keys(routes).filter(p => routes[p].owner);
 
 test('every owner endpoint: owner session required (401), Origin on every write (403), no-store, no CORS', async () => {
   assert.deepEqual(OWNER_ROUTES.sort(), [
-    '/api/owner/account', '/api/owner/account/setup', '/api/owner/accounts', '/api/owner/me', '/api/owner/notes', '/api/owner/report',
-    '/api/owner/report/send', '/api/owner/reports', '/api/owner/today', '/api/owner/view-as',
+    '/api/owner/account', '/api/owner/account/setup', '/api/owner/accounts', '/api/owner/brand/domain', '/api/owner/brand/name', '/api/owner/help', '/api/owner/help/resolve',
+    '/api/owner/me', '/api/owner/notes', '/api/owner/report', '/api/owner/report/send', '/api/owner/reports', '/api/owner/today', '/api/owner/view-as',
   ]);
   for (const path of OWNER_ROUTES) assert.ok(!routes[path].auth && !routes[path].skipOrigin, path);
   const env = makeEnv();
@@ -351,7 +351,7 @@ test('every owner endpoint: owner session required (401), Origin on every write 
     assert.equal((await call(env, path, { method: other, cookie: owner, body: other === 'PUT' ? {} : undefined })).status, 405, `${other} ${path}`);
   }
   // Signed in, the reads answer 200, with no-store and no CORS header.
-  for (const path of ['/api/owner/me', '/api/owner/accounts', '/api/owner/account?id=1', '/api/owner/reports', '/api/owner/report?id=1', '/api/owner/today', `/api/owner/notes?brandId=1&month=${LAST_MONTH}`]) {
+  for (const path of ['/api/owner/me', '/api/owner/accounts', '/api/owner/account?id=1', '/api/owner/reports', '/api/owner/report?id=1', '/api/owner/today', `/api/owner/notes?brandId=1&month=${LAST_MONTH}`, '/api/owner/help']) {
     const res = await call(env, path, { cookie: owner });
     assert.equal(res.status, 200, path);
     assert.equal(res.headers.get('cache-control'), 'no-store');
@@ -381,14 +381,14 @@ test('accounts: every account with plan, status, setup, brands, prompts used and
   const [second, first] = out.accounts;
   assert.deepEqual(first, {
     id: 1, email: 'customer@brand.test', customerId: null, tier: 'starter', status: 'active', setup: true, setupAt: new Date(NOW).toISOString(),
-    brands: 1, promptsUsed: 2, promptsAllowed: 50, lastCheckAt: `${today}T06:00:00.000Z`,
+    setupBy: 'token', brands: 1, promptsUsed: 2, promptsAllowed: 50, lastCheckAt: `${today}T06:00:00.000Z`,
     spendUsd: 0.25,
-    latestReport: { month: LAST_MONTH, status: 'draft' },
+    latestReport: { month: LAST_MONTH, status: 'draft' }, helpOpen: 0,
   });
   assert.equal(first.spendUsd, 0.25, 'dollars, this month only (last month’s checks are not counted)');
   assert.deepEqual(second, {
     id: 2, email: 'second@brand.test', customerId: null, tier: 'pro', status: 'canceled', setup: false, setupAt: null,
-    brands: 0, promptsUsed: 0, promptsAllowed: 300, lastCheckAt: null, spendUsd: 0, latestReport: null,
+    setupBy: 'token', brands: 0, promptsUsed: 0, promptsAllowed: 300, lastCheckAt: null, spendUsd: 0, latestReport: null, helpOpen: 0,
   });
 });
 
@@ -488,6 +488,18 @@ test('setup: the token API’s rules exactly, for an existing account addressed 
   }
   assert.equal(await env.DB.prepare('SELECT COUNT(*) AS n FROM accounts').first('n'), 1);
   assert.deepEqual(await rows(env, 'SELECT tier, status, limits_json FROM accounts'), [{ tier: 'starter', status: 'active', limits_json: null }], 'nothing of the refused bodies was applied');
+});
+
+test('setup: stamps setup_by owner; the owner is not held by the customer’s brand lock (a brand can be removed or its domain replaced)', async () => {
+  const env = makeEnv();
+  await adminSetup(env, { ...SEED, tier: 'growth', brands: [SEED.brands[0], { name: 'Second Co.', domain: 'second.example' }] });
+  assert.equal(await env.DB.prepare('SELECT setup_by FROM accounts WHERE id = 1').first('setup_by'), 'token');
+  const owner = await signInOwner(env);
+  const res = await call(env, '/api/owner/account/setup', { method: 'POST', body: { accountId: 1, brands: [{ ...SEED.brands[0], domain: 'replaced.example' }] }, cookie: owner });
+  assert.equal(res.status, 200);
+  const out = await res.json();
+  assert.deepEqual(out.brands.map(b => b.domain), ['replaced.example']);
+  assert.equal(await env.DB.prepare('SELECT setup_by FROM accounts WHERE id = 1').first('setup_by'), 'owner');
 });
 
 // --- POST /api/owner/view-as ---
@@ -738,7 +750,7 @@ test('today: the digest figures for today or an earlier day, as JSON; sends noth
 const MIGRATIONS = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'migrations');
 
 test('0010: on a database with sign-in links and sessions, every row is kept as a customer row, with the indexes and the foreign key', async () => {
-  assert.equal(migrationFiles().at(-1), '0010_owner_sessions.sql');
+  assert.equal(migrationFiles().indexOf('0010_owner_sessions.sql'), 9, 'applied after 0009_search_failed.sql');
   const db = createD1({ migrate: false });
   for (const name of migrationFiles().filter(n => n < '0010')) db.sqlite.exec(readFileSync(join(MIGRATIONS, name), 'utf8'));
   db.sqlite.exec(`INSERT INTO accounts (id, email, normalised_email, tier, status, created_at, updated_at) VALUES (1, 'a@brand.test', 'a@brand.test', 'starter', 'active', 1, 1), (2, 'b@brand.test', 'b@brand.test', 'growth', 'canceled', 1, 1)`);
@@ -797,4 +809,239 @@ test('retention: the account purge leaves owner rows alone; expired owner sessio
   assert.deepEqual(await rows(env, 'SELECT kind, account_id, owner_email FROM sessions'), [{ kind: 'owner', account_id: null, owner_email: OWNER }], 'the view session went with its account');
   assert.deepEqual(await rows(env, 'SELECT kind, owner_email FROM login_tokens'), [{ kind: 'owner', owner_email: OWNER }]);
   assert.equal((await call(env, '/api/owner/me', { cookie: owner })).status, 200);
+});
+
+// --- Help requests and "Change website" (Phase 11A-1) ---
+
+const addHelp = (env, account, topic, message, at, resolvedAt = null) => env.DB.prepare(
+  'INSERT INTO help_requests (account_id, topic, message, created_at, resolved_at, resolved_by) VALUES (?, ?, ?, ?, ?, ?) RETURNING id',
+).bind(account, topic, message, at, resolvedAt, resolvedAt === null ? null : 1).first('id');
+
+test('help: the accounts list flags open requests; the list across accounts and the account’s own; resolve stamps the owner’s number; 2, 4, 2 and 2 D1 calls', async () => {
+  const env = makeEnv(); // OWNER_EMAILS: boss is 1, second is 2
+  await adminSetup(env, SEED);
+  await adminSetup(env, { ...SEED, email: 'other@brand.test', brands: [{ ...SEED.brands[0], domain: 'other.example' }] });
+  const at = Date.UTC(2026, 10, 20, 9, 30);
+  const h1 = await addHelp(env, 1, 'website', 'Please change my site to <new.example>', at);
+  const h2 = await addHelp(env, 1, 'questions', null, at + 1000);
+  const h3 = await addHelp(env, 2, 'other', 'Hello', at + 2000);
+  await addHelp(env, 2, 'setup', 'Old and done', at - DAY, at - 1000);
+  const owner = await signInOwner(env, 'second@legible.test');
+
+  let counted = { ...env, DB: countD1(env.DB) };
+  const list = await (await call(counted, '/api/owner/accounts', { cookie: owner })).json();
+  assert.equal(counted.DB.counter.calls, 2);
+  assert.deepEqual(list.accounts.map(a => [a.id, a.helpOpen]), [[2, 1], [1, 2]], 'resolved requests are not counted');
+
+  counted = { ...env, DB: countD1(env.DB) };
+  const open = await (await call(counted, '/api/owner/help', { cookie: owner })).json();
+  assert.equal(counted.DB.counter.calls, 2);
+  assert.deepEqual(open, { ok: true, truncated: false, requests: [
+    { id: h3, accountId: 2, email: 'other@brand.test', topic: 'other', message: 'Hello', createdAt: new Date(at + 2000).toISOString() },
+    { id: h2, accountId: 1, email: 'customer@brand.test', topic: 'questions', message: null, createdAt: new Date(at + 1000).toISOString() },
+    { id: h1, accountId: 1, email: 'customer@brand.test', topic: 'website', message: 'Please change my site to <new.example>', createdAt: new Date(at).toISOString() },
+  ] }, 'open only, newest first, the text as stored (the page shows it as text)');
+
+  counted = { ...env, DB: countD1(env.DB) };
+  const account = await (await call(counted, '/api/owner/account?id=1', { cookie: owner })).json();
+  assert.equal(counted.DB.counter.calls, 4, 'still 4: the help requests ride in the figures batch');
+  assert.equal(account.account.setupBy, 'token');
+  assert.deepEqual(account.help.map(h => [h.id, h.topic, h.resolvedAt]), [[h2, 'questions', null], [h1, 'website', null]]);
+  assert.ok(!JSON.stringify(account.help).includes('Hello'), 'another account’s requests are not shown');
+
+  counted = { ...env, DB: countD1(env.DB) };
+  let res = await call(counted, '/api/owner/help/resolve', { method: 'POST', body: { id: h1 }, cookie: owner });
+  assert.equal(counted.DB.counter.calls, 2);
+  assert.deepEqual([res.status, await res.json()], [200, { ok: true, id: h1 }]);
+  const stamped = await rows(env, 'SELECT resolved_at, resolved_by FROM help_requests WHERE id = ?', h1);
+  assert.ok(stamped[0].resolved_at > 0);
+  assert.equal(stamped[0].resolved_by, 2, 'the owner’s position in OWNER_EMAILS, not the address');
+  // Already resolved, or none: 404; malformed: 400.
+  for (const id of [h1, 999]) assert.equal((await call(env, '/api/owner/help/resolve', { method: 'POST', body: { id }, cookie: owner })).status, 404, String(id));
+  for (const id of [0, '1', null, 1.5]) assert.equal((await call(env, '/api/owner/help/resolve', { method: 'POST', body: { id }, cookie: owner })).status, 400, String(id));
+  assert.deepEqual((await (await call(env, '/api/owner/help', { cookie: owner })).json()).requests.map(r => r.id), [h3, h2]);
+  assert.deepEqual((await (await call(env, '/api/owner/accounts', { cookie: owner })).json()).accounts.map(a => [a.id, a.helpOpen]), [[2, 1], [1, 1]]);
+});
+
+test('change website: the brand keeps its id and its history; 404 and 409; only an active brand; 2 D1 calls', async () => {
+  const env = makeEnv();
+  await adminSetup(env, { ...SEED, tier: 'growth', brands: [SEED.brands[0], { name: 'Second Co.', domain: 'second.example' }] });
+  await adminSetup(env, { ...SEED, email: 'other@brand.test', brands: [{ ...SEED.brands[0], domain: 'other.example' }] }); // brand 3, account 2
+  const day = dayOf(NOW);
+  await addCheck(env, { prompt: 1, kind: 'category', engine: 'anthropic', day, positive: 1 });
+  const owner = await signInOwner(env);
+  const change = (body, e = env) => call(e, '/api/owner/brand/domain', { method: 'POST', body, cookie: owner });
+
+  const counted = { ...env, DB: countD1(env.DB) };
+  const res = await change({ brandId: 1, domain: 'https://www.NewLedger.example/about' }, counted);
+  assert.equal(counted.DB.counter.calls, 2);
+  assert.deepEqual([res.status, await res.json()], [200, { ok: true, brand: { id: 1, accountId: 1, name: 'Sample Ledger Co.', domain: 'newledger.example' } }]);
+  assert.deepEqual(await rows(env, 'SELECT id, domain, active FROM brands ORDER BY id'), [
+    { id: 1, domain: 'newledger.example', active: 1 }, { id: 2, domain: 'second.example', active: 1 }, { id: 3, domain: 'other.example', active: 1 },
+  ]);
+  assert.deepEqual(await rows(env, 'SELECT brand_id, prompt_id FROM checks'), [{ brand_id: 1, prompt_id: 1 }], 'its checks stay with it');
+  assert.deepEqual((await rows(env, 'SELECT brand_id, active FROM prompts WHERE account_id = 1 ORDER BY id')).map(p => [p.brand_id, p.active]), [[1, 1], [1, 1]]);
+  // The next setup save matches the brand by its new domain, so its id and prompts carry on.
+  const next = await adminSetup(env, { accountId: 1, brands: [{ ...SEED.brands[0], domain: 'newledger.example' }, { name: 'Second Co.', domain: 'second.example' }] });
+  assert.deepEqual(next.body.brands.map(b => b.id), [1, 2]);
+  assert.deepEqual(next.body.brands[0].prompts.map(p => p.id), [1, 2]);
+
+  // Another active brand of the same account has that domain: 409. Another account's brand may have it.
+  let r = await change({ brandId: 1, domain: 'second.example' });
+  assert.deepEqual([r.status, (await r.json()).error], [409, 'duplicate_brand']);
+  r = await change({ brandId: 1, domain: 'other.example' });
+  assert.equal(r.status, 200);
+  // The same domain again is fine.
+  assert.equal((await change({ brandId: 1, domain: 'other.example' })).status, 200);
+  // No such brand, or an inactive one: 404.
+  await env.DB.prepare('UPDATE brands SET active = 0 WHERE id = 2').run();
+  for (const brandId of [2, 99]) {
+    r = await change({ brandId, domain: 'fresh.example' });
+    assert.deepEqual([r.status, (await r.json()).error], [404, 'brand_not_found'], String(brandId));
+  }
+  assert.equal((await rows(env, 'SELECT domain FROM brands WHERE id = 2'))[0].domain, 'second.example');
+  for (const [body, error] of [
+    [{ brandId: '1', domain: 'a.example' }, 'invalid_brand_id'], [{ brandId: 0, domain: 'a.example' }, 'invalid_brand_id'],
+    [{ brandId: 1, domain: 'not a domain' }, 'invalid_brand_domain'], [{ brandId: 1 }, 'invalid_brand_domain'],
+    [{ brandId: 1, domain: 'a.example', accountId: 2 }, 'invalid_field'],
+  ]) {
+    r = await change(body);
+    assert.deepEqual([r.status, (await r.json()).error], [400, error], JSON.stringify(body));
+  }
+});
+
+test('help, resolve and change website: a customer session gets 401; each write logs its action and target, never text or an address', async () => {
+  const env = makeEnv();
+  await adminSetup(env, SEED);
+  const h = await addHelp(env, 1, 'website', 'Secret zebra message', NOW);
+  const customer = await signInCustomer(env, 1);
+  for (const [path, method, body] of [['/api/owner/help', 'GET'], ['/api/owner/help/resolve', 'POST', { id: h }], ['/api/owner/brand/domain', 'POST', { brandId: 1, domain: 'zebra.example' }]]) {
+    assert.equal((await call(env, path, { method, body, cookie: customer })).status, 401, path);
+  }
+  assert.deepEqual(await rows(env, 'SELECT resolved_at FROM help_requests'), [{ resolved_at: null }]);
+  assert.deepEqual(await rows(env, 'SELECT domain FROM brands'), [{ domain: 'sampleledger.example' }]);
+  const lines = [];
+  const realLog = console.log;
+  console.log = (...args) => { lines.push(args.join(' ')); };
+  try {
+    const owner = await signInOwner(env, 'second@legible.test');
+    await call(env, '/api/owner/help', { cookie: owner });
+    await call(env, '/api/owner/help/resolve', { method: 'POST', body: { id: h }, cookie: owner });
+    await call(env, '/api/owner/help/resolve', { method: 'POST', body: { id: h }, cookie: owner });
+    await call(env, '/api/owner/help/resolve', { method: 'POST', body: { id: 'x' }, cookie: owner });
+    await call(env, '/api/owner/brand/domain', { method: 'POST', body: { brandId: 1, domain: 'zebra.example' }, cookie: owner });
+    await call(env, '/api/owner/brand/domain', { method: 'POST', body: { brandId: 7, domain: 'zebra.example' }, cookie: owner });
+  } finally {
+    console.log = realLog;
+  }
+  assert.deepEqual(lines.filter(l => l.startsWith('owner_action')), [
+    `owner_action help_resolve request=${h} owner=2 status=200`,
+    `owner_action help_resolve request=${h} owner=2 status=404`,
+    'owner_action help_resolve request=- owner=2 status=400',
+    'owner_action brand_domain brand=1 owner=2 status=200',
+    'owner_action brand_domain brand=7 owner=2 status=404',
+  ]);
+  assert.ok(lines.every(l => !l.includes('@') && !/zebra/i.test(l)), 'no address, message or domain in any log line');
+});
+
+// --- Security review fixes (2026-11-21): "Change website" and "Rename brand" ---
+
+test('change website: refused onto any other brand row of the account, a switched-off one included; a save matches a domain to the active brand first', async () => {
+  const env = makeEnv();
+  await adminSetup(env, { ...SEED, tier: 'growth', brands: [{ ...SEED.brands[0], domain: 'a.example' }, { name: 'B Co.', domain: 'b.example' }] });
+  await adminSetup(env, { accountId: 1, brands: [{ ...SEED.brands[0], domain: 'a.example' }] }); // brand 2 (b.example) switched off
+  const owner = await signInOwner(env);
+  for (const domain of ['b.example', 'WWW.B.example', 'https://www.b.example/']) {
+    const r = await call(env, '/api/owner/brand/domain', { method: 'POST', body: { brandId: 1, domain }, cookie: owner });
+    assert.deepEqual([r.status, (await r.json()).error], [409, 'duplicate_brand'], domain);
+  }
+  assert.deepEqual(await rows(env, 'SELECT id, domain, active FROM brands ORDER BY id'), [{ id: 1, domain: 'a.example', active: 1 }, { id: 2, domain: 'b.example', active: 0 }]);
+  // The state the old rule could leave (brand 1 moved onto b.example): a save with b.example keeps brand 1 and its questions.
+  await run(env, "UPDATE brands SET domain = 'b.example' WHERE id = 1");
+  const before = (await rows(env, 'SELECT id FROM prompts WHERE brand_id = 1 AND active = 1')).map(p => p.id);
+  const saved = await adminSetup(env, { accountId: 1, brands: [{ ...SEED.brands[0], domain: 'b.example' }] });
+  assert.deepEqual(saved.body.brands.map(b => b.id), [1]);
+  assert.deepEqual(saved.body.brands[0].prompts.map(p => p.id), before);
+  assert.deepEqual(await rows(env, 'SELECT id, active FROM brands ORDER BY id'), [{ id: 1, active: 1 }, { id: 2, active: 0 }]);
+});
+
+test('change website and rename brand bump the setup version as Legible, so an editor opened before gets 409 setup_changed', async () => {
+  const env = makeEnv();
+  await adminSetup(env, SEED);
+  const owner = await signInOwner(env);
+  const customer = await signInCustomer(env, 1);
+  for (const [path, body] of [['/api/owner/brand/domain', { brandId: 1, domain: 'moved.example' }], ['/api/owner/brand/name', { brandId: 1, name: 'Sample Ledger Group' }]]) {
+    const seen = await (await call(env, '/api/dashboard/setup', { cookie: customer })).json();
+    assert.equal((await call(env, path, { method: 'POST', body, cookie: owner })).status, 200, path);
+    const now = await (await call(env, '/api/dashboard/setup', { cookie: customer })).json();
+    assert.ok(now.version > seen.version, path);
+    assert.equal(now.setupBy, 'owner');
+    const brand = { ...SEED.brands[0], name: seen.brands[0].name, domain: seen.brands[0].domain };
+    const res = await call(env, '/api/dashboard/setup', { method: 'POST', body: { version: seen.version, brands: [brand] }, cookie: customer });
+    assert.deepEqual([res.status, (await res.json()).error], [409, 'setup_changed'], path);
+  }
+  const shown = await (await call(env, '/api/dashboard/setup', { cookie: customer })).json();
+  assert.deepEqual([shown.brands[0].id, shown.brands[0].name, shown.brands[0].domain], [1, 'Sample Ledger Group', 'moved.example']);
+});
+
+test('rename brand: keeps the id; 409 for another active brand’s name in any case; 404, 400; logged; 2 D1 calls', async () => {
+  const env = makeEnv();
+  await adminSetup(env, { ...SEED, tier: 'growth', brands: [SEED.brands[0], { name: 'Second Co.', domain: 'second.example' }, { name: 'Old Co.', domain: 'old.example' }] });
+  await adminSetup(env, { accountId: 1, brands: [SEED.brands[0], { name: 'Second Co.', domain: 'second.example' }] }); // brand 3 off
+  await adminSetup(env, { ...SEED, email: 'other@brand.test', brands: [{ name: 'Elsewhere Co.', domain: 'elsewhere.example' }] }); // brand 4, account 2
+  const owner = await signInOwner(env, 'second@legible.test');
+  const rename = (body, e = env) => call(e, '/api/owner/brand/name', { method: 'POST', body, cookie: owner });
+  const lines = [];
+  const realLog = console.log;
+  console.log = (...args) => { lines.push(args.join(' ')); };
+  try {
+    const counted = { ...env, DB: countD1(env.DB) };
+    const r = await rename({ brandId: 1, name: '  Sample  Ledger Group ' }, counted);
+    assert.equal(counted.DB.counter.calls, 2);
+    assert.deepEqual([r.status, await r.json()], [200, { ok: true, brand: { id: 1, accountId: 1, name: 'Sample Ledger Group', domain: 'sampleledger.example' } }]);
+    for (const [body, status, error] of [
+      [{ brandId: 1, name: 'SECOND CO.' }, 409, 'duplicate_brand_name'],
+      [{ brandId: 1, name: 'Old Co.' }, 200, null], // a switched-off brand's name is free
+      [{ brandId: 1, name: 'Elsewhere Co.' }, 200, null], // another account's name is free
+      [{ brandId: 3, name: 'Revived' }, 404, 'brand_not_found'],
+      [{ brandId: 99, name: 'Nobody' }, 404, 'brand_not_found'],
+      [{ brandId: 1, name: 'x'.repeat(81) }, 400, 'invalid_brand_name'],
+      [{ brandId: 1, name: '' }, 400, 'invalid_brand_name'],
+      [{ brandId: '1', name: 'A' }, 400, 'invalid_brand_id'],
+      [{ brandId: 1, name: 'A', domain: 'x.example' }, 400, 'invalid_field'],
+    ]) {
+      const res = await rename(body);
+      assert.deepEqual([res.status, (await res.json()).error ?? null], [status, error], JSON.stringify(body));
+    }
+  } finally {
+    console.log = realLog;
+  }
+  assert.deepEqual(await rows(env, 'SELECT id, name FROM brands ORDER BY id'), [
+    { id: 1, name: 'Elsewhere Co.' }, { id: 2, name: 'Second Co.' }, { id: 3, name: 'Old Co.' }, { id: 4, name: 'Elsewhere Co.' },
+  ]);
+  const actions = lines.filter(l => l.startsWith('owner_action'));
+  assert.equal(actions[0], 'owner_action brand_name brand=1 owner=2 status=200');
+  assert.ok(actions.includes('owner_action brand_name brand=1 owner=2 status=409'));
+  assert.ok(lines.every(l => !/Elsewhere|Ledger Group/.test(l)), 'no name in any log line');
+  assert.equal((await call(env, '/api/owner/brand/name', { method: 'POST', body: { brandId: 1, name: 'X' }, cookie: await signInCustomer(env, 1) })).status, 401);
+});
+
+test('owner setup: a stale version is 409 setup_changed and writes nothing; the loaded one saves; none given keeps the old behaviour', async () => {
+  const env = makeEnv();
+  await adminSetup(env, SEED);
+  const owner = await signInOwner(env);
+  const loaded = (await (await call(env, '/api/owner/account?id=1', { cookie: owner })).json()).account.setupAt;
+  // The customer saves meanwhile.
+  const customer = await signInCustomer(env, 1);
+  assert.equal((await call(env, '/api/dashboard/setup', { method: 'POST', body: { version: loaded, brands: [{ ...SEED.brands[0], aliases: ['From the customer'] }] }, cookie: customer })).status, 200);
+  const save = body => call(env, '/api/owner/account/setup', { method: 'POST', body: { accountId: 1, brands: [{ ...SEED.brands[0], aliases: ['From the owner'] }], ...body }, cookie: owner });
+  const stale = await save({ version: loaded });
+  assert.deepEqual([stale.status, (await stale.json()).error], [409, 'setup_changed']);
+  assert.deepEqual(await rows(env, 'SELECT aliases_json FROM brands'), [{ aliases_json: '["From the customer"]' }]);
+  const current = (await (await call(env, '/api/owner/account?id=1', { cookie: owner })).json()).account.setupAt;
+  const ok = await save({ version: current });
+  assert.equal(ok.status, 200);
+  assert.equal((await save({ version: current })).status, 409, 'the same version twice');
+  assert.equal((await save({})).status, 200, 'no version: as before');
+  for (const version of ['1', 1.5, 0, -1]) assert.equal((await save({ version })).status, 400, String(version));
 });

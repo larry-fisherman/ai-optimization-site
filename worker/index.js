@@ -11,9 +11,11 @@ import {
   handleOwnerRequest, handleOwnerVerify, handleOwnerLogout, requireOwner,
 } from './lib/auth.js';
 import { handleOverview, handlePrompts, handleReports } from './lib/dashboard.js';
+import { handleSetupRead, handleSetupSave, handleSuggest, handleHelp } from './lib/self-serve.js';
 import {
   handleOwnerMe, handleOwnerAccounts, handleOwnerAccount, handleOwnerSetup, handleOwnerViewAs, handleOwnerNotesRead,
   handleOwnerNotesSave, handleOwnerReports, handleOwnerReport, handleOwnerReportSend, handleOwnerToday,
+  handleOwnerHelp, handleOwnerHelpResolve, handleOwnerBrandDomain, handleOwnerBrandName,
 } from './lib/owner.js';
 
 export { jsonResponse };
@@ -57,6 +59,15 @@ export const routes = {
   '/api/dashboard/overview': { methods: ['GET'], auth: true, handler: (request, env, ctx, account) => handleOverview(request, env, ctx, account) },
   '/api/dashboard/prompts': { methods: ['GET'], auth: true, handler: (request, env, ctx, account) => handlePrompts(request, env, ctx, account) },
   '/api/dashboard/reports': { methods: ['GET'], auth: true, handler: (request, env, ctx, account) => handleReports(request, env, ctx, account) },
+  // The customer's own setup (worker/lib/self-serve.js, Phase 11A): signed-in customers only, scoped to their account.
+  // Every POST is Origin-checked, and refused (403 owner_view_read_only) in the owner's "View as customer" session.
+  '/api/dashboard/setup': {
+    methods: ['GET', 'POST'],
+    auth: true,
+    handler: (request, env, ctx, account) => (request.method === 'POST' ? handleSetupSave : handleSetupRead)(request, env, ctx, account),
+  },
+  '/api/dashboard/suggest': { methods: ['POST'], auth: true, handler: (request, env, ctx, account) => handleSuggest(request, env, ctx, account) },
+  '/api/dashboard/help': { methods: ['POST'], auth: true, handler: (request, env, ctx, account) => handleHelp(request, env, ctx, account) },
   // Owner sign-in (worker/lib/auth.js): the customer flow on its own endpoints, for OWNER_EMAILS only. Origin-checked.
   '/api/owner/auth/request': { methods: ['POST'], handler: (request, env, ctx) => handleOwnerRequest(request, env, ctx) },
   '/api/owner/auth/verify': { methods: ['POST'], handler: (request, env, ctx) => handleOwnerVerify(request, env, ctx) },
@@ -76,6 +87,11 @@ export const routes = {
   '/api/owner/report': { methods: ['GET'], owner: true, handler: (request, env, ctx, owner) => handleOwnerReport(request, env, ctx, owner) },
   '/api/owner/report/send': { methods: ['POST'], owner: true, handler: (request, env, ctx, owner) => handleOwnerReportSend(request, env, ctx, owner) },
   '/api/owner/today': { methods: ['GET'], owner: true, handler: (request, env, ctx, owner) => handleOwnerToday(request, env, ctx, owner) },
+  // Help requests and "Change website" (Phase 11A-1).
+  '/api/owner/help': { methods: ['GET'], owner: true, handler: (request, env, ctx, owner) => handleOwnerHelp(request, env, ctx, owner) },
+  '/api/owner/help/resolve': { methods: ['POST'], owner: true, handler: (request, env, ctx, owner) => handleOwnerHelpResolve(request, env, ctx, owner) },
+  '/api/owner/brand/domain': { methods: ['POST'], owner: true, handler: (request, env, ctx, owner) => handleOwnerBrandDomain(request, env, ctx, owner) },
+  '/api/owner/brand/name': { methods: ['POST'], owner: true, handler: (request, env, ctx, owner) => handleOwnerBrandName(request, env, ctx, owner) },
 };
 // The endpoints registered in the Stripe dashboard use this spelling.
 routes['/api/stripe/webhook'] = routes['/api/stripe-webhook'];

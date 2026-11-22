@@ -841,7 +841,17 @@ class Dashboard(unittest.TestCase):
         # The cost-cap banner blames no one: the cap may be the account's monthly one or Legible's shared daily one.
         self.assertIn('Some checks in this period were paused by a spending limit on our side. Your results for those checks are missing; Legible has been notified and will be in touch.', src)
         self.assertIn('role="alert" data-app-error hidden', src)
-        self.assertEqual(src.count('role="status" aria-live="polite" data-section-state'), 3)
+        self.assertEqual(src.count('role="status" aria-live="polite" data-section-state'), 5)
+        # Phase 11B (D20): the eight sections, as static links in the sidebar and the phone drawer (the tab bar holds
+        # four of them and "More"), each to /dashboard?section=…, with these labels; the sidebar is a nav named Dashboard.
+        labels = {'overview': 'Overview', 'results': 'Results by question', 'sources': 'Sources and citations',
+                  'competitors': 'Competitors and other names', 'questions': 'Your questions', 'reports': 'Findings and reports',
+                  'account': 'Account', 'help': 'Help'}
+        self.assertIn('<nav class="shell__nav nav" aria-label="Dashboard" data-shell-nav>', src)
+        for key, label in labels.items():
+            with self.subTest(section=key):
+                self.assertEqual(len(re.findall(r'<a class="nav__link" href="/dashboard\?section=%s" data-nav-section="%s">.*?<span class="nav__label">%s</span></a>' % (key, key, re.escape(label)), src)), 2)
+                self.assertEqual(src.count('data-view="%s"' % key), 1)
         footer_portal = re.search(r'href="(https://billing\.stripe\.com/[^"]+)"', block(read('index.html'), 'footer')).group(1)
         # The portal link is static markup in the account menu's two templates (header menu and phone menu), cloned
         # by js/app/account.js, never an href set from data.
@@ -870,12 +880,15 @@ class Dashboard(unittest.TestCase):
             if not name.endswith('views.js'):
                 with self.subTest(file=name, word='location.search'):
                     self.assertNotIn('location.search', code)
-        # No app file puts anything in storage or a cookie, or adds a history entry: the token cannot be kept
+        # No app file puts anything in storage or a cookie, and only views.js adds a history entry (a section change,
+        # Phase 11B; see test_dashboard_address_holds_only_brand_range_view_and_section): the token cannot be kept
         # anywhere that outlives the page.
         for name, src in self.app_sources():
             for word in ('localStorage', 'sessionStorage', 'indexedDB', 'document.cookie', '.dataset.', 'pushState'):
                 if word == '.dataset.' and name.endswith('boot.js'):
                     self.assertEqual(src.count('.dataset.'), src.count('root.dataset.app'), name)  # reading data-app only
+                    continue
+                if word == 'pushState' and name.endswith('views.js'):
                     continue
                 with self.subTest(file=name, word=word):
                     self.assertNotIn(word, src)
@@ -936,8 +949,9 @@ class Dashboard(unittest.TestCase):
         # Every request goes to a fixed path written as a plain string; values travel only in api()'s `query`
         # option (encoded by api.js with URLSearchParams) or a JSON body, so no value can change which endpoint
         # is called. fetch is called only from api.js. (Comments are left out: they describe calls in prose.)
-        # the holder, the pure chart, the page starter, the account menu and the owner area's pure helpers make no requests
-        no_api = ('token.js', 'chart.js', 'boot.js', 'account.js', 'owner-data.js')
+        # the holder, the pure chart, the page starter, the account menu, the app shell's navigation and the owner area's
+        # pure helpers make no requests
+        no_api = ('token.js', 'chart.js', 'boot.js', 'account.js', 'shell.js', 'owner-data.js')
         for name, src in self.app_sources():
             if name.endswith('api.js'):
                 continue
@@ -982,17 +996,19 @@ class Dashboard(unittest.TestCase):
         self.assertIn("""document.querySelector('[data-app="login"]')""", token)
         self.assertLess(token.index('history.replaceState'), token.index('held.token ='))
 
-    def test_dashboard_address_holds_only_brand_range_and_view(self):
-        # The dashboard keeps its view in the query string so a reload keeps it. Only three keys, brand, range and
-        # view (the prompt table's search, plain or all), are ever read or written there; the address is read once, through URLSearchParams, and written only with
-        # history.replaceState (no new history entry, no navigation, no page reload carrying a query).
+    def test_dashboard_address_holds_only_brand_range_view_and_section(self):
+        # The dashboard keeps its view in the query string so a reload keeps it. Only four keys, brand, range, view
+        # (the question table's search or plain) and section (Phase 11B, D20), are ever read or written there; the
+        # address is read in one place (readState, on load and on popstate), through URLSearchParams, and written only
+        # with history.replaceState (a filter) or history.pushState (a section change, so Back returns to the
+        # previous section): no navigation, no page reload carrying a query.
         views = self.code_only(read('js/app/views.js'))
         self.assertEqual(views.count('location.search'), 1)
         self.assertEqual(views.count('new URLSearchParams(window.location.search)'), 1)
         # The parsed address goes straight into stateFromParams, which reads exactly brand, range and view from it.
         self.assertIn('stateFromParams(new URLSearchParams(window.location.search))', views)
         body = re.search(r'export function stateFromParams\(params\) \{\n(.*?)\n\}', views, re.S).group(1)
-        self.assertEqual(re.findall(r'\bparams\b[^\s;]*', body), ["params.get('brand')", "params.get('range')", "params.get('view')"])
+        self.assertEqual(re.findall(r'\bparams\b[^\s;]*', body), ["params.get('brand')", "params.get('range')", "params.get('view')", "params.get('section')"])
         # The query string is never copied in bulk: no spread of a URLSearchParams and no Object.fromEntries in any
         # app file, so no key other than brand, range and view can be passed on (to the API or anywhere else).
         for name, src in self.app_sources():
@@ -1002,7 +1018,7 @@ class Dashboard(unittest.TestCase):
                 self.assertNotRegex(code, r'\.\.\.\s*(?:new\s+URLSearchParams|params\b|query\b)')
         keys = re.findall(r"\.(?:get|set|has|delete|append)\(\s*'([^']*)'", views)
         self.assertTrue(keys)
-        self.assertEqual(set(keys), {'brand', 'range', 'view'})
+        self.assertEqual(set(keys), {'brand', 'range', 'view', 'section'})
         # view holds one kind of answer at a time, search or plain: no combined "all" view (the two kinds are never
         # added together on the page), and stateFromParams drops any other value, an old view=all included.
         self.assertIn("export const VIEWS = Object.freeze(['search', 'plain']);", views)
@@ -1014,6 +1030,12 @@ class Dashboard(unittest.TestCase):
         self.assertEqual(views.count('history.replaceState('), 1)
         # the path is normalised to one leading slash (stateUrl), so the URL can never be read as another origin
         self.assertIn("history.replaceState(null, '', stateUrl(window.location.pathname, stateQuery(state)));", views)
+        # one history entry per section change, with the same normalised URL; Back re-reads the address in readState
+        self.assertEqual(views.count('history.pushState('), 1)
+        self.assertIn("history.pushState(null, '', stateUrl(window.location.pathname, stateQuery(state)));", views)
+        self.assertEqual(views.count("addEventListener('popstate'"), 1)
+        self.assertIn("export const SECTIONS = Object.freeze(['overview', 'results', 'sources', 'competitors', 'questions', 'reports', 'account', 'help']);", views)
+        self.assertIn("section: SECTIONS.includes(section) ? section : DEFAULT_SECTION,", views)
         for name, src in self.app_sources():
             if name.endswith(('token.js', 'views.js')):
                 continue

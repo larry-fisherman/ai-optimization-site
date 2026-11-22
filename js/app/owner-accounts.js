@@ -4,6 +4,10 @@
 // and GET /api/owner/account; the setup saves through POST /api/owner/account/setup, which applies the token API's
 // rules, and the notes through POST /api/owner/notes. Values travel only in api()'s `query` or a JSON body.
 // Every element is built with DOM methods and its text set with textContent.
+// Phase 11A-1 adds the open help requests above the table (GET /api/owner/help) with "Mark resolved" (POST
+// /api/owner/help/resolve), the "Help requested" flag and filter, who set the account up, the account's own help
+// requests, "Change website (keeps history)" with a confirm step (POST /api/owner/brand/domain), and each brand's
+// category and location in the setup form. A customer's help message is shown as text only.
 import { api } from './api.js';
 import {
   el, planName, statusLabel, isRunning, formatUsd, formatWhen, latestReportText, usedOf, monthName, reportStatusLabel,
@@ -11,6 +15,7 @@ import {
   setupModel, emptyBrand, emptyPrompt, emptyCompetitor, promptCount, setupBody, setupProblems, saveErrorText,
   PROMPT_KINDS, KIND_LABELS, NOTE_STATUSES, MAX_NAME, MAX_PROMPT, MAX_NOTE,
   checkTable, checkCountText, notesBody, recentMonths,
+  withOpenHelp, helpFlag, setupByText, helpLine, helpState, sendStep, domainOf, brandNameOf,
 } from './owner-data.js';
 
 let uidCount = 0;
@@ -28,6 +33,10 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged }) 
   const accountState = $('[data-oa-state]');
   const accountBody = $('[data-oa-body]');
   const sortButtons = [...root.querySelectorAll('[data-owner-sort]')];
+  const helpOnly = $('[data-owner-help-only]');
+  const helpCard = $('[data-owner-help]');
+  const helpListState = $('[data-owner-help-state]');
+  const helpList = $('[data-owner-help-list]');
 
   let accounts = [];
   let sort = null;
@@ -46,6 +55,7 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged }) 
   // --- The table ---
 
   filter.addEventListener('input', renderRows);
+  helpOnly.addEventListener('change', renderRows);
   for (const button of sortButtons) {
     button.addEventListener('click', () => {
       const key = button.getAttribute('data-owner-sort');
@@ -59,6 +69,7 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged }) 
   }
 
   async function load() {
+    loadHelp();
     say(listState, 'Loading accounts…');
     try {
       const res = await api('/api/owner/accounts', { stayOn401: true });
@@ -76,12 +87,13 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged }) 
   }
 
   function renderRows() {
-    const shown = filterAccounts(sort ? sortAccounts(accounts, sort.key, sort.dir) : accounts, filter.value);
+    const sorted = sort ? sortAccounts(accounts, sort.key, sort.dir) : accounts;
+    const shown = filterAccounts(helpOnly.checked ? withOpenHelp(sorted) : sorted, filter.value);
     rowsBox.replaceChildren(...shown.map(accountRow));
     listTable.hidden = shown.length === 0;
     if (!accounts.length) say(listState, 'No accounts yet.');
-    else if (!shown.length) say(listState, 'No account matches the filter.');
-    else say(listState, filter.value.trim() ? `${shown.length} of ${accounts.length} shown.` : '');
+    else if (!shown.length) say(listState, helpOnly.checked && !filter.value.trim() ? 'No account has an open help request.' : 'No account matches the filter.');
+    else say(listState, filter.value.trim() || helpOnly.checked ? `${shown.length} of ${accounts.length} shown.` : '');
   }
 
   function accountRow(a) {
@@ -93,6 +105,8 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged }) 
     open.append(el('span', 'owner__open-email', a.email), el('span', 'owner__open-id', `#${a.id}`));
     open.addEventListener('click', () => openAccount(a.id, open));
     th.append(open);
+    const flag = helpFlag(a.helpOpen);
+    if (flag) th.append(' ', el('span', 'owner__flag', flag));
     const status = el('td');
     status.append(el('span', `owner__status ${isRunning(a.status) ? 'owner__status--on' : 'owner__status--off'}`, statusLabel(a.status)));
     const setup = el('td', null, a.setup ? 'Yes' : 'Not yet');
@@ -116,6 +130,7 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged }) 
   $('[data-owner-back]').addEventListener('click', () => {
     accountBox.hidden = true;
     listCard.hidden = false;
+    helpCard.hidden = false;
     current = null;
     if (opener && opener.isConnected) opener.focus();
   });
@@ -123,6 +138,7 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged }) 
   async function openAccount(id, button) {
     opener = button || null;
     listCard.hidden = true;
+    helpCard.hidden = true;
     accountBox.hidden = false;
     accountBody.hidden = true;
     say(accountState, 'Loading the account…');
@@ -156,7 +172,7 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged }) 
     facts.replaceChildren(
       fact('Plan', planName(a.tier)),
       fact('Status', statusLabel(a.status)),
-      fact('Set up', a.setupAt ? formatWhen(new Date(a.setupAt).toISOString()) : 'Not yet'),
+      fact('Set up', setupByText(a.setupBy, a.setupAt)),
       fact('Prompts', usedOf(a.promptsUsed, a.limits ? a.limits.prompts : null)),
       fact('Brands', usedOf(current.brands.length, a.limits ? a.limits.brands : null)),
       fact('Engines', engines.length ? engines.join(', ') : 'None'),
@@ -165,6 +181,8 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged }) 
       fact('Stripe customer', a.customerId || 'None (set up by hand)'),
     );
     renderChecks();
+    renderAccountHelp();
+    renderSites();
     model = setupModel(current);
     confirmEmpty.checked = false;
     confirmEmptyBox.hidden = true;
@@ -314,6 +332,8 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged }) 
       textInput('Name', b.name, v => { b.name = v; }).box,
       textInput('Domain', b.domain, v => { b.domain = v; }, { max: 253, placeholder: 'brand.com' }).box,
       textInput('Other spellings (comma-separated)', b.aliases, v => { b.aliases = v; }, { max: 900, placeholder: 'Brand Co, BrandCo' }).box,
+      textInput('What the business does', b.category, v => { b.category = v; }, { placeholder: 'family law solicitor' }).box,
+      textInput('Where its customers are', b.location, v => { b.location = v; }, { placeholder: 'Anytown, or online' }).box,
     );
     fs.append(fields);
 
@@ -416,7 +436,9 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged }) 
     saveButton.disabled = true;
     say(saveState, 'Saving…');
     try {
-      const res = await api('/api/owner/account/setup', { method: 'POST', body: setupBody(current.account.id, model, !model.length && confirmEmpty.checked), stayOn401: true });
+      // The version it was loaded with: if the customer (or another window) saved since, the Worker answers 409.
+      const body = setupBody(current.account.id, model, !model.length && confirmEmpty.checked, current.account.setupAt ?? null);
+      const res = await api('/api/owner/account/setup', { method: 'POST', body, stayOn401: true });
       if (res.status === 401) { signedOut(); return; }
       if (!res.ok || !res.data.ok) {
         if (res.data && res.data.error === 'empty_brands') confirmEmptyBox.hidden = false;
@@ -439,6 +461,216 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged }) 
       saveButton.disabled = false;
     }
   });
+
+  // --- Help requests (Phase 11A-1) ---
+
+  // The open requests across accounts, above the table.
+  async function loadHelp() {
+    say(helpListState, 'Loading help requests…');
+    try {
+      const res = await api('/api/owner/help', { stayOn401: true });
+      if (res.status === 401) { signedOut(); return; }
+      if (!res.ok) throw new Error(`help ${res.status}`);
+      const requests = res.data.requests || [];
+      helpList.replaceChildren(...requests.map(r => helpItem(r, true)));
+      const more = res.data.truncated ? ' The newest 100 are shown.' : '';
+      say(helpListState, requests.length ? `${requests.length} open.${more}` : 'No open help requests.');
+    } catch (err) {
+      console.error(err);
+      fail(helpListState, 'Sorry, the help requests didn’t load. Refresh the page to try again.');
+    }
+  }
+
+  // One request: who (across accounts) or when, the topic, the customer's message as text, and its buttons.
+  function helpItem(r, acrossAccounts) {
+    const li = el('li', 'owner__list-item');
+    const main = el('div', 'owner__list-main');
+    main.append(el('p', null, helpLine(r, acrossAccounts)), el('p', 'dash__note', r.message || 'No message.'));
+    if (!acrossAccounts) main.append(el('p', r.resolvedAt ? 'dash__note' : 'dash__note owner__flag', helpState(r)));
+    li.append(main);
+    if (acrossAccounts) {
+      const openIt = smallButton('Open account', `Open account #${r.accountId}`, () => openAccount(r.accountId, null), 'owner__link-button');
+      li.append(openIt);
+    }
+    if (!r.resolvedAt) {
+      const resolve = smallButton('Mark resolved', `Mark the ${helpLine(r)} request resolved`, () => resolveHelp(r, resolve, acrossAccounts ? helpListState : $('[data-oa-help-state]')), 'owner__link-button');
+      li.append(resolve);
+    }
+    return li;
+  }
+
+  async function resolveHelp(r, button, state) {
+    button.disabled = true;
+    say(state, 'Marking it resolved…');
+    try {
+      const res = await api('/api/owner/help/resolve', { method: 'POST', body: { id: r.id }, stayOn401: true });
+      if (res.status === 401) { signedOut(); return; }
+      if (!res.ok && res.status !== 404) {
+        fail(state, saveErrorText(res.data));
+        button.disabled = false;
+        return;
+      }
+      // A 404 means it was already resolved (another window, or another owner): the lists catch up either way.
+      say(state, res.ok ? 'Marked resolved.' : 'That request was already resolved.');
+      if (current && current.help) {
+        const own = current.help.find(h => h.id === r.id);
+        if (own && !own.resolvedAt) own.resolvedAt = new Date().toISOString();
+        renderAccountHelp();
+      }
+      load();
+    } catch (err) {
+      console.error(err);
+      fail(state, 'Not saved: the request failed. Please try again.');
+      button.disabled = false;
+    }
+  }
+
+  // The open account's last 20 requests, open and resolved.
+  function renderAccountHelp() {
+    const list = current.help || [];
+    const open = list.filter(h => !h.resolvedAt).length;
+    $('[data-oa-help-note]').textContent = list.length
+      ? `${open} open. The latest ${list.length === 1 ? 'request' : `${list.length} requests`}, newest first.`
+      : 'This customer has not asked for help.';
+    $('[data-oa-help]').replaceChildren(...list.map(h => helpItem(h, false)));
+  }
+
+  // --- Change website and Rename brand (keep history) ---
+
+  const sitesState = $('[data-oa-sites-state]');
+  function renderSites() {
+    say(sitesState, '');
+    const list = $('[data-oa-sites]');
+    list.replaceChildren(...current.brands.map(siteItem));
+    if (!current.brands.length) list.append(el('li', 'owner__list-item', 'No brands yet.'));
+  }
+
+  // The two changes only Legible makes to a set-up brand, each keeping the brand's id and history: its website and
+  // (owner decision, 2026-11-21) its name. Each is a small form under the brand: the new value, then Change, which
+  // asks first (sendStep), then Confirm.
+  const BRAND_ACTIONS = [
+    {
+      start: 'Change website (keeps history)',
+      startLabel: b => `Change the website of ${b.name}`,
+      label: b => `New website for ${b.name}`,
+      max: 300,
+      placeholder: 'newsite.com',
+      value: input => domainOf(input),
+      invalid: 'Not changed: the new website must be a site address such as brand.com.',
+      same: (b, v) => v === b.domain,
+      sameText: 'Not changed: that is already the website.',
+      confirm: (b, v) => `Change the website of ${b.name} from ${b.domain} to ${v}? Its results stay with the brand. Press Confirm to change it.`,
+      busy: 'Changing the website…',
+      send: (b, v) => api('/api/owner/brand/domain', { method: 'POST', body: { brandId: b.id, domain: v }, stayOn401: true }),
+      clash: v => `Not changed: another brand of this account, current or removed, already uses ${v}.`,
+      clashError: 'duplicate_brand',
+      done: (b, brand) => `Website of ${b.name} changed to ${brand.domain}; its history is kept.`,
+    },
+    {
+      start: 'Rename brand',
+      startLabel: b => `Rename ${b.name}`,
+      label: b => `New name for ${b.name}`,
+      max: MAX_NAME * 2,
+      placeholder: 'Brand name',
+      value: input => brandNameOf(input),
+      invalid: `Not changed: the name must be 1 to ${MAX_NAME} characters.`,
+      same: (b, v) => v === b.name,
+      sameText: 'Not changed: that is already the name.',
+      confirm: (b, v) => `Rename ${b.name} to ${v}? The customer cannot rename it themselves; its results stay with the brand. Press Confirm to rename it.`,
+      busy: 'Renaming the brand…',
+      send: (b, v) => api('/api/owner/brand/name', { method: 'POST', body: { brandId: b.id, name: v }, stayOn401: true }),
+      clash: v => `Not changed: another brand of this account is already called ${v}.`,
+      clashError: 'duplicate_brand_name',
+      done: (b, brand) => `${b.name} renamed to ${brand.name}; its history is kept.`,
+    },
+  ];
+
+  // One brand: its name and website, and a change form for each.
+  function siteItem(b) {
+    const li = el('li', 'owner__list-item');
+    li.append(el('span', 'owner__list-main', `${b.name}: ${b.domain}`));
+    for (const action of BRAND_ACTIONS) li.append(...brandAction(b, action));
+    return li;
+  }
+
+  function brandAction(b, a) {
+    const start = smallButton(a.start, a.startLabel(b), () => {
+      start.hidden = true;
+      form.hidden = false;
+      input.focus();
+    }, 'owner__link-button');
+    const form = el('div', 'owner__fields');
+    form.hidden = true;
+    const id = uid();
+    const box = el('div', 'owner__field');
+    const label = el('label', null, a.label(b));
+    label.htmlFor = id;
+    const input = el('input');
+    input.type = 'text';
+    input.id = id;
+    input.autocomplete = 'off';
+    input.maxLength = a.max;
+    input.placeholder = a.placeholder;
+    box.append(label, input);
+    const confirm = el('p', 'owner__confirm');
+    confirm.hidden = true;
+    let step = 'idle';
+    const reset = () => { step = 'idle'; confirm.hidden = true; change.textContent = 'Change'; };
+    const change = smallButton('Change', null, async () => {
+      const value = a.value(input.value);
+      if (!value) { fail(sitesState, a.invalid); return; }
+      if (a.same(b, value)) { fail(sitesState, a.sameText); return; }
+      step = sendStep(step, 'press');
+      if (step === 'confirm') {
+        confirm.textContent = a.confirm(b, value);
+        confirm.hidden = false;
+        change.textContent = 'Confirm';
+        return;
+      }
+      change.disabled = true;
+      say(sitesState, a.busy);
+      try {
+        const res = await a.send(b, value);
+        if (res.status === 401) { signedOut(); return; }
+        if (!res.ok || !res.data.ok) {
+          fail(sitesState, res.data && res.data.error === a.clashError ? a.clash(value) : saveErrorText(res.data).replace('Not saved', 'Not changed'));
+          reset();
+          change.disabled = false;
+          return;
+        }
+        const done = a.done(b, res.data.brand);
+        await reloadAccount();
+        say(sitesState, done);
+      } catch (err) {
+        console.error(err);
+        fail(sitesState, 'Not changed: the request failed. Please try again.');
+        reset();
+        change.disabled = false;
+      }
+    }, 'button button--pill button--sm');
+    const cancel = smallButton('Cancel', null, () => {
+      reset();
+      input.value = '';
+      form.hidden = true;
+      start.hidden = false;
+      start.focus();
+    }, 'owner__link-button');
+    input.addEventListener('input', reset);
+    form.append(box, change, cancel, confirm);
+    return [start, form];
+  }
+
+  // The open account again, after a change made outside the setup form (its setup form starts over from the server).
+  async function reloadAccount() {
+    if (!current) return;
+    const res = await api('/api/owner/account', { query: { id: current.account.id }, stayOn401: true });
+    if (res.status === 401) { signedOut(); return; }
+    if (res.ok && current && res.data.account.id === current.account.id) {
+      current = res.data;
+      renderAccount();
+    }
+    load();
+  }
 
   // --- Team notes ---
 

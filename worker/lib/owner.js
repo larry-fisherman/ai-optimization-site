@@ -10,7 +10,9 @@
 // - Setup, notes, reports and the day's figures reuse the token API's code (admin.js setupAccount and saveNotes,
 //   monthly.js listReports, previewReport and sendReport, pipeline.js buildDigest), so the rules are the same.
 // - D1 calls per request, the router's session lookup included: accounts 2, account 4, setup 5, view-as 2, notes
-//   2 (read) or 3 (save), reports 2, report 2, send 4, today 3, me 1. D1 Free allows 50.
+//   2 (read) or 3 (save), reports 2, report 2, send 4, today 3, me 1, help 2, help resolve 2, brand domain 2, brand
+//   name 2. D1
+//   Free allows 50.
 // The tables are those of the daily checks; dates are UTC days (YYYY-MM-DD) and months (YYYY-MM).
 import { jsonResponse } from './http.js';
 import { limitsFor } from './plans.js';
@@ -18,11 +20,14 @@ import { ENGINES } from './engines/index.js';
 import { dayOf, isDay, buildDigest } from './pipeline.js';
 import { isMonth, monthOf, listReports, previewReport, sendReport } from './monthly.js';
 import { loadSetup, setupAccount, saveNotes, readJson } from './admin.js';
+import { parseDomain, parseName } from './validate.js';
 import { createOwnerView, sessionCookie, readSessionCookie, ownerEmails } from './auth.js';
 
 export const ACCOUNTS_MAX = 500;
 export const ACCOUNT_REPORTS_MAX = 240; // 10 brands x 24 months, the longest reports are kept
 export const RECENT_DAYS = 7;
+export const ACCOUNT_HELP_MAX = 20;
+export const HELP_LIST_MAX = 100;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const ID = /^[1-9]\d{0,15}$/;
 
@@ -66,23 +71,26 @@ export function handleOwnerMe(request, env, ctx, owner) {
 }
 
 // GET /api/owner/accounts: every account, newest first, at most ACCOUNTS_MAX (truncated: true when there are more):
-// { accounts: [{ id, email, customerId, tier, status, setup, setupAt, brands, promptsUsed, promptsAllowed,
-//   lastCheckAt, spendUsd, latestReport: { month, status } | null }], month, truncated }. promptsUsed counts the
-// active prompts of active brands (as the plan limit does); spendUsd is the month-to-date API spend (usage_daily,
-// UTC month). One query: each figure is a subquery on an index (brands, prompts (account_id, active), checks
-// (account_id, run_date), usage_daily's key, reports (account_id, status)). D1 calls: 2.
+// { accounts: [{ id, email, customerId, tier, status, setup, setupAt, setupBy, brands, promptsUsed, promptsAllowed,
+//   lastCheckAt, spendUsd, latestReport: { month, status } | null, helpOpen }], month, truncated }. promptsUsed counts
+// the active prompts of active brands (as the plan limit does); spendUsd is the month-to-date API spend (usage_daily,
+// UTC month); setupBy is who saved the setup last ('customer', 'owner', 'token', or null before migration 0011);
+// helpOpen counts the account's unresolved help requests. One query: each figure is a subquery on an index (brands,
+// prompts (account_id, active), checks (account_id, run_date), usage_daily's key, reports (account_id, status),
+// help_requests (account_id, resolved_at)). D1 calls: 2.
 export async function handleOwnerAccounts(request, env, ctx, owner, deps = {}) {
   const now = deps.now || Date.now();
   const month = monthOf(now);
   try {
-    const rows = (await env.DB.prepare(`SELECT a.id, a.email, a.customer_id, a.tier, a.status, a.limits_json, a.setup_at,
+    const rows = (await env.DB.prepare(`SELECT a.id, a.email, a.customer_id, a.tier, a.status, a.limits_json, a.setup_at, a.setup_by,
         (SELECT COUNT(*) FROM brands b WHERE b.account_id = a.id AND b.active = 1) AS brands,
         (SELECT COUNT(*) FROM prompts p JOIN brands b ON b.id = p.brand_id WHERE p.account_id = a.id AND p.active = 1 AND b.active = 1) AS prompts,
         (SELECT MAX(c.created_at) FROM checks c WHERE c.account_id = a.id
           AND c.run_date = (SELECT MAX(c2.run_date) FROM checks c2 WHERE c2.account_id = a.id)) AS last_check_at,
         (SELECT COALESCE(SUM(u.cost_micros), 0) FROM usage_daily u WHERE u.account_id = a.id AND u.day >= ?) AS spend_micros,
         (SELECT r.month FROM reports r WHERE r.account_id = a.id ORDER BY r.month DESC, r.id DESC LIMIT 1) AS report_month,
-        (SELECT r.status FROM reports r WHERE r.account_id = a.id ORDER BY r.month DESC, r.id DESC LIMIT 1) AS report_status
+        (SELECT r.status FROM reports r WHERE r.account_id = a.id ORDER BY r.month DESC, r.id DESC LIMIT 1) AS report_status,
+        (SELECT COUNT(*) FROM help_requests h WHERE h.account_id = a.id AND h.resolved_at IS NULL) AS help_open
       FROM accounts a ORDER BY a.id DESC LIMIT ${ACCOUNTS_MAX + 1}`).bind(`${month}-01`).all()).results;
     const accounts = rows.slice(0, ACCOUNTS_MAX).map(a => {
       const limits = limitsFor(a);
@@ -94,12 +102,14 @@ export async function handleOwnerAccounts(request, env, ctx, owner, deps = {}) {
         status: a.status,
         setup: a.setup_at != null,
         setupAt: iso(a.setup_at),
+        setupBy: a.setup_by ?? null,
         brands: a.brands,
         promptsUsed: a.prompts,
         promptsAllowed: limits ? limits.prompts : null,
         lastCheckAt: iso(a.last_check_at),
         spendUsd: usd(a.spend_micros),
         latestReport: a.report_month ? { month: a.report_month, status: a.report_status } : null,
+        helpOpen: a.help_open,
       };
     });
     return jsonResponse({ ok: true, month, accounts, truncated: rows.length > ACCOUNTS_MAX }, 200);
@@ -109,11 +119,18 @@ export async function handleOwnerAccounts(request, env, ctx, owner, deps = {}) {
   }
 }
 
+// A help_requests row as the owner area shows it. The message is the customer's text: the page shows it with
+// textContent only.
+const helpItem = h => ({
+  id: h.id, topic: h.topic, message: h.message ?? null, createdAt: iso(h.created_at), resolvedAt: iso(h.resolved_at), resolvedBy: h.resolved_by ?? null,
+});
+
 // GET /api/owner/account?id=<accountId>: the account's setup exactly as the token API shows it (admin.js
 // loadSetup: account, limits, engines, prompts used, active brands with their prompts and competitors), plus
-// spendUsd and lastCheckAt, the last RECENT_DAYS days' checks counted by engine, mode (NULL counts as plain) and
-// status, its reports (newest month first, at most ACCOUNT_REPORTS_MAX, without their text) and every engine's
-// label. 400 invalid_id, 404 account_not_found. D1 calls: 4 (session, account, setup batch, figures batch).
+// spendUsd, lastCheckAt and setupBy, the last RECENT_DAYS days' checks counted by engine, mode (NULL counts as
+// plain) and status, its reports (newest month first, at most ACCOUNT_REPORTS_MAX, without their text), its last
+// ACCOUNT_HELP_MAX help requests (newest first: { id, topic, message, createdAt, resolvedAt, resolvedBy }) and every
+// engine's label. 400 invalid_id, 404 account_not_found. D1 calls: 4 (session, account, setup batch, figures batch).
 export async function handleOwnerAccount(request, env, ctx, owner, deps = {}) {
   const now = deps.now || Date.now();
   const id = queryId(request, 'id');
@@ -125,7 +142,7 @@ export async function handleOwnerAccount(request, env, ctx, owner, deps = {}) {
     const account = await db.prepare('SELECT * FROM accounts WHERE id = ?').bind(id).first();
     if (!account) return fail('account_not_found', 404);
     const setup = await loadSetup(env, account);
-    const [checks, reports, spend, last] = await db.batch([
+    const [checks, reports, spend, last, help] = await db.batch([
       db.prepare(`SELECT engine, COALESCE(mode, 'plain') AS mode, status, COUNT(*) AS n FROM checks
         WHERE account_id = ? AND run_date >= ? AND run_date <= ? GROUP BY engine, COALESCE(mode, 'plain'), status ORDER BY engine, mode, status`)
         .bind(id, from, to),
@@ -134,15 +151,20 @@ export async function handleOwnerAccount(request, env, ctx, owner, deps = {}) {
       db.prepare('SELECT COALESCE(SUM(cost_micros), 0) AS micros FROM usage_daily WHERE account_id = ? AND day >= ?').bind(id, `${monthOf(now)}-01`),
       db.prepare(`SELECT MAX(created_at) AS at FROM checks WHERE account_id = ?
         AND run_date = (SELECT MAX(run_date) FROM checks WHERE account_id = ?)`).bind(id, id),
+      db.prepare(`SELECT id, topic, message, created_at, resolved_at, resolved_by FROM help_requests WHERE account_id = ? ORDER BY id DESC LIMIT ${ACCOUNT_HELP_MAX}`).bind(id),
     ]);
     return jsonResponse({
       ...setup,
-      account: { ...setup.account, spendUsd: usd(spend.results[0] && spend.results[0].micros), lastCheckAt: iso(last.results[0] && last.results[0].at) },
+      account: {
+        ...setup.account, spendUsd: usd(spend.results[0] && spend.results[0].micros), lastCheckAt: iso(last.results[0] && last.results[0].at),
+        setupBy: account.setup_by ?? null,
+      },
       checks: { from, to, rows: checks.results.map(r => ({ engine: r.engine, mode: r.mode, status: r.status, n: r.n })) },
       reports: reports.results.map(r => ({
         id: r.id, month: r.month, status: r.status, error: r.error ?? null, brand: { id: r.brand_id, name: r.name },
         createdAt: iso(r.created_at), sentAt: iso(r.sent_at),
       })),
+      help: help.results.map(helpItem),
       engineLabels: engineLabels(),
     }, 200);
   } catch (e) {
@@ -156,8 +178,12 @@ export async function handleOwnerAccount(request, env, ctx, owner, deps = {}) {
 // existing account only: accountId is required, so the owner area never creates an account (Stripe and the token
 // API do). Only the form's fields are accepted: any other field (tier, status, limits, overrideTier, email,
 // customerId, …) is 400 invalid_field, so plan, billing status and limits stay with Stripe and the token CLI.
-// Answers as POST /api/admin/accounts does. D1 calls: 5 (session, then setupAccount's 4).
-export const SETUP_FIELDS = Object.freeze(['accountId', 'brands', 'confirmEmpty']);
+// Answers as POST /api/admin/accounts does, and stamps accounts.setup_by 'owner'. D1 calls: 5 (session, then
+// setupAccount's 4).
+// `version` (Phase 11A-1 review): the setup_at the form was loaded with (null for an account not set up yet). When
+// given, setupAccount writes only if the setup is still that version, otherwise 409 setup_changed (the customer or
+// another window saved meanwhile). The owner page always sends it.
+export const SETUP_FIELDS = Object.freeze(['accountId', 'brands', 'confirmEmpty', 'version']);
 export async function handleOwnerSetup(request, env, ctx, owner, deps = {}) {
   const read = await postBody(request);
   if (read.response) return read.response;
@@ -167,7 +193,11 @@ export async function handleOwnerSetup(request, env, ctx, owner, deps = {}) {
   if (extra !== undefined) res = fail('invalid_field', 400, { allowed: SETUP_FIELDS });
   else if (!Number.isInteger(body.accountId) || body.accountId < 1) res = fail('invalid_account_id', 400);
   else if (body.confirmEmpty !== undefined && typeof body.confirmEmpty !== 'boolean') res = fail('invalid_field', 400, { allowed: SETUP_FIELDS });
-  else res = await setupAccount(env, { accountId: body.accountId, brands: body.brands, ...(body.confirmEmpty === true ? { confirmEmpty: true } : {}) }, deps.now || Date.now());
+  else if (body.version !== undefined && body.version !== null && !(Number.isInteger(body.version) && body.version > 0)) res = fail('invalid_field', 400, { allowed: SETUP_FIELDS });
+  else {
+    res = await setupAccount(env, { accountId: body.accountId, brands: body.brands, ...(body.confirmEmpty === true ? { confirmEmpty: true } : {}) }, deps.now || Date.now(),
+      { setupBy: 'owner', ...(body.version !== undefined ? { version: body.version } : {}) });
+  }
   logAction(env, owner, 'setup', [`account=${idOrDash(body.accountId)}`], res.status);
   return res;
 }
@@ -309,5 +339,146 @@ export async function handleOwnerToday(request, env, ctx, owner, deps = {}) {
   } catch (e) {
     console.error('owner_today_failed', errorCode(e));
     return fail('server_error', 500);
+  }
+}
+
+// --- Help requests and "Change website" (Phase 11A-1) ---
+
+// GET /api/owner/help: the open help requests across accounts, newest first, at most HELP_LIST_MAX (truncated: true
+// when there are more): { requests: [{ id, accountId, email, topic, message, createdAt }], truncated }. D1 calls: 2.
+export async function handleOwnerHelp(request, env, ctx, owner) {
+  try {
+    const rows = (await env.DB.prepare(`SELECT h.id, h.account_id, a.email, h.topic, h.message, h.created_at FROM help_requests h
+      JOIN accounts a ON a.id = h.account_id WHERE h.resolved_at IS NULL ORDER BY h.id DESC LIMIT ${HELP_LIST_MAX + 1}`).all()).results;
+    return jsonResponse({
+      ok: true,
+      requests: rows.slice(0, HELP_LIST_MAX).map(h => ({ id: h.id, accountId: h.account_id, email: h.email, topic: h.topic, message: h.message ?? null, createdAt: iso(h.created_at) })),
+      truncated: rows.length > HELP_LIST_MAX,
+    }, 200);
+  } catch (e) {
+    console.error('owner_help_failed', errorCode(e));
+    return fail('server_error', 500);
+  }
+}
+
+// POST /api/owner/help/resolve { id }: marks an open help request resolved, stamping resolved_by with the owner's
+// position in OWNER_EMAILS (ownerNumber), never the address. 200 { ok, id }; 404 help_not_found when there is no
+// open request with that id (resolved already, or none); 400 invalid_id. Logs `owner_action help_resolve
+// request=<id>`. D1 calls: 2.
+export async function handleOwnerHelpResolve(request, env, ctx, owner, deps = {}) {
+  const read = await postBody(request);
+  if (read.response) return read.response;
+  const id = read.body.id;
+  if (!Number.isInteger(id) || id < 1) {
+    logAction(env, owner, 'help_resolve', ['request=-'], 400);
+    return fail('invalid_id', 400);
+  }
+  try {
+    const res = await env.DB.prepare('UPDATE help_requests SET resolved_at = ?, resolved_by = ? WHERE id = ? AND resolved_at IS NULL')
+      .bind(deps.now || Date.now(), ownerNumber(env, owner), id).run();
+    const status = res.meta.changes > 0 ? 200 : 404;
+    logAction(env, owner, 'help_resolve', [`request=${id}`], status);
+    return status === 200 ? jsonResponse({ ok: true, id }, 200) : fail('help_not_found', 404);
+  } catch (e) {
+    console.error('owner_help_resolve_failed', errorCode(e));
+    logAction(env, owner, 'help_resolve', [`request=${id}`], 500);
+    return fail('server_error', 500);
+  }
+}
+
+// POST /api/owner/brand/domain { brandId, domain }: "Change website (keeps history)". One conditional UPDATE of the
+// brand's domain, so the brand keeps its id and with it every check, count, note and report; checks from before
+// keep their stored "cited" result. Only an active brand, and only when no other brand row of the same account,
+// active or switched off, has that domain (parseDomain stores every domain lowercased without "www.", so case and
+// "www." variants are the same domain): otherwise a later save would match the domain to the other row and swap the
+// brands. The same batch stamps the account's setup_at (later than before) and setup_by 'owner', so an editor
+// opened before the change gets 409 setup_changed and "last changed by Legible" holds. 400 invalid_brand_id or invalid_brand_domain (parseDomain: a scheme, path and leading "www." are
+// dropped); 404 brand_not_found (none, or inactive); 409 duplicate_brand. 200 { ok, brand: { id, accountId, name,
+// domain } }. Logs `owner_action brand_domain brand=<id>`. D1 calls: 2 (the session, one batch: the update, the
+// account's setup stamp when the update happened, and the brand's state, read after it to say why nothing changed).
+export const BRAND_DOMAIN_FIELDS = Object.freeze(['brandId', 'domain']);
+export async function handleOwnerBrandDomain(request, env, ctx, owner, deps = {}) {
+  const now = deps.now || Date.now();
+  const read = await postBody(request);
+  if (read.response) return read.response;
+  const { brandId } = read.body;
+  const target = [`brand=${idOrDash(brandId)}`];
+  const refuse = (error, status, extra) => {
+    logAction(env, owner, 'brand_domain', target, status);
+    return fail(error, status, extra);
+  };
+  if (Object.keys(read.body).some(k => !BRAND_DOMAIN_FIELDS.includes(k))) return refuse('invalid_field', 400, { allowed: BRAND_DOMAIN_FIELDS });
+  if (!Number.isInteger(brandId) || brandId < 1) return refuse('invalid_brand_id', 400);
+  const domain = parseDomain(read.body.domain);
+  if (!domain) return refuse('invalid_brand_domain', 400);
+  try {
+    const db = env.DB;
+    const [updated, , state] = await db.batch([
+      db.prepare(`UPDATE brands SET domain = ? WHERE id = ? AND active = 1
+        AND NOT EXISTS (SELECT 1 FROM brands o WHERE o.account_id = brands.account_id AND o.domain = ? AND o.id != brands.id)
+        RETURNING id, account_id, name, domain`).bind(domain, brandId, domain),
+      // Only when the update above happened: the brand is active and now has the new domain, and no other row has it.
+      db.prepare(`UPDATE accounts SET setup_at = MAX(?, COALESCE(setup_at, 0) + 1), setup_by = 'owner', updated_at = ?
+        WHERE id = (SELECT b.account_id FROM brands b WHERE b.id = ? AND b.active = 1 AND b.domain = ?
+          AND NOT EXISTS (SELECT 1 FROM brands o WHERE o.account_id = b.account_id AND o.domain = ? AND o.id != b.id))`)
+        .bind(now, now, brandId, domain, domain),
+      db.prepare('SELECT active FROM brands WHERE id = ?').bind(brandId),
+    ]);
+    const row = updated.results[0];
+    if (!row) {
+      const brand = state.results[0];
+      return !brand || brand.active !== 1 ? refuse('brand_not_found', 404) : refuse('duplicate_brand', 409);
+    }
+    logAction(env, owner, 'brand_domain', target, 200);
+    return jsonResponse({ ok: true, brand: { id: row.id, accountId: row.account_id, name: row.name, domain: row.domain } }, 200);
+  } catch (e) {
+    console.error('owner_brand_domain_failed', errorCode(e));
+    return refuse('server_error', 500);
+  }
+}
+
+// POST /api/owner/brand/name { brandId, name }: "Rename brand" (owner decision, 2026-11-21: customers cannot rename a
+// brand once it is set up; Legible does). The name is checked as parseBrand checks one (1 to 80 characters after
+// cleaning). One batch: the conditional UPDATE (an active brand, and no other active brand of the account has that
+// name, ignoring case), the account's setup stamp (setup_at later than before, setup_by 'owner') only when the rename
+// happened, and the brand's state. The brand keeps its id and history. 400 invalid_brand_id, invalid_brand_name or
+// invalid_field; 404 brand_not_found (none, or inactive); 409 duplicate_brand_name. 200 { ok, brand: { id,
+// accountId, name, domain } }. Logs `owner_action brand_name brand=<id>`. D1 calls: 2.
+export const BRAND_NAME_FIELDS = Object.freeze(['brandId', 'name']);
+export async function handleOwnerBrandName(request, env, ctx, owner, deps = {}) {
+  const now = deps.now || Date.now();
+  const read = await postBody(request);
+  if (read.response) return read.response;
+  const { brandId } = read.body;
+  const target = [`brand=${idOrDash(brandId)}`];
+  const refuse = (error, status, extra) => {
+    logAction(env, owner, 'brand_name', target, status);
+    return fail(error, status, extra);
+  };
+  if (Object.keys(read.body).some(k => !BRAND_NAME_FIELDS.includes(k))) return refuse('invalid_field', 400, { allowed: BRAND_NAME_FIELDS });
+  if (!Number.isInteger(brandId) || brandId < 1) return refuse('invalid_brand_id', 400);
+  const name = parseName(read.body.name);
+  if (!name) return refuse('invalid_brand_name', 400);
+  const other = 'SELECT 1 FROM brands o WHERE o.account_id = {b}.account_id AND o.active = 1 AND o.name = ? COLLATE NOCASE AND o.id != {b}.id';
+  try {
+    const db = env.DB;
+    const [updated, , state] = await db.batch([
+      db.prepare(`UPDATE brands SET name = ? WHERE id = ? AND active = 1 AND NOT EXISTS (${other.replace(/\{b\}/g, 'brands')})
+        RETURNING id, account_id, name, domain`).bind(name, brandId, name),
+      db.prepare(`UPDATE accounts SET setup_at = MAX(?, COALESCE(setup_at, 0) + 1), setup_by = 'owner', updated_at = ?
+        WHERE id = (SELECT b.account_id FROM brands b WHERE b.id = ? AND b.active = 1 AND b.name = ? AND NOT EXISTS (${other.replace(/\{b\}/g, 'b')}))`)
+        .bind(now, now, brandId, name, name),
+      db.prepare('SELECT active FROM brands WHERE id = ?').bind(brandId),
+    ]);
+    const row = updated.results[0];
+    if (!row) {
+      const brand = state.results[0];
+      return !brand || brand.active !== 1 ? refuse('brand_not_found', 404) : refuse('duplicate_brand_name', 409);
+    }
+    logAction(env, owner, 'brand_name', target, 200);
+    return jsonResponse({ ok: true, brand: { id: row.id, accountId: row.account_id, name: row.name, domain: row.domain } }, 200);
+  } catch (e) {
+    console.error('owner_brand_name_failed', errorCode(e));
+    return refuse('server_error', 500);
   }
 }

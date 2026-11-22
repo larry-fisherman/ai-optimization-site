@@ -1,20 +1,31 @@
-// The customer dashboard (dashboard.html), laid out as an app (Phase 10C): the account menu in the site header
-// (account.js, from GET /api/auth/me), a title row (the brand's name, the brand and period pickers, the last check
-// run), a summary card per engine, the history chart and the other names in cards, the results table (with its
-// view as a segmented control) whose cells open one day's answers in a side sheet (a <dialog>), and three tabs:
-// the read-only "Your prompts", the team's findings and recommendations, and the monthly reports emailed to the
-// account. Data comes from GET /api/dashboard/overview, GET /api/dashboard/prompts and GET /api/dashboard/reports
-// (worker/lib/dashboard.js); a 401 sends the browser to /login (api.js). Sections show skeletons while loading.
+// The customer dashboard (dashboard.html), laid out as an app shell (Phase 11B, D20 to D22): a left sidebar of
+// sections (an icon rail on tablets; a bar of the main sections plus a "More" drawer on phones; js/app/shell.js), a
+// top row with the section's name as the page's one <h1>, the brand and period pickers, and one view per section:
+// - Overview: a row of figures (named and recognised, each kind of answer apart, and your site cited), the history
+//   chart with the most frequent other names beside it, and a card per AI assistant;
+// - Results by question: the question by assistant table, its view (search or plain), the answers sheet;
+// - Sources and citations: "Your site cited as a source", per assistant and per question;
+// - Competitors and other names: the competitors listed and the two other-names lists;
+// - Your questions: the read-only list (the editor comes in 11A-2);
+// - Findings and reports: the team's notes and the monthly reports;
+// - Account: the plan, the address, questions and brands used, Manage subscription and Sign out;
+// - Help: how the checks work and how to reach Legible.
+// The account menu stays in the site header (account.js). Data comes from GET /api/dashboard/overview (loaded for
+// every section, for the banners and the pickers), GET /api/dashboard/prompts (when Results or Sources is first
+// shown for a brand and period) and GET /api/dashboard/reports (when Findings and reports is first shown); a 401
+// sends the browser to /login (api.js). Sections show skeletons while loading.
 //
 // Rules this file keeps (tests/test_site.py Dashboard):
 // - All text goes in through textContent or new Option(); nothing is inserted as HTML. Answers are plain text.
-// - Engines are always shown in plan order (the order the API sends, Claude first) with the D1a labels: the long
-//   label ("ChatGPT (via API)") where there is room, the short one ("ChatGPT") in the table's column headers,
+// - AI assistants are always shown in plan order (the order the API sends, Claude first) with the D1a labels: the
+//   long label ("ChatGPT (via API)") where there is room, the short one ("ChatGPT") in the table's column headers,
 //   with the footnote under the table.
 // - Counts, never rates.
-// - The view lives in the query string so a reload keeps it: `brand` (an id), `range` (7d, 30d, 90d, 12m) and
-//   `view` (the prompt table's search or plain), read once through URLSearchParams and written only with
-//   history.replaceState. Nothing else goes there.
+// - The view lives in the query string so a reload keeps it: `brand` (an id), `range` (7d, 30d, 90d, 12m), `view`
+//   (the question table's search or plain) and `section` (D20), read through URLSearchParams in one place
+//   (readState). Filters write it with history.replaceState; a section change adds a history entry with
+//   history.pushState, and Back (popstate) reads the address again through the same readState. Nothing else goes
+//   there.
 // - Two kinds of result, labelled the same way everywhere (Phase 7b): "With live web search" (the SEARCH_DAYS
 //   checks) and "From built-in knowledge" (the other days), always apart: no figure on the page adds the two
 //   kinds together. Sources a search answer listed are shown as text (domain and title), never as links: they
@@ -25,6 +36,7 @@
 // render functions need a browser DOM.
 import { api } from './api.js';
 import { mountAccountMenu } from './account.js';
+import { initShell } from './shell.js';
 import { chartKindRows, chartKindTotals, chartPoints, formatDay, historyChart, joinList, searchDayList } from './chart.js';
 
 export { formatDay };
@@ -39,40 +51,63 @@ export const DEFAULT_VIEW = 'search';
 export const SEARCH_LABEL = 'With live web search';
 export const PLAIN_LABEL = 'From built-in knowledge';
 export const VIEW_LABELS = Object.freeze({ search: SEARCH_LABEL, plain: PLAIN_LABEL });
+// The dashboard's sections (D20), in the sidebar's order; the default is the overview. `section` in the address is
+// one of these or reads as the default.
+export const SECTIONS = Object.freeze(['overview', 'results', 'sources', 'competitors', 'questions', 'reports', 'account', 'help']);
+export const DEFAULT_SECTION = 'overview';
+export const SECTION_LABELS = Object.freeze({
+  overview: 'Overview', results: 'Results by question', sources: 'Sources and citations', competitors: 'Competitors and other names',
+  questions: 'Your questions', reports: 'Findings and reports', account: 'Account', help: 'Help',
+});
 const WEEKDAYS = Object.freeze(['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']);
 const RANGE_DAYS = Object.freeze({ '7d': 7, '30d': 30, '90d': 90 });
 const BRAND_ID = /^[1-9][0-9]{0,15}$/;
 const DAY_MS = 86400000;
 const CONTACT = 'contact@legibletechnologies.com';
 const SECTION_FAILED = 'Sorry, this part of the dashboard didn’t load. Refresh the page to try again.';
-const GRID_FAILED = 'Sorry, the prompt table didn’t load. Refresh the page to try again.';
+const GRID_FAILED = 'Sorry, the results table didn’t load. Refresh the page to try again.';
 const DRILL_FAILED = 'Sorry, the answers didn’t load. Try again, or refresh the page.';
 
 // ---------- pure helpers ----------
 
-// { brand, range, view } from the page's query string. Only these three keys are read; anything not a
-// well-formed id, a known range or a known view is dropped.
+// { brand, range, view, section } from the page's query string. Only these four keys are read; anything not a
+// well-formed id, a known range, a known view or a known section is dropped.
 export function stateFromParams(params) {
   const brand = params.get('brand');
   const range = params.get('range');
   const view = params.get('view');
+  const section = params.get('section');
   return {
     brand: brand !== null && BRAND_ID.test(brand) ? brand : null,
     range: RANGES.includes(range) ? range : DEFAULT_RANGE,
     view: VIEWS.includes(view) ? view : DEFAULT_VIEW,
+    section: SECTIONS.includes(section) ? section : DEFAULT_SECTION,
   };
 }
 
-// The query string for a state ('' for the default view). Only `brand`, `range` and `view`.
+// The query string for a state ('' for the default view). Only `brand`, `range`, `view` and `section`.
 export function stateQuery(state) {
   const query = new URLSearchParams();
   if (state.brand !== null && BRAND_ID.test(String(state.brand))) query.set('brand', String(state.brand));
   if (RANGES.includes(state.range) && state.range !== DEFAULT_RANGE) query.set('range', state.range);
   if (VIEWS.includes(state.view) && state.view !== DEFAULT_VIEW) query.set('view', state.view);
+  if (SECTIONS.includes(state.section) && state.section !== DEFAULT_SECTION) query.set('section', state.section);
   return query.toString();
 }
 
-// The URL handed to replaceState: the current path with any run of leading slashes made one (so a '//x' path can
+// Which pickers a section shows (D20): the brand picker (also hidden with one brand) and the period picker are
+// hidden on Account and Help; the period picker on Your questions too (the list does not depend on it).
+export function controlsFor(section) {
+  return {
+    brand: section !== 'account' && section !== 'help',
+    range: !['questions', 'account', 'help'].includes(section),
+  };
+}
+
+// The document title for a section: 'Results by question — Your dashboard — Legible'.
+export const documentTitle = section => `${SECTION_LABELS[SECTIONS.includes(section) ? section : DEFAULT_SECTION]} — Your dashboard — Legible`;
+
+// The URL handed to replaceState and pushState: the current path with any run of leading slashes made one (so a '//x' path can
 // never be read as another origin), plus the query string. Always same-origin and relative to it.
 export function stateUrl(pathname, query) {
   const path = '/' + String(pathname || '').replace(/^\/+/, '');
@@ -201,6 +236,50 @@ export function cardSummary(t) {
     notCounted: notCountedLine(x),
   });
   return { blocks: [block('search', SEARCH_LABEL, m.search), block('plain', PLAIN_LABEL, m.plain)], cited: lines.cited };
+}
+
+// The overview's first row (Phase 11B step 6): one figure for each kind of question and each kind of answer,
+// summed over the plan's assistants, live web search and built-in knowledge always apart; then how many search
+// answers cited the customer's site. [{ id, title, mode, value, of, note, notCounted }]. Counts only.
+export function kpiCards(totals) {
+  const z = () => ({ categoryChecks: 0, named: 0, brandChecks: 0, recognised: 0, failed: 0, skipped: 0 });
+  const sum = { search: z(), plain: z() };
+  let cited = 0;
+  let searchAnswers = 0;
+  for (const t of totals || []) {
+    const m = modeCounts(t);
+    for (const kind of ['search', 'plain']) for (const k of Object.keys(sum[kind])) sum[kind][k] += m[kind][k];
+    cited += m.cited;
+    searchAnswers += m.searchAnswers;
+  }
+  const of = (n, unit) => (n ? `of ${n} ${n === 1 ? unit : `${unit}s`}` : `no ${unit}s in this period`);
+  const card = (id, title, kind, n, m, note) => ({
+    id, title, mode: kind === 'search' ? SEARCH_LABEL : PLAIN_LABEL, value: String(n), of: of(m, 'check'), note, notCounted: notCountedLine(sum[kind]),
+  });
+  return [
+    card('named-search', 'Named', 'search', sum.search.named, sum.search.categoryChecks, 'Questions about your field, on live web search days.'),
+    card('named-plain', 'Named', 'plain', sum.plain.named, sum.plain.categoryChecks, 'Questions about your field, on the other days.'),
+    card('recognised-search', 'Recognised', 'search', sum.search.recognised, sum.search.brandChecks, 'Questions about your brand, on live web search days.'),
+    card('recognised-plain', 'Recognised', 'plain', sum.plain.recognised, sum.plain.brandChecks, 'Questions about your brand, on the other days.'),
+    { id: 'cited', title: 'Your site cited', mode: SEARCH_LABEL, value: String(cited), of: of(searchAnswers, 'search answer'),
+      note: 'Search answers that listed a page of your website as a source.', notCounted: '' },
+  ];
+}
+
+// "Your site cited as a source" for one assistant, from its totals row: { value, of }. Counts only.
+export function citedFigure(t) {
+  const m = modeCounts(t || {});
+  return { value: String(m.cited), of: m.searchAnswers ? `of ${m.searchAnswers} search ${m.searchAnswers === 1 ? 'answer' : 'answers'}` : 'no search answers in this period' };
+}
+
+// One cell of the "cited, by question" table, from a prompts row's `search` part: on how many of the days with a
+// search answer that answer cited the customer's site. { text, tone }.
+export function citedCell(row) {
+  const s = (row && row.search) || {};
+  const checked = num(s.checked);
+  if (!checked) return { text: 'No web search answer', tone: 'none' };
+  const cited = Math.min(num(s.cited), checked);
+  return { text: `Cited on ${cited} of ${checked} ${checked === 1 ? 'day' : 'days'}`, tone: cited ? 'positive' : 'negative' };
 }
 
 // The tab a key press on the tab list moves to (index), or null for any other key: arrows wrap, Home and End go
@@ -397,8 +476,8 @@ export function notesNote(month) {
 export function usageLines(limits) {
   const l = limits || {};
   const prompts = l.promptsAllowed
-    ? `Prompts used: ${l.promptsUsed} of ${l.promptsAllowed} across all brands.`
-    : `Prompts used: ${l.promptsUsed || 0}.`;
+    ? `Questions used: ${l.promptsUsed} of ${l.promptsAllowed} across all brands.`
+    : `Questions used: ${l.promptsUsed || 0}.`;
   const brands = l.brandsAllowed ? `Brands: ${l.brandsUsed} of ${l.brandsAllowed}.` : `Brands: ${l.brandsUsed || 0}.`;
   return [prompts, brands];
 }
@@ -491,15 +570,19 @@ export function initDashboard(root) {
   const status = $('[data-app-status]');
   const error = $('[data-app-error]');
   const dash = $('[data-app-dash]');
-  const body = $('[data-app-body]');
   const title = $('[data-app-title]');
   const controls = $('[data-app-controls]');
   const brandControl = $('[data-app-brand-control]');
+  const rangeControl = $('[data-app-range-control]');
   const brandSelect = $('[data-app-brand]');
   const rangeSelect = $('[data-app-range]');
-  const sections = {
+  const views = Object.create(null);
+  for (const s of SECTIONS) views[s] = $(`[data-view="${s}"]`);
+  const parts = {
     overview: $('[data-app-overview]'),
     grid: $('[data-app-grid]'),
+    sources: $('[data-app-sources]'),
+    competitors: $('[data-app-competitors]'),
     prompts: $('[data-app-prompts]'),
   };
   const team = {
@@ -509,13 +592,26 @@ export function initDashboard(root) {
   const drill = $('[data-app-drill]');
   const state = readState();
   const pageGate = requestGate();
+  const gridGate = requestGate();
   const drillGate = requestGate();
   let drillOpener = null;
   let drillByUser = false;
+  let shown = null; // the overview answer on screen, with its outcome and dates: { data, outcome, from, to }
+  let grid = { key: null, data: null, loading: false }; // the prompts answer for the brand and dates on screen
   let shownGrid = null; // { overview, data } of the table on screen, so the view toggle redraws it without a request
+  let reportsAsked = false;
+  let me = null; // GET /api/auth/me's answer
   let ownerView = false; // the owner's "View as customer" session (GET /api/auth/me ownerView, Phase 10D)
 
-  // Sign out, from either Sign out button of the account menu (header or phone menu).
+  const shell = initShell(root, section => {
+    if (!SECTIONS.includes(section)) return;
+    if (section === state.section) { title.focus(); return; }
+    state.section = section;
+    pushSection(state);
+    show(true);
+  });
+
+  // Sign out, from any Sign out button (the account menu in the header or the phone menu, or the Account section).
   async function signOut(button) {
     button.disabled = true;
     status.textContent = 'Signing you out…';
@@ -540,22 +636,65 @@ export function initDashboard(root) {
     writeState(state);
     load();
   });
+  // Back and Forward between sections (and filters set before them): the address is read again in readState.
+  window.addEventListener('popstate', () => {
+    const next = readState();
+    const reload = next.brand !== state.brand || next.range !== state.range;
+    const redraw = next.view !== state.view;
+    state.brand = next.brand;
+    state.range = next.range;
+    state.view = next.view;
+    state.section = next.section;
+    rangeSelect.value = state.range;
+    show(true);
+    if (reload) load();
+    else if (redraw && shownGrid) guardedGrid(() => renderGrid(parts.grid, shownGrid.overview, shownGrid.data));
+  });
   $('[data-app-drill-close]').addEventListener('click', () => closeDrill(true));
   // Escape (the dialog's cancel) is the person closing it too; a click on the backdrop (outside the sheet) as well.
   drill.addEventListener('cancel', () => { drillByUser = true; });
   drill.addEventListener('click', e => { if (e.target === drill) closeDrill(true); });
   drill.addEventListener('close', afterDrillClosed);
-  initTabs();
 
+  show(false);
   loadAccount();
   load();
-  loadReports();
+
+  // The section on screen: its view shown and the others hidden, its links marked current, its name as the page's
+  // <h1> and in the tab title, its pickers, and its data loaded when it is first shown. `moved`: the person chose
+  // it, so focus goes to the heading and the change is announced.
+  function show(moved) {
+    const section = state.section;
+    closeDrill(false);
+    for (const [s, view] of Object.entries(views)) view.hidden = s !== section;
+    shell.setCurrent(section);
+    title.textContent = SECTION_LABELS[section];
+    document.title = documentTitle(section);
+    const c = controlsFor(section);
+    rangeControl.hidden = !c.range;
+    brandControl.hidden = !c.brand || !shown || !shown.data.brands || shown.data.brands.length < 2;
+    controls.classList.toggle('is-empty', brandControl.hidden && rangeControl.hidden);
+    // the brand and period line belongs to the sections with results, not to Account and Help
+    $('[data-app-brand-name]').parentElement.hidden = section === 'account' || section === 'help';
+    if (moved) {
+      window.scrollTo(0, 0);
+      title.focus();
+      status.textContent = `${SECTION_LABELS[section]} shown.`;
+    }
+    if ((section === 'results' || section === 'sources') && shown && shown.outcome === 'ready') ensureGrid();
+    if (section === 'reports' && !reportsAsked) loadReports();
+  }
 
   // The account menu in the header, once GET /api/auth/me answers (a 401 has already sent the browser to /login).
   async function loadAccount() {
+    const msg = $('[data-app-account-state]');
+    msg.textContent = 'Loading your account…';
     try {
       const res = await api('/api/auth/me');
-      if (res.ok && res.data && typeof res.data.email === 'string') mountAccountMenu(document, res.data, planLabel(res.data.tier), signOut);
+      if (res.ok && res.data && typeof res.data.email === 'string') {
+        me = res.data;
+        mountAccountMenu(document, res.data, planLabel(res.data.tier), signOut);
+      }
       // The owner's "View as customer": a banner with the account's address and the way back.
       if (res.ok && res.data && res.data.ownerView === true) {
         ownerView = true;
@@ -565,11 +704,40 @@ export function initDashboard(root) {
     } catch (err) {
       console.error(err);
     }
+    try {
+      renderAccount();
+    } catch (err) {
+      console.error(err);
+      msg.textContent = 'Sorry, your account details didn’t load. Refresh the page to try again.';
+    }
   }
 
-  // A section's state. `kind` is 'loading' (skeleton shown; the message is for screen readers only), 'empty' (a
+  // The Account section: the static template (with the Stripe portal link as markup) cloned once, its text filled
+  // from GET /api/auth/me and the overview's limits.
+  function renderAccount() {
+    const msg = $('[data-app-account-state]');
+    const body = $('[data-app-account-body]');
+    if (!me) {
+      msg.textContent = 'Sorry, your account details didn’t load. Refresh the page to try again.';
+      return;
+    }
+    if (!body.firstElementChild) {
+      const frag = $('template[data-app-billing-template]').content.cloneNode(true);
+      for (const b of frag.querySelectorAll('[data-app-signout]')) b.addEventListener('click', () => signOut(b));
+      body.replaceChildren(frag);
+    }
+    msg.textContent = '';
+    body.querySelector('[data-account-email]').textContent = me.email;
+    body.querySelector('[data-account-plan]').textContent = planLabel(me.tier);
+    const limits = shown && shown.data && shown.data.limits;
+    const [questions, brands] = limits ? usageLines(limits) : ['', ''];
+    body.querySelector('[data-account-questions]').textContent = limits ? questions.replace(/^Questions used: /, '').replace(/\.$/, '') : 'Not set up yet';
+    body.querySelector('[data-account-brands]').textContent = limits ? brands.replace(/^Brands: /, '').replace(/\.$/, '') : 'Not set up yet';
+  }
+
+  // A part's state. `kind` is 'loading' (skeleton shown; the message is for screen readers only), 'empty' (a
   // tidy empty state in place of the content), 'note' (a line above the content) or 'error'. The message goes in
-  // the section's polite live region and, when showBody, the content shows.
+  // the part's polite live region and, when showBody, the content shows.
   function section(sec, message, showBody, kind = showBody ? 'note' : 'empty') {
     const msg = sec.querySelector('[data-section-state]');
     sec.classList.toggle('is-loading', kind === 'loading');
@@ -583,12 +751,19 @@ export function initDashboard(root) {
     if (err) console.error(err);
     section(sec, message, false, 'error');
   }
-  // Runs one section's render; a throw becomes that section's error and the other sections carry on.
+  // Runs one part's render; a throw becomes that part's error and the other parts carry on.
   function guarded(sec, render) {
     try {
       render();
     } catch (err) {
       sectionError(sec, SECTION_FAILED, err);
+    }
+  }
+  function guardedGrid(render) {
+    try {
+      render();
+    } catch (err) {
+      sectionError(parts.grid, GRID_FAILED, err);
     }
   }
 
@@ -606,7 +781,10 @@ export function initDashboard(root) {
     closeDrill(false);
     hideNotes();
     status.textContent = 'Loading your dashboard…';
-    for (const sec of Object.values(sections)) section(sec, 'Loading…', false, 'loading');
+    for (const sec of Object.values(parts)) section(sec, 'Loading…', false, 'loading');
+    gridGate.cancel();
+    grid = { key: null, data: null, loading: false };
+    shownGrid = null;
     const { from, to } = rangeDates(state.range, todayUtc(Date.now()));
     let res;
     try {
@@ -625,28 +803,38 @@ export function initDashboard(root) {
     }
     if (outcome === 'fail') { failPage(); return; }
     const data = res.data;
+    shown = { data, outcome, from, to };
     try {
       error.hidden = true;
       dash.hidden = false;
       renderBanners(data);
-      title.textContent = pageTitle(data);
     } catch (err) {
       failPage(err);
       return;
     }
-    // Not set up yet, or no brand to show: the banner says so and there is nothing else to show.
+    try {
+      renderAccount();
+    } catch (err) {
+      console.error(err);
+    }
+    // Not set up yet, or no brand to show: the banner says so, and each section with results says there is nothing
+    // to show yet. Account and Help still work.
     if (outcome === 'setup' || outcome === 'no-brands') {
       controls.hidden = true;
-      body.hidden = true;
+      $('[data-app-brand-name]').textContent = '';
       $('[data-app-last-check]').textContent = '';
       $('[data-app-period]').textContent = '';
       const none = $('[data-app-no-brands]');
       none.textContent = `No brands are set up on your account yet. Email ${CONTACT} if you expected to see one.`;
       none.hidden = outcome !== 'no-brands';
+      const waiting = outcome === 'setup'
+        ? 'Nothing to show yet: your results appear here after your account is set up and the first daily checks have run.'
+        : 'Nothing to show yet: no brands are set up on your account.';
+      for (const sec of Object.values(parts)) section(sec, waiting, false, 'empty');
       status.textContent = outcome === 'setup' ? 'Your account is being set up.' : 'No brands are set up on your account yet.';
+      show(false);
       return;
     }
-    body.hidden = false;
     $('[data-app-no-brands]').hidden = true;
     try {
       renderControls(data);
@@ -654,18 +842,22 @@ export function initDashboard(root) {
       console.error(err);
       controls.hidden = true;
     }
+    $('[data-app-brand-name]').textContent = pageTitle(data) === 'Your dashboard' ? '' : `${pageTitle(data)}.`;
     $('[data-app-last-check]').textContent = lastCheckLine(data.lastCheckAt);
     $('[data-app-period]').textContent = periodLine(data.window);
-    guarded(sections.overview, () => renderOverview(data));
+    guarded(parts.overview, () => renderOverview(data));
+    guarded(parts.sources, () => renderSources(data));
+    guarded(parts.competitors, () => renderCompetitors(data));
     try {
       renderNotes(data.notes);
     } catch (err) {
       console.error(err);
       hideNotes();
     }
-    guarded(sections.prompts, () => renderPrompts(data));
+    guarded(parts.prompts, () => renderPrompts(data));
+    section(parts.grid, 'Loading the results table…', false, 'loading');
     status.textContent = '';
-    loadGrid(ticket, data, from, to);
+    show(false);
   }
 
   function renderBanners(data) {
@@ -677,24 +869,42 @@ export function initDashboard(root) {
   function renderControls(data) {
     controls.hidden = false;
     rangeSelect.value = state.range;
-    brandControl.hidden = data.brands.length < 2;
     brandSelect.replaceChildren(...data.brands.map(b => new Option(brandOptionText(b), String(b.id))));
     if (data.brand !== null) brandSelect.value = String(data.brand);
   }
 
   const readOnlyNote = data => (data.readOnly ? 'Checks are paused while your subscription is not active: these are the results collected before.' : '');
+  const isEmpty = data => !data.daily.length && data.totals.every(t => !t.categoryChecks && !t.brandChecks && !t.failed && !t.skipped);
+  const EMPTY_PERIOD = 'No checks in this period yet. Results appear the day after the first daily checks run; try a longer period if you expected some.';
+
+  // A figure card: a title, the kind of answer as a label, the value with its "of M" beside it, a supporting line
+  // and, when some checks were not counted, a line saying so. Counts only.
+  function figureCard(k, cls = 'kpi') {
+    const card = make('article', cls);
+    const head = make('div', 'kpi__head');
+    head.appendChild(make('h3', 'kpi__title', k.title));
+    head.appendChild(make('p', `kpi__mode kpi__mode--${k.mode === SEARCH_LABEL ? 'search' : 'plain'}`, k.mode));
+    card.appendChild(head);
+    const value = make('p', 'kpi__value');
+    value.appendChild(make('span', 'kpi__num', k.value));
+    value.appendChild(make('span', 'kpi__of', ` ${k.of}`));
+    card.appendChild(value);
+    if (k.note) card.appendChild(make('p', 'kpi__note', k.note));
+    if (k.notCounted) card.appendChild(make('p', 'kpi__missed', k.notCounted));
+    return card;
+  }
 
   function renderOverview(data) {
-    const sec = sections.overview;
-    const empty = !data.daily.length && data.totals.every(t => !t.categoryChecks && !t.brandChecks && !t.failed && !t.skipped);
-    if (empty) {
-      section(sec, 'No checks in this period yet. Results appear the day after the first daily checks run; try a longer period if you expected some.', false, 'empty');
+    const sec = parts.overview;
+    if (isEmpty(data)) {
+      section(sec, EMPTY_PERIOD, false, 'empty');
       return;
     }
     section(sec, readOnlyNote(data), true);
+    const totals = inPlanOrder(data.totals, data.engines);
+    $('[data-app-kpis]').replaceChildren(...kpiCards(totals).map(k => figureCard(k)));
 
     $('[data-app-search-days]').textContent = searchDaysLine(data.searchDays);
-    const totals = inPlanOrder(data.totals, data.engines);
     $('[data-app-cards]').replaceChildren(...data.engines.map(engine => {
       const card = make('article', 'dash__card');
       card.appendChild(make('h3', 'dash__card-title', engineLabel(engine)));
@@ -702,7 +912,7 @@ export function initDashboard(root) {
       const summary = cardSummary(t);
       for (const block of summary.blocks) {
         const box = make('div', `dash__card-mode dash__card-mode--${block.mode}`);
-        box.appendChild(make('p', 'dash__card-mode-label', block.label));
+        box.appendChild(make('p', `kpi__mode kpi__mode--${block.mode}`, block.label));
         const list = make('dl', 'dash__card-stats');
         for (const row of block.rows) {
           const item = make('div', 'dash__card-stat');
@@ -714,7 +924,7 @@ export function initDashboard(root) {
         if (block.notCounted) box.appendChild(make('p', 'dash__card-missed', block.notCounted));
         card.appendChild(box);
       }
-      // The team's review of how this engine describes the brand, beside the Recognised result.
+      // The team's review of how this assistant describes the brand, beside the Recognised result.
       const review = data.notes && Array.isArray(data.notes.descriptions) ? data.notes.descriptions.find(d => d.engine === engine.id) : null;
       if (review) {
         const r = descriptionReview(review, data.notes.month);
@@ -727,10 +937,10 @@ export function initDashboard(root) {
       return card;
     }));
 
-    // The engine filter: All, or one engine. The chart and its table follow it.
+    // The assistant filter: All, or one assistant. The chart and its table follow it.
     const filter = $('[data-app-filter]');
     const legend = filter.querySelector('legend');
-    const choices = [{ ids: [], text: 'All engines' }, ...data.engines.map(e => ({ ids: [e.id], text: engineLabel(e) }))];
+    const choices = [{ ids: [], text: 'All AI assistants' }, ...data.engines.map(e => ({ ids: [e.id], text: engineLabel(e) }))];
     const buttons = choices.map(choice => {
       const b = make('button', 'segmented__button', choice.text);
       b.type = 'button';
@@ -745,30 +955,108 @@ export function initDashboard(root) {
     for (const b of buttons.slice(1)) b.setAttribute('aria-pressed', 'false');
     drawChart(data, []);
 
-    // The other names, one list per kind of answer, each with its own empty state.
+    // Beside the chart: the three names given most often, for each kind of answer apart.
+    $('[data-app-names-short]').replaceChildren(...namesLists(data.otherNames).map(l => namesBox(l, 3)));
+  }
+
+  // One kind of answer's other names: a heading, then the list (the first `max`), or its empty state.
+  function namesBox(l, max = Infinity) {
+    const box = make('div', 'dash__names-kind');
+    box.appendChild(make('h3', 'dash__names-heading', l.heading));
+    if (!l.items.length) {
+      box.appendChild(make('p', 'dash__empty dash__empty--small', l.empty));
+      return box;
+    }
+    const ul = make('ul', 'dash__names');
+    ul.replaceChildren(...l.items.slice(0, max).map(n => {
+      const li = make('li');
+      li.appendChild(make('span', '', n.tracked ? `${n.name} (a competitor you listed)` : n.name));
+      li.appendChild(make('span', 'dash__names-count', mentionCount(n.count)));
+      return li;
+    }));
+    box.appendChild(ul);
+    return box;
+  }
+
+  // Sources and citations: "Your site cited as a source" per assistant (from the overview's totals); the per
+  // question table follows when the prompts answer arrives (renderCitedTable).
+  function renderSources(data) {
+    const sec = parts.sources;
+    if (isEmpty(data)) {
+      section(sec, EMPTY_PERIOD, false, 'empty');
+      return;
+    }
+    section(sec, readOnlyNote(data), true);
+    const totals = inPlanOrder(data.totals, data.engines);
+    $('[data-app-cited-engines]').replaceChildren(...data.engines.map(engine => {
+      const t = totals.find(r => r.engine === engine.id);
+      const f = citedFigure(t);
+      return figureCard({ title: engineLabel(engine), mode: SEARCH_LABEL, value: f.value, of: f.of, note: '', notCounted: '' }, 'kpi kpi--compact');
+    }));
+    const citedState = $('[data-app-cited-state]');
+    citedState.classList.toggle('dash__state--error', false);
+    citedState.textContent = 'Loading the table by question…';
+    $('[data-app-cited-table]').hidden = true;
+    $('[data-app-cited-note]').textContent = '';
+  }
+
+  function renderCitedTable(overview, data) {
+    const citedState = $('[data-app-cited-state]');
+    $('[data-app-cited-note]').textContent = `On how many of the days with a live web search answer that answer listed a page of your website. ${gridWindowNote(data.window)}`;
+    if (!data.prompts.length) {
+      citedState.textContent = 'No questions are set up for this brand yet.';
+      return;
+    }
+    const head = $('[data-app-cited-head]');
+    const first = make('th', '', 'Question');
+    first.scope = 'col';
+    head.replaceChildren(first, ...data.engines.map(e => {
+      const th = make('th', '', engineLabel(e, true));
+      th.scope = 'col';
+      return th;
+    }));
+    const cells = Object.create(null);
+    for (const r of data.rows) cells[`${r.promptId}:${r.engine}`] = r;
+    $('[data-app-cited-rows]').replaceChildren(...data.prompts.map(prompt => {
+      const tr = make('tr');
+      const th = make('th');
+      th.scope = 'row';
+      th.appendChild(make('span', 'dash__prompt-text', prompt.text));
+      th.appendChild(make('span', 'dash__cell-days', ' ' + kindLabel(prompt.kind) + (prompt.active === false ? ' (removed)' : '')));
+      tr.appendChild(th);
+      for (const engine of data.engines) {
+        const c = citedCell(cells[`${prompt.id}:${engine.id}`]);
+        const td = make('td', `dash__cell--${c.tone === 'positive' ? 'cited' : 'none'}`);
+        td.appendChild(make('span', 'dash__cell-result', c.text));
+        tr.appendChild(td);
+      }
+      return tr;
+    }));
+    citedState.textContent = '';
+    $('[data-app-cited-table]').hidden = false;
+  }
+
+  // Competitors and other names: the competitors listed for the brand on screen, then the two other-names lists.
+  function renderCompetitors(data) {
+    const sec = parts.competitors;
+    section(sec, readOnlyNote(data), true);
+    const brand = data.brands.find(b => b.id === data.brand);
+    const competitors = brand && Array.isArray(brand.competitors) ? brand.competitors : [];
+    const tracked = $('[data-app-tracked]');
+    if (competitors.length) {
+      const list = make('ul', 'dash__chips');
+      for (const c of competitors) list.appendChild(make('li', 'dash__chip', c));
+      tracked.replaceChildren(list);
+    } else {
+      tracked.replaceChildren(make('p', 'dash__empty dash__empty--small', 'No competitors listed for this brand.'));
+    }
     const lists = namesLists(data.otherNames);
     $('[data-app-names-note]').textContent = namesNote(data.namesWindow, lists.reduce((n, l) => n + l.items.length, 0));
-    $('[data-app-names]').replaceChildren(...lists.map(l => {
-      const box = make('div', 'dash__names-kind');
-      box.appendChild(make('h4', 'dash__names-heading', l.heading));
-      if (!l.items.length) {
-        box.appendChild(make('p', 'dash__empty dash__empty--small', l.empty));
-        return box;
-      }
-      const ul = make('ul', 'dash__names');
-      ul.replaceChildren(...l.items.map(n => {
-        const li = make('li');
-        li.appendChild(make('span', '', n.tracked ? `${n.name} (a competitor you listed)` : n.name));
-        li.appendChild(make('span', 'dash__names-count', mentionCount(n.count)));
-        return li;
-      }));
-      box.appendChild(ul);
-      return box;
-    }));
+    $('[data-app-names]').replaceChildren(...lists.map(l => namesBox(l)));
   }
 
   // The team's site readability findings and prioritised recommendations for the brand's latest month with
-  // notes, in the Findings tab. A list with nothing in it is not shown; with neither, the tab shows its empty state.
+  // notes, in Findings and reports. A list with nothing in it is not shown; with neither, the card shows its empty state.
   function renderNotes(notes) {
     const lists = [
       [team.readability, '[data-app-readability]', '[data-app-readability-note]', notes && notes.readability],
@@ -794,8 +1082,8 @@ export function initDashboard(root) {
     const points = chartPoints(data.daily, data.window, ids);
     const searched = searchDayList(data.daily, data.window, ids);
     const kindRows = chartKindRows(data.daily, data.window, ids);
-    const shown = data.engines.filter(e => !ids.length || ids.includes(e.id)).map(e => engineLabel(e));
-    $('[data-app-chart]').replaceChildren(historyChart(points, shown, searched, chartKindTotals(kindRows)));
+    const shownEngines = data.engines.filter(e => !ids.length || ids.includes(e.id)).map(e => engineLabel(e));
+    $('[data-app-chart]').replaceChildren(historyChart(points, shownEngines, searched, chartKindTotals(kindRows)));
     // The table: one row per day and kind of check, so no row adds the two kinds together.
     $('[data-app-chart-rows]').replaceChildren(...kindRows.map(r => {
       const tr = make('tr');
@@ -808,31 +1096,49 @@ export function initDashboard(root) {
     }));
   }
 
-  async function loadGrid(ticket, overview, from, to) {
-    const sec = sections.grid;
-    section(sec, 'Loading the prompt table…', false, 'loading');
+  // The prompts answer for the brand and dates on screen, asked for once when Results or Sources is first shown,
+  // and again only after a filter changes.
+  async function ensureGrid() {
+    const overview = shown.data;
+    const key = `${overview.brand}|${shown.from}|${shown.to}`;
+    if (grid.key === key) return;
+    grid = { key, data: null, loading: true };
+    const ticket = gridGate.begin();
+    const sec = parts.grid;
+    const citedState = $('[data-app-cited-state]');
+    const failed = err => {
+      sectionError(sec, GRID_FAILED, err);
+      citedState.classList.toggle('dash__state--error', true);
+      citedState.textContent = 'Sorry, the table by question didn’t load. Refresh the page to try again.';
+      grid.key = null;
+    };
+    section(sec, 'Loading the results table…', false, 'loading');
     let res;
     try {
-      res = await api('/api/dashboard/prompts', { query: { brand: overview.brand, from, to } });
+      res = await api('/api/dashboard/prompts', { query: { brand: overview.brand, from: shown.from, to: shown.to } });
     } catch (err) {
-      if (pageGate.isCurrent(ticket)) sectionError(sec, GRID_FAILED, err);
+      if (gridGate.isCurrent(ticket)) failed(err);
       return;
     }
-    if (!pageGate.isCurrent(ticket)) return;
+    if (!gridGate.isCurrent(ticket)) return;
+    grid.loading = false;
     const data = res.data;
     if (!res.ok || !data || !Array.isArray(data.prompts) || !Array.isArray(data.rows) || !Array.isArray(data.engines) || !data.window) {
-      sectionError(sec, GRID_FAILED);
+      failed();
       return;
+    }
+    grid.data = data;
+    try {
+      renderCitedTable(overview, data);
+    } catch (err) {
+      console.error(err);
+      citedState.textContent = 'Sorry, the table by question didn’t load. Refresh the page to try again.';
     }
     if (!data.prompts.length) {
-      section(sec, 'No prompts are set up for this brand yet.', false, 'empty');
+      section(sec, 'No questions are set up for this brand yet.', false, 'empty');
       return;
     }
-    try {
-      renderGrid(sec, overview, data);
-    } catch (err) {
-      sectionError(sec, GRID_FAILED, err);
-    }
+    guardedGrid(() => renderGrid(sec, overview, data));
   }
 
   function renderGrid(sec, overview, data) {
@@ -845,7 +1151,7 @@ export function initDashboard(root) {
     const brandDomain = ownBrand ? ownBrand.domain : '';
 
     const head = $('[data-app-grid-head]');
-    const first = make('th', '', 'Prompt');
+    const first = make('th', '', 'Question');
     first.scope = 'col';
     head.replaceChildren(first, ...data.engines.map(e => {
       const th = make('th', '', engineLabel(e, true));
@@ -861,7 +1167,7 @@ export function initDashboard(root) {
       const th = make('th');
       th.scope = 'row';
       th.appendChild(make('span', 'dash__prompt-text', prompt.text));
-      th.appendChild(make('span', 'dash__cell-days', ' ' + kindLabel(prompt.kind)));
+      th.appendChild(make('span', 'dash__cell-days', ' ' + kindLabel(prompt.kind) + (prompt.active === false ? ' (removed)' : '')));
       tr.appendChild(th);
       for (const engine of data.engines) {
         const row = cells[`${prompt.id}:${engine.id}`];
@@ -902,15 +1208,13 @@ export function initDashboard(root) {
         state.view = view;
         writeState(state);
         closeDrill(false);
-        const grid = shownGrid;
-        if (!grid) return;
-        try {
-          renderGrid(sections.grid, grid.overview, grid.data);
+        const shownTable = shownGrid;
+        if (!shownTable) return;
+        guardedGrid(() => {
+          renderGrid(parts.grid, shownTable.overview, shownTable.data);
           const pressed = $('[data-app-view]').querySelector('[aria-pressed="true"]');
           if (pressed) pressed.focus();
-        } catch (err) {
-          sectionError(sections.grid, GRID_FAILED, err);
-        }
+        });
       });
       return b;
     });
@@ -926,7 +1230,7 @@ export function initDashboard(root) {
     const drillState = $('[data-app-drill-state]');
     const answers = $('[data-app-drill-answers]');
     drillTitle.textContent = `Answers on ${formatDay(day)}`;
-    $('[data-app-drill-prompt]').textContent = `Prompt: ${prompt.text}`;
+    $('[data-app-drill-prompt]').textContent = `Question: ${prompt.text}`;
     drillState.textContent = 'Loading the answers…';
     drillState.classList.toggle('is-loading', true);
     answers.replaceChildren();
@@ -941,7 +1245,7 @@ export function initDashboard(root) {
       return;
     }
     if (!drillGate.isCurrent(ticket)) return;
-    if (res.status === 404) { drillFailed(drillState, 'This prompt is no longer active, so its answers are not shown.'); return; }
+    if (res.status === 404) { drillFailed(drillState, 'This question’s answers are no longer available.'); return; }
     const data = res.data;
     if (!res.ok || !data || !Array.isArray(data.answers) || !Array.isArray(data.engines) || !data.prompt) {
       drillFailed(drillState, DRILL_FAILED);
@@ -972,7 +1276,7 @@ export function initDashboard(root) {
       const head = make('div', 'dash__answer-head');
       head.appendChild(make('h3', 'dash__answer-title', engineLabel(engine)));
       const mode = answerMode(a);
-      if (mode) head.appendChild(make('p', `dash__answer-mode dash__answer-mode--${a.mode === 'search' ? 'search' : 'plain'}`, mode));
+      if (mode) head.appendChild(make('p', `kpi__mode kpi__mode--${a.mode === 'search' ? 'search' : 'plain'}`, mode));
       item.appendChild(head);
       const result = answerResult(a, kind);
       const tone = a && a.status === 'ok' ? ((kind === 'brand' ? a.recognised : a.named) ? 'positive' : 'negative') : 'none';
@@ -1008,7 +1312,7 @@ export function initDashboard(root) {
   }
 
   // byUser: the Close button, Escape or a click on the backdrop. The page itself closes the sheet (byUser false)
-  // when the view reloads, and then leaves focus where it is.
+  // when the view reloads or the section changes, and then leaves focus where it is.
   function closeDrill(byUser) {
     drillGate.cancel();
     if (!drill.open) return;
@@ -1025,35 +1329,11 @@ export function initDashboard(root) {
     drillByUser = false;
   }
 
-  // The three tabs under the results: Your prompts, Findings and recommendations, Monthly reports (the WAI-ARIA tabs
-  // pattern: arrow keys, Home and End move between tabs; only the chosen tab is in the tab order).
-  function initTabs() {
-    const tabs = [...root.querySelectorAll('[data-app-tab]')];
-    const panelOf = tab => document.getElementById(tab.getAttribute('aria-controls'));
-    const choose = (tab, focus) => {
-      for (const t of tabs) {
-        const on = t === tab;
-        t.setAttribute('aria-selected', on ? 'true' : 'false');
-        t.tabIndex = on ? 0 : -1;
-        panelOf(t).hidden = !on;
-      }
-      if (focus) tab.focus();
-    };
-    for (const tab of tabs) {
-      tab.addEventListener('click', () => choose(tab, false));
-      tab.addEventListener('keydown', e => {
-        const next = tabIndexFor(e.key, tabs.indexOf(tab), tabs.length);
-        if (next === null) return;
-        e.preventDefault();
-        choose(tabs[next], true);
-      });
-    }
-  }
-
-  // The monthly reports emailed to the account: account-wide, so the list is loaded once with the page, not per
-  // brand or period. A report's text is loaded when it is first opened. With none, the tab says so; its own error
-  // when the list does not load.
+  // The monthly reports emailed to the account: account-wide, so the list is loaded once, when Findings and
+  // reports is first shown, not per brand or period. A report's text is loaded when it is first opened. With none,
+  // the card says so; its own error when the list does not load.
   async function loadReports() {
+    reportsAsked = true;
     const msg = $('[data-app-reports-state]');
     const reportsBody = $('[data-app-reports-body]');
     const failed = err => {
@@ -1088,17 +1368,17 @@ export function initDashboard(root) {
   function reportItem(r) {
     const box = make('details', 'dash__report');
     box.appendChild(make('summary', '', reportTitle(r)));
-    const state = make('p', 'dash__state');
-    state.setAttribute('role', 'status');
-    state.setAttribute('aria-live', 'polite');
-    box.appendChild(state);
+    const reportState = make('p', 'dash__state');
+    reportState.setAttribute('role', 'status');
+    reportState.setAttribute('aria-live', 'polite');
+    box.appendChild(reportState);
     let loaded = false;
     let loading = false;
     box.addEventListener('toggle', async () => {
       if (!box.open || loaded || loading) return;
       loading = true;
-      state.classList.toggle('dash__state--error', false);
-      state.textContent = 'Loading the report…';
+      reportState.classList.toggle('dash__state--error', false);
+      reportState.textContent = 'Loading the report…';
       let text = null;
       try {
         const res = await api('/api/dashboard/reports', { query: { id: r.id } });
@@ -1108,12 +1388,12 @@ export function initDashboard(root) {
       }
       loading = false;
       if (text === null) {
-        state.classList.toggle('dash__state--error', true);
-        state.textContent = 'Sorry, this report didn’t load. Close it and open it again to try again.';
+        reportState.classList.toggle('dash__state--error', true);
+        reportState.textContent = 'Sorry, this report didn’t load. Close it and open it again to try again.';
         return;
       }
       loaded = true;
-      state.textContent = '';
+      reportState.textContent = '';
       const block = make('div', 'dash__answer-text', text);
       block.tabIndex = 0;
       block.setAttribute('role', 'region');
@@ -1124,7 +1404,7 @@ export function initDashboard(root) {
   }
 
   function renderPrompts(data) {
-    const sec = sections.prompts;
+    const sec = parts.prompts;
     section(sec, '', true);
     const [prompts, brands] = usageLines(data.limits);
     $('[data-app-usage]').textContent = `${prompts} ${brands}`;
@@ -1136,7 +1416,7 @@ export function initDashboard(root) {
       box.appendChild(head);
       const brandPrompts = Array.isArray(b.prompts) ? b.prompts : [];
       const competitors = Array.isArray(b.competitors) ? b.competitors : [];
-      box.appendChild(make('p', 'dash__brand-label', brandPrompts.length ? 'Prompts checked every day' : 'No prompts for this brand yet.'));
+      box.appendChild(make('p', 'dash__brand-label', brandPrompts.length ? 'Questions checked every day' : 'No questions for this brand yet.'));
       if (brandPrompts.length) {
         const list = make('ul', 'dash__prompt-list');
         for (const p of brandPrompts) {
@@ -1158,8 +1438,9 @@ export function initDashboard(root) {
   }
 }
 
-// The address: read once on load, written with replaceState (no new history entry) when the view changes. A
-// failed write (a browser refusing it) is logged and the controls keep working; only the reload memory is lost.
+// The address: read here and only here (on load, and again on Back and Forward), written with replaceState (no new
+// history entry) when a filter changes and with pushState (a new entry, so Back returns) when the section changes.
+// A failed write (a browser refusing it) is logged and the controls keep working; only the reload memory is lost.
 function readState() {
   return stateFromParams(new URLSearchParams(window.location.search));
 }
@@ -1167,6 +1448,14 @@ function readState() {
 function writeState(state) {
   try {
     history.replaceState(null, '', stateUrl(window.location.pathname, stateQuery(state)));
+  } catch (err) {
+    console.error(err);
+  }
+}
+
+function pushSection(state) {
+  try {
+    history.pushState(null, '', stateUrl(window.location.pathname, stateQuery(state)));
   } catch (err) {
     console.error(err);
   }

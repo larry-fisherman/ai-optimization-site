@@ -43,113 +43,261 @@
   <!-- END shared:header -->
 
   <main id="main" class="page app" tabindex="-1" data-app="dashboard">
-    <div class="wrap app__wrap">
-      <p class="visually-hidden" role="status" aria-live="polite" data-app-status></p>
-      <p class="dash__banner dash__banner--owner" data-app-owner-view hidden>Viewing as <strong data-app-owner-view-email></strong> (owner view). Nothing here can be changed. <a href="/owner">Back to the owner area</a></p>
-      <p class="dash__state dash__state--error dash__alert" role="alert" data-app-error hidden>Sorry, your dashboard didn’t load. Refresh the page or <a href="/login">sign in again</a>. If it keeps happening, email <a href="mailto:contact@legibletechnologies.com">contact@legibletechnologies.com</a>.</p>
-
-      <div class="app__head">
-        <div class="app__heading">
-          <p class="app__eyebrow">Dashboard</p>
-          <h1 class="app__title" id="page-title" data-app-title>Your dashboard</h1>
-          <p class="app__meta"><span data-app-last-check></span> <span data-app-period></span></p>
+    <div class="shell">
+      <nav class="shell__nav nav" aria-label="Dashboard" data-shell-nav>
+        <div class="nav__groups">
+          <ul class="nav__list">
+            <li><a class="nav__link" href="/dashboard?section=overview" data-nav-section="overview"><svg class="nav__icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/></svg><span class="nav__label">Overview</span></a></li>
+            <li><a class="nav__link" href="/dashboard?section=results" data-nav-section="results"><svg class="nav__icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M3.5 9.5h17M9.5 9.5v10"/></svg><span class="nav__label">Results by question</span></a></li>
+            <li><a class="nav__link" href="/dashboard?section=sources" data-nav-section="sources"><svg class="nav__icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 14a4 4 0 0 0 5.66 0l3-3a4 4 0 0 0-5.66-5.66l-1 1"/><path d="M14 10a4 4 0 0 0-5.66 0l-3 3a4 4 0 0 0 5.66 5.66l1-1"/></svg><span class="nav__label">Sources and citations</span></a></li>
+            <li><a class="nav__link" href="/dashboard?section=competitors" data-nav-section="competitors"><svg class="nav__icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8.5" r="3.5"/><path d="M3 19.5c.6-3.2 3-5 6-5s5.4 1.8 6 5"/><path d="M15.5 5.2a3.5 3.5 0 0 1 0 6.6M17.5 14.8c1.8.7 3 2.3 3.5 4.7"/></svg><span class="nav__label">Competitors and other names</span></a></li>
+          </ul>
+          <ul class="nav__list">
+            <li><a class="nav__link" href="/dashboard?section=questions" data-nav-section="questions"><svg class="nav__icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 5.5h15a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1h-9l-4.5 3.5v-3.5h-1.5a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1z"/><path d="M10 9.6a2 2 0 1 1 2.8 1.8c-.5.3-.8.7-.8 1.3M12 14.6v.1"/></svg><span class="nav__label">Your questions</span></a></li>
+            <li><a class="nav__link" href="/dashboard?section=reports" data-nav-section="reports"><svg class="nav__icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 3.5h7l4 4v12a1 1 0 0 1-1 1h-10a1 1 0 0 1-1-1v-15a1 1 0 0 1 1-1z"/><path d="M13.5 3.5v4h4M8.5 12.5h7M8.5 16h5"/></svg><span class="nav__label">Findings and reports</span></a></li>
+          </ul>
+          <ul class="nav__list">
+            <li><a class="nav__link" href="/dashboard?section=account" data-nav-section="account"><svg class="nav__icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="10" r="3"/><path d="M6.8 18.3c1.1-2 3-3 5.2-3s4.1 1 5.2 3"/></svg><span class="nav__label">Account</span></a></li>
+            <li><a class="nav__link" href="/dashboard?section=help" data-nav-section="help"><svg class="nav__icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M9.6 9.6a2.5 2.5 0 1 1 3.4 2.3c-.6.3-1 .8-1 1.5v.4M12 16.6v.1"/></svg><span class="nav__label">Help</span></a></li>
+          </ul>
         </div>
-        <div class="dash__controls" data-app-controls>
-          <div class="dash__control" data-app-brand-control hidden>
-            <label for="dash-brand">Brand</label>
-            <select id="dash-brand" data-app-brand></select>
+        <div class="nav__help">
+          <p class="nav__help-title">Need a hand?</p>
+          <p class="nav__help-text">The Legible team can help with your results and your questions.</p>
+          <a class="nav__help-button" href="mailto:contact@legibletechnologies.com">Email Legible</a>
+        </div>
+      </nav>
+
+      <div class="shell__main">
+        <p class="visually-hidden" role="status" aria-live="polite" data-app-status></p>
+        <p class="dash__banner dash__banner--owner" data-app-owner-view hidden>Viewing as <strong data-app-owner-view-email></strong> (owner view). Nothing here can be changed. <a href="/owner">Back to the owner area</a></p>
+        <p class="dash__state dash__state--error dash__alert" role="alert" data-app-error hidden>Sorry, your dashboard didn’t load. Refresh the page or <a href="/login">sign in again</a>. If it keeps happening, email <a href="mailto:contact@legibletechnologies.com">contact@legibletechnologies.com</a>.</p>
+
+        <div class="app__head">
+          <div class="app__heading">
+            <h1 class="app__title" id="page-title" tabindex="-1" data-app-title>Your dashboard</h1>
+            <p class="app__meta"><span class="app__brand" data-app-brand-name></span> <span data-app-last-check></span> <span data-app-period></span></p>
           </div>
-          <div class="dash__control">
-            <label for="dash-range">Period</label>
-            <select id="dash-range" data-app-range>
-              <option value="7d">Last 7 days</option>
-              <option value="30d">Last 30 days</option>
-              <option value="90d">Last 90 days</option>
-              <option value="12m">Last 12 months</option>
-            </select>
-          </div>
-        </div>
-      </div>
-
-      <div class="dash" data-app-dash>
-        <div class="dash__banners">
-          <p class="dash__banner dash__banner--setup" data-app-setup hidden><strong>We are setting up your account.</strong> We are adding the brands to follow and the questions to check. Your results will appear here after the first daily checks have run.</p>
-          <p class="dash__banner" data-app-readonly hidden>Daily checks are paused because your subscription is not active. The results collected so far are shown below and no new ones will be added. To restart the checks, use Manage subscription in the account menu or email <a href="mailto:contact@legibletechnologies.com">contact@legibletechnologies.com</a>.</p>
-          <p class="dash__banner" data-app-capped hidden>Some checks in this period were paused by a spending limit on our side. Your results for those checks are missing; Legible has been notified and will be in touch.</p>
-          <p class="dash__banner" data-app-no-brands hidden></p>
-        </div>
-
-        <div class="dash__body" data-app-body>
-          <section class="dash__section" aria-labelledby="dash-overview" data-app-overview>
-            <h2 class="visually-hidden" id="dash-overview">Overview</h2>
-            <p class="dash__state" role="status" aria-live="polite" data-section-state></p>
-            <div class="skel skel--overview" aria-hidden="true" data-section-skeleton>
-              <div class="skel__cards"><div class="skel__card"></div><div class="skel__card"></div><div class="skel__card"></div><div class="skel__card"></div></div>
-              <div class="skel__panel skel__panel--chart"></div>
+          <div class="dash__controls" data-app-controls>
+            <div class="dash__control" data-app-brand-control hidden>
+              <label for="dash-brand">Brand</label>
+              <select id="dash-brand" data-app-brand></select>
             </div>
-            <div class="dash__stack" data-section-body hidden>
-              <p class="app__meta" data-app-search-days></p>
-              <div class="dash__cards" data-app-cards></div>
+            <div class="dash__control" data-app-range-control>
+              <label for="dash-range">Period</label>
+              <select id="dash-range" data-app-range>
+                <option value="7d">Last 7 days</option>
+                <option value="30d">Last 30 days</option>
+                <option value="90d">Last 90 days</option>
+                <option value="12m">Last 12 months</option>
+              </select>
+            </div>
+          </div>
+        </div>
 
-              <div class="card">
-                <div class="card__head">
-                  <div>
-                    <h3 class="card__title">Named and not named, day by day</h3>
-                    <p class="dash__note">For questions about your field (category prompts): on each day, how many checks named your brand and how many did not. Days with live web search checks are marked with a triangle under the bar.</p>
+        <div class="dash" data-app-dash>
+          <div class="dash__banners">
+            <p class="dash__banner dash__banner--setup" data-app-setup hidden><strong>We are setting up your account.</strong> We are adding the brands to follow and the questions to check. Your results will appear here after the first daily checks have run.</p>
+            <p class="dash__banner" data-app-readonly hidden>Daily checks are paused because your subscription is not active. The results collected so far are shown below and no new ones will be added. To restart the checks, use Manage subscription in the account menu or email <a href="mailto:contact@legibletechnologies.com">contact@legibletechnologies.com</a>.</p>
+            <p class="dash__banner" data-app-capped hidden>Some checks in this period were paused by a spending limit on our side. Your results for those checks are missing; Legible has been notified and will be in touch.</p>
+            <p class="dash__banner" data-app-no-brands hidden></p>
+          </div>
+
+          <div class="dash__body" data-app-body>
+          <section class="view" id="view-overview" aria-labelledby="page-title" data-view="overview" hidden>
+            <div class="view__part" data-app-overview>
+              <p class="dash__state" role="status" aria-live="polite" data-section-state></p>
+              <div class="skel" aria-hidden="true" data-section-skeleton>
+                <div class="skel__kpis"><div class="skel__card"></div><div class="skel__card"></div><div class="skel__card"></div><div class="skel__card"></div><div class="skel__card"></div></div>
+                <div class="skel__panel skel__panel--chart"></div>
+              </div>
+              <div class="dash__stack" data-section-body hidden>
+                <h2 class="visually-hidden">This period at a glance</h2>
+                <div class="kpis" data-app-kpis></div>
+                <div class="overview__grid">
+                  <div class="card card--chart">
+                    <div class="card__head">
+                      <div>
+                        <h2 class="card__title">Named and not named, day by day</h2>
+                        <p class="dash__note">For questions about your field: on each day, how many checks named your brand and how many did not. Days with live web search checks are marked with a triangle under the bar.</p>
+                      </div>
+                    </div>
+                    <fieldset class="dash__filter segmented" data-app-filter>
+                      <legend class="visually-hidden">AI assistants shown in the chart</legend>
+                    </fieldset>
+                    <p class="chart__key" aria-hidden="true"><span><span class="chart__swatch chart__swatch--named"></span>Named</span> <span><span class="chart__swatch chart__swatch--not-named"></span>Not named</span> <span><span class="chart__search-key">▲</span>Day with live web search</span></p>
+                    <div class="chart__frame" data-app-chart></div>
+                    <details class="dash__table-toggle">
+                      <summary>Show as a table</summary>
+                      <div class="table-scroll" role="region" aria-label="Named and not named per day, as a table" tabindex="0">
+                        <table class="data-table">
+                          <caption class="visually-hidden">Checks of questions about your field per day and kind of check, for the AI assistants shown in the chart</caption>
+                          <thead>
+                            <tr><th scope="col">Day</th><th scope="col">Kind of check</th><th scope="col" class="dash__num">Named</th><th scope="col" class="dash__num">Not named</th><th scope="col" class="dash__num">Checks</th></tr>
+                          </thead>
+                          <tbody data-app-chart-rows></tbody>
+                        </table>
+                      </div>
+                    </details>
+                  </div>
+                  <div class="card card--side">
+                    <h2 class="card__title">Other names given most</h2>
+                    <p class="dash__note">The names the assistants gave most often in their answers, for each kind of answer apart.</p>
+                    <div class="dash__names-lists dash__names-lists--short" data-app-names-short></div>
+                    <p class="card__more"><a class="link-arrow" href="/dashboard?section=competitors" data-nav-section="competitors">All other names</a></p>
                   </div>
                 </div>
-                <fieldset class="dash__filter segmented" data-app-filter>
-                  <legend class="visually-hidden">Engines shown in the chart</legend>
+                <div class="card">
+                  <div class="card__head">
+                    <div>
+                      <h2 class="card__title">By AI assistant</h2>
+                      <p class="dash__note" data-app-search-days></p>
+                    </div>
+                  </div>
+                  <div class="dash__cards" data-app-cards></div>
+                </div>
+              </div>
+            </div>
+          </section>
+          <section class="view" id="view-results" aria-labelledby="page-title" data-view="results" hidden>
+            <div class="card view__part" data-app-grid>
+              <div class="card__head">
+                <h2 class="card__title">Latest result for each question and AI assistant</h2>
+              </div>
+              <p class="dash__state" role="status" aria-live="polite" data-section-state></p>
+              <div class="skel" aria-hidden="true" data-section-skeleton>
+                <div class="skel__line skel__line--short"></div>
+                <div class="skel__row"></div><div class="skel__row"></div><div class="skel__row"></div><div class="skel__row"></div><div class="skel__row"></div>
+              </div>
+              <div class="dash__stack dash__stack--tight" data-section-body hidden>
+                <fieldset class="dash__filter segmented" data-app-view>
+                  <legend class="visually-hidden">Answers shown in the table</legend>
                 </fieldset>
-                <p class="chart__key" aria-hidden="true"><span><span class="chart__swatch chart__swatch--named"></span>Named</span> <span><span class="chart__swatch chart__swatch--not-named"></span>Not named</span> <span><span class="chart__search-key">▲</span>Day with live web search</span></p>
-                <div class="chart__frame" data-app-chart></div>
-                <details class="dash__table-toggle">
-                  <summary>Show as a table</summary>
-                  <div class="table-scroll" role="region" aria-label="Named and not named per day, as a table" tabindex="0">
-                    <table class="data-table">
-                      <caption class="visually-hidden">Category checks per day and kind of check for the engines shown in the chart</caption>
-                      <thead>
-                        <tr><th scope="col">Day</th><th scope="col">Kind of check</th><th scope="col" class="dash__num">Named</th><th scope="col" class="dash__num">Not named</th><th scope="col" class="dash__num">Category checks</th></tr>
-                      </thead>
-                      <tbody data-app-chart-rows></tbody>
+                <p class="dash__note" data-app-grid-view-note></p>
+                <p class="dash__note">Each cell shows the latest result and on how many of the days checked the result was positive. Choose a cell to read that day’s answers and the sources they listed. <span data-app-grid-window></span></p>
+                <div class="table-scroll" role="region" aria-label="Results by question and AI assistant, scrollable table" tabindex="0">
+                  <table class="data-table dash__grid">
+                    <caption class="visually-hidden">Latest result per question and AI assistant</caption>
+                    <thead><tr data-app-grid-head></tr></thead>
+                    <tbody data-app-grid-rows></tbody>
+                  </table>
+                </div>
+                <p class="dash__note" data-app-grid-footnote hidden>ChatGPT results come from OpenAI’s API, which can answer differently from the ChatGPT app.</p>
+              </div>
+            </div>
+          </section>
+          <section class="view" id="view-sources" aria-labelledby="page-title" data-view="sources" hidden>
+            <div class="view__part" data-app-sources>
+              <p class="dash__state" role="status" aria-live="polite" data-section-state></p>
+              <div class="skel" aria-hidden="true" data-section-skeleton>
+                <div class="skel__kpis"><div class="skel__card"></div><div class="skel__card"></div><div class="skel__card"></div></div>
+                <div class="skel__row"></div><div class="skel__row"></div><div class="skel__row"></div>
+              </div>
+              <div class="dash__stack" data-section-body hidden>
+                <div class="card">
+                  <h2 class="card__title">Your site cited as a source, by AI assistant</h2>
+                  <p class="dash__note">On live web search days each assistant lists the pages it used. These are the search answers that listed a page of your website among their sources. Answers from built-in knowledge list no sources, so they are not counted here.</p>
+                  <div class="kpis kpis--compact" data-app-cited-engines></div>
+                </div>
+                <div class="card">
+                  <h2 class="card__title">Your site cited as a source, by question</h2>
+                  <p class="dash__note" data-app-cited-note></p>
+                  <p class="dash__state" role="status" aria-live="polite" data-app-cited-state></p>
+                  <div class="table-scroll" role="region" aria-label="Your site cited as a source, by question and AI assistant, scrollable table" tabindex="0" data-app-cited-table>
+                    <table class="data-table dash__grid">
+                      <caption class="visually-hidden">Days your site was cited as a source, of the days with a search answer, per question and AI assistant</caption>
+                      <thead><tr data-app-cited-head></tr></thead>
+                      <tbody data-app-cited-rows></tbody>
                     </table>
                   </div>
-                </details>
+                  <p class="dash__note">To read the sources an answer listed, open its cell in <a href="/dashboard?section=results" data-nav-section="results">Results by question</a>. Sources are shown as text, not links.</p>
+                </div>
               </div>
-
+            </div>
+          </section>
+          <section class="view" id="view-competitors" aria-labelledby="page-title" data-view="competitors" hidden>
+            <div class="view__part" data-app-competitors>
+              <p class="dash__state" role="status" aria-live="polite" data-section-state></p>
+              <div class="skel" aria-hidden="true" data-section-skeleton>
+                <div class="skel__panel"></div>
+              </div>
+              <div class="dash__stack" data-section-body hidden>
+                <div class="card">
+                  <h2 class="card__title">Competitors you listed</h2>
+                  <p class="dash__note">Each check looks for these names in the answers, and marks them in the lists below. To change them, see <a href="/dashboard?section=questions" data-nav-section="questions">Your questions</a>.</p>
+                  <div data-app-tracked></div>
+                </div>
+                <div class="card">
+                  <h2 class="card__title">Other names the assistants gave</h2>
+                  <p class="dash__note" data-app-names-note></p>
+                  <div class="dash__names-lists" data-app-names></div>
+                </div>
+              </div>
+            </div>
+          </section>
+          <section class="view" id="view-questions" aria-labelledby="page-title" data-view="questions" hidden>
+            <div class="card view__part" data-app-prompts>
+              <h2 class="card__title">The questions we check every day</h2>
+              <p class="dash__state" role="status" aria-live="polite" data-section-state></p>
+              <div class="skel" aria-hidden="true" data-section-skeleton>
+                <div class="skel__line skel__line--short"></div><div class="skel__line"></div><div class="skel__line"></div><div class="skel__line"></div>
+              </div>
+              <div class="dash__stack dash__stack--tight" data-section-body hidden>
+                <p class="dash__note" data-app-usage></p>
+                <div class="dash__brands" data-app-brands></div>
+              </div>
+              <p class="dash__note">These are read-only here. To change your brands, questions or competitors, email Legible at <a href="mailto:contact@legibletechnologies.com">contact@legibletechnologies.com</a> and we will make the change.</p>
+            </div>
+          </section>
+          <section class="view" id="view-reports" aria-labelledby="page-title" data-view="reports" hidden>
+            <div class="dash__stack view__part">
+              <div class="card" data-app-findings>
+                <h2 class="card__title">Findings and recommendations</h2>
+                <p class="dash__empty" data-app-findings-empty>No findings or recommendations yet. The Legible team adds them with your monthly review, and they appear here once that month’s report has been sent.</p>
+                <section class="dash__subsection" aria-labelledby="dash-readability" data-app-readability-section hidden>
+                  <h3 class="card__subtitle" id="dash-readability">Site readability findings</h3>
+                  <p class="dash__note" data-app-readability-note></p>
+                  <ul class="dash__list" data-app-readability></ul>
+                </section>
+                <section class="dash__subsection" aria-labelledby="dash-recommendations" data-app-recommendations-section hidden>
+                  <h3 class="card__subtitle" id="dash-recommendations">Prioritised recommendations</h3>
+                  <p class="dash__note" data-app-recommendations-note></p>
+                  <ol class="dash__list dash__list--ordered" data-app-recommendations></ol>
+                </section>
+              </div>
+              <div class="card" data-app-reports>
+                <h2 class="card__title">Monthly reports</h2>
+                <p class="dash__state" role="status" aria-live="polite" data-app-reports-state></p>
+                <div class="dash__stack dash__stack--tight" data-app-reports-body hidden>
+                  <p class="dash__note">The monthly summaries we have emailed you, newest first.</p>
+                  <div class="dash__reports" data-app-reports-list></div>
+                </div>
+              </div>
+            </div>
+          </section>
+          <section class="view" id="view-account" aria-labelledby="page-title" data-view="account" hidden>
+            <div class="dash__stack view__part">
+              <div class="card" data-app-account-card>
+                <h2 class="card__title">Your account</h2>
+                <p class="dash__state" role="status" aria-live="polite" data-app-account-state></p>
+                <div class="dash__stack dash__stack--tight" data-app-account-body></div>
+              </div>
+            </div>
+          </section>
+          <section class="view" id="view-help" aria-labelledby="page-title" data-view="help" hidden>
+            <div class="dash__stack view__part">
               <div class="card">
-                <h3 class="card__title">Other names the assistants gave</h3>
-                <p class="dash__note" data-app-names-note></p>
-                <div class="dash__names-lists" data-app-names></div>
+                <h2 class="card__title">How the checks work</h2>
+                <p class="dash__note dash__note--body">Every day, each question on your plan is put to each AI assistant on your plan through its API. On live web search days the assistants look things up online and list their sources; on the other days they answer from built-in knowledge. Each answer is checked for your brand’s name, so the dashboard counts how many answers named or recognised you. The two kinds of answer are always counted apart.</p>
+                <p><a class="link-arrow" href="/methodology#plans">How the checks work, in full</a></p>
+              </div>
+              <div class="card">
+                <h2 class="card__title">Contact Legible</h2>
+                <p class="dash__note dash__note--body">For a question about your results, a change to your brands or questions, or anything else, email <a href="mailto:contact@legibletechnologies.com">contact@legibletechnologies.com</a>. We reply by email.</p>
               </div>
             </div>
           </section>
-
-          <section class="dash__section card" aria-labelledby="dash-grid" data-app-grid>
-            <div class="card__head">
-              <h2 class="card__title" id="dash-grid">Results by prompt</h2>
-            </div>
-            <p class="dash__state" role="status" aria-live="polite" data-section-state></p>
-            <div class="skel" aria-hidden="true" data-section-skeleton>
-              <div class="skel__line skel__line--short"></div>
-              <div class="skel__row"></div><div class="skel__row"></div><div class="skel__row"></div><div class="skel__row"></div><div class="skel__row"></div>
-            </div>
-            <div class="dash__stack dash__stack--tight" data-section-body hidden>
-              <fieldset class="dash__filter segmented" data-app-view>
-                <legend class="visually-hidden">Answers shown in the table</legend>
-              </fieldset>
-              <p class="dash__note" data-app-grid-view-note></p>
-              <p class="dash__note">Each cell shows the latest result and on how many of the days checked the result was positive. Choose a cell to read that day’s answers. <span data-app-grid-window></span></p>
-              <div class="table-scroll" role="region" aria-label="Results by prompt and engine, scrollable table" tabindex="0">
-                <table class="data-table dash__grid">
-                  <caption class="visually-hidden">Latest result per prompt and engine</caption>
-                  <thead><tr data-app-grid-head></tr></thead>
-                  <tbody data-app-grid-rows></tbody>
-                </table>
-              </div>
-              <p class="dash__note" data-app-grid-footnote hidden>ChatGPT results come from OpenAI’s API, which can answer differently from the ChatGPT app.</p>
-            </div>
-          </section>
+          </div>
 
           <dialog class="sheet" aria-labelledby="dash-drill-title" data-app-drill>
             <div class="sheet__head">
@@ -162,90 +310,93 @@
               <div class="dash__answers" data-app-drill-answers></div>
             </div>
           </dialog>
-
-          <div class="tabs" data-app-tabs>
-            <div class="tabs__list" role="tablist" aria-label="More about your account">
-              <button class="tabs__tab" type="button" role="tab" id="tab-prompts" aria-controls="panel-prompts" aria-selected="true" data-app-tab>Your prompts</button>
-              <button class="tabs__tab" type="button" role="tab" id="tab-findings" aria-controls="panel-findings" aria-selected="false" tabindex="-1" data-app-tab>Findings and recommendations</button>
-              <button class="tabs__tab" type="button" role="tab" id="tab-reports" aria-controls="panel-reports" aria-selected="false" tabindex="-1" data-app-tab>Monthly reports</button>
-            </div>
-
-            <section class="tabs__panel card" id="panel-prompts" role="tabpanel" aria-labelledby="tab-prompts" tabindex="0" data-app-prompts>
-              <h2 class="visually-hidden">Your prompts</h2>
-              <p class="dash__state" role="status" aria-live="polite" data-section-state></p>
-              <div class="skel" aria-hidden="true" data-section-skeleton>
-                <div class="skel__line skel__line--short"></div><div class="skel__line"></div><div class="skel__line"></div><div class="skel__line"></div>
-              </div>
-              <div class="dash__stack dash__stack--tight" data-section-body hidden>
-                <p class="dash__note" data-app-usage></p>
-                <div class="dash__brands" data-app-brands></div>
-              </div>
-              <p class="dash__note">These are read-only here. To change your brands, prompts or competitors, email Legible at <a href="mailto:contact@legibletechnologies.com">contact@legibletechnologies.com</a> and we will make the change.</p>
-            </section>
-
-            <section class="tabs__panel card" id="panel-findings" role="tabpanel" aria-labelledby="tab-findings" tabindex="0" hidden data-app-findings>
-              <h2 class="visually-hidden">Findings and recommendations</h2>
-              <p class="dash__empty" data-app-findings-empty>No findings or recommendations yet. The Legible team adds them with your monthly review, and they appear here once that month’s report has been sent.</p>
-              <section class="dash__subsection" aria-labelledby="dash-readability" data-app-readability-section hidden>
-                <h3 class="card__title" id="dash-readability">Site readability findings</h3>
-                <p class="dash__note" data-app-readability-note></p>
-                <ul class="dash__list" data-app-readability></ul>
-              </section>
-              <section class="dash__subsection" aria-labelledby="dash-recommendations" data-app-recommendations-section hidden>
-                <h3 class="card__title" id="dash-recommendations">Prioritised recommendations</h3>
-                <p class="dash__note" data-app-recommendations-note></p>
-                <ol class="dash__list dash__list--ordered" data-app-recommendations></ol>
-              </section>
-            </section>
-
-            <section class="tabs__panel card" id="panel-reports" role="tabpanel" aria-labelledby="tab-reports" tabindex="0" hidden data-app-reports>
-              <h2 class="visually-hidden">Monthly reports</h2>
-              <p class="dash__state" role="status" aria-live="polite" data-app-reports-state></p>
-              <div class="dash__stack dash__stack--tight" data-app-reports-body>
-                <p class="dash__note">The monthly summaries we have emailed you, newest first.</p>
-                <div class="dash__reports" data-app-reports-list></div>
-              </div>
-            </section>
-          </div>
         </div>
+
+        <div class="dash__foot">
+          <p>How these results are made: each engine is asked through its API. Results marked “With live web search” come from the checks on Mondays and Fridays (UTC), and more often on Pro, when each assistant looks things up online, so they reflect what it finds there. Results marked “From built-in knowledge” come from the other days, when it answers without looking anything up. Either way, the answers can differ from what the engines’ own apps show a person. “Named” and “recognised” are simple text checks on each answer, not a judgement of what the answer says. “Your site cited as a source” counts the search answers that listed a page of your website among their sources. <a href="/methodology#plans">How the checks work</a>.</p>
+        </div>
+        <p class="audit-form__fallback">The dashboard needs JavaScript. If you cannot turn it on, email <a href="mailto:contact@legibletechnologies.com">contact@legibletechnologies.com</a> and we will send your results.</p>
       </div>
-
-      <div class="dash__foot">
-        <p>How these results are made: each engine is asked through its API. Results marked “With live web search” come from the checks on Mondays and Fridays (UTC), and more often on Pro, when each assistant looks things up online, so they reflect what it finds there. Results marked “From built-in knowledge” come from the other days, when it answers without looking anything up. Either way, the answers can differ from what the engines’ own apps show a person. “Named” and “recognised” are simple text checks on each answer, not a judgement of what the answer says. “Your site cited as a source” counts the search answers that listed a page of your website among their sources. <a href="/methodology#plans">How the checks work</a>.</p>
-      </div>
-      <p class="audit-form__fallback">The dashboard needs JavaScript. If you cannot turn it on, email <a href="mailto:contact@legibletechnologies.com">contact@legibletechnologies.com</a> and we will send your results.</p>
-
-      <!-- The account menu, put in the site header's place by js/app/account.js after GET /api/auth/me succeeds
-           (the static shared header above stays as it is). The Stripe portal link is this static markup, cloned. -->
-      <template data-app-account-template>
-        <div class="account">
-          <button class="account__button" type="button" aria-expanded="false" aria-controls="account-menu" data-account-button>
-            <span class="visually-hidden">Account menu:</span>
-            <span class="account__avatar" aria-hidden="true" data-account-initial></span>
-            <span class="account__summary"><span class="account__email" data-account-short></span> <span class="account__plan" data-account-plan-short></span></span>
-            <span class="account__chevron" aria-hidden="true"></span>
-          </button>
-          <div class="account__menu" id="account-menu" hidden data-account-menu>
-            <div class="account__who">
-              <p class="account__label">Signed in as</p>
-              <p class="account__full-email" data-account-email></p>
-              <p class="account__plan-line">Plan: <span data-account-plan></span></p>
-            </div>
-            <ul class="account__items">
-              <li><a class="account__item" href="https://billing.stripe.com/p/login/8x2aEW9sYaf0cYd6Q3gQE00" rel="noopener" data-app-portal>Manage subscription</a></li>
-              <li><button class="account__item" type="button" data-app-signout>Sign out</button></li>
-            </ul>
-          </div>
-        </div>
-      </template>
-      <template data-app-account-menu-item>
-        <div class="account-nav">
-          <p class="account-nav__who"><span class="account-nav__label">Signed in as</span> <span class="account-nav__email" data-account-email></span> <span class="account-nav__plan">Plan: <span data-account-plan></span></span></p>
-          <a class="account-nav__link" href="https://billing.stripe.com/p/login/8x2aEW9sYaf0cYd6Q3gQE00" rel="noopener" data-app-portal>Manage subscription</a>
-          <button class="account-nav__link" type="button" data-app-signout>Sign out</button>
-        </div>
-      </template>
     </div>
+
+    <!-- Phones: the main sections in a bar at the foot of the screen; "More" opens every section in a drawer (js/app/shell.js). -->
+    <nav class="tabbar" aria-label="Dashboard, main sections" data-shell-tabbar>
+      <ul class="tabbar__list">
+          <li><a class="tabbar__link" href="/dashboard?section=overview" data-nav-section="overview"><svg class="tabbar__icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/></svg><span class="tabbar__label"><span>Overview</span></span></a></li>
+          <li><a class="tabbar__link" href="/dashboard?section=results" data-nav-section="results"><svg class="tabbar__icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M3.5 9.5h17M9.5 9.5v10"/></svg><span class="tabbar__label"><span>Results</span><span class="visually-hidden"> by question</span></span></a></li>
+          <li><a class="tabbar__link" href="/dashboard?section=sources" data-nav-section="sources"><svg class="tabbar__icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 14a4 4 0 0 0 5.66 0l3-3a4 4 0 0 0-5.66-5.66l-1 1"/><path d="M14 10a4 4 0 0 0-5.66 0l-3 3a4 4 0 0 0 5.66 5.66l1-1"/></svg><span class="tabbar__label"><span>Sources</span><span class="visually-hidden"> and citations</span></span></a></li>
+          <li><a class="tabbar__link" href="/dashboard?section=questions" data-nav-section="questions"><svg class="tabbar__icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 5.5h15a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1h-9l-4.5 3.5v-3.5h-1.5a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1z"/><path d="M10 9.6a2 2 0 1 1 2.8 1.8c-.5.3-.8.7-.8 1.3M12 14.6v.1"/></svg><span class="tabbar__label"><span class="visually-hidden">Your </span><span>Questions</span></span></a></li>
+          <li><button class="tabbar__link tabbar__more" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="dash-drawer" data-nav-more><svg class="tabbar__icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="18" cy="12" r="1.3"/></svg><span class="tabbar__label">More<span class="visually-hidden"> sections</span></span></button></li>
+      </ul>
+    </nav>
+    <dialog class="drawer" id="dash-drawer" aria-labelledby="dash-drawer-title" data-shell-drawer>
+      <div class="drawer__head">
+        <h2 class="drawer__title" id="dash-drawer-title">Sections</h2>
+        <button class="sheet__close" type="button" data-shell-drawer-close><span aria-hidden="true">×</span><span class="visually-hidden">Close sections</span></button>
+      </div>
+      <nav class="nav nav--drawer" aria-label="All dashboard sections">
+        <ul class="nav__list">
+          <li><a class="nav__link" href="/dashboard?section=overview" data-nav-section="overview"><svg class="nav__icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/></svg><span class="nav__label">Overview</span></a></li>
+          <li><a class="nav__link" href="/dashboard?section=results" data-nav-section="results"><svg class="nav__icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M3.5 9.5h17M9.5 9.5v10"/></svg><span class="nav__label">Results by question</span></a></li>
+          <li><a class="nav__link" href="/dashboard?section=sources" data-nav-section="sources"><svg class="nav__icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 14a4 4 0 0 0 5.66 0l3-3a4 4 0 0 0-5.66-5.66l-1 1"/><path d="M14 10a4 4 0 0 0-5.66 0l-3 3a4 4 0 0 0 5.66 5.66l1-1"/></svg><span class="nav__label">Sources and citations</span></a></li>
+          <li><a class="nav__link" href="/dashboard?section=competitors" data-nav-section="competitors"><svg class="nav__icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8.5" r="3.5"/><path d="M3 19.5c.6-3.2 3-5 6-5s5.4 1.8 6 5"/><path d="M15.5 5.2a3.5 3.5 0 0 1 0 6.6M17.5 14.8c1.8.7 3 2.3 3.5 4.7"/></svg><span class="nav__label">Competitors and other names</span></a></li>
+        </ul>
+        <ul class="nav__list">
+          <li><a class="nav__link" href="/dashboard?section=questions" data-nav-section="questions"><svg class="nav__icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 5.5h15a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1h-9l-4.5 3.5v-3.5h-1.5a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1z"/><path d="M10 9.6a2 2 0 1 1 2.8 1.8c-.5.3-.8.7-.8 1.3M12 14.6v.1"/></svg><span class="nav__label">Your questions</span></a></li>
+          <li><a class="nav__link" href="/dashboard?section=reports" data-nav-section="reports"><svg class="nav__icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 3.5h7l4 4v12a1 1 0 0 1-1 1h-10a1 1 0 0 1-1-1v-15a1 1 0 0 1 1-1z"/><path d="M13.5 3.5v4h4M8.5 12.5h7M8.5 16h5"/></svg><span class="nav__label">Findings and reports</span></a></li>
+        </ul>
+        <ul class="nav__list">
+          <li><a class="nav__link" href="/dashboard?section=account" data-nav-section="account"><svg class="nav__icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="10" r="3"/><path d="M6.8 18.3c1.1-2 3-3 5.2-3s4.1 1 5.2 3"/></svg><span class="nav__label">Account</span></a></li>
+          <li><a class="nav__link" href="/dashboard?section=help" data-nav-section="help"><svg class="nav__icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M9.6 9.6a2.5 2.5 0 1 1 3.4 2.3c-.6.3-1 .8-1 1.5v.4M12 16.6v.1"/></svg><span class="nav__label">Help</span></a></li>
+        </ul>
+      </nav>
+    </dialog>
+
+    <!-- The account menu, put in the site header's place by js/app/account.js after GET /api/auth/me succeeds
+         (the static shared header above stays as it is). The Stripe portal link is this static markup, cloned. -->
+    <template data-app-account-template>
+      <div class="account">
+        <button class="account__button" type="button" aria-expanded="false" aria-controls="account-menu" data-account-button>
+          <span class="visually-hidden">Account menu:</span>
+          <span class="account__avatar" aria-hidden="true" data-account-initial></span>
+          <span class="account__summary"><span class="account__email" data-account-short></span> <span class="account__plan" data-account-plan-short></span></span>
+          <span class="account__chevron" aria-hidden="true"></span>
+        </button>
+        <div class="account__menu" id="account-menu" hidden data-account-menu>
+          <div class="account__who">
+            <p class="account__label">Signed in as</p>
+            <p class="account__full-email" data-account-email></p>
+            <p class="account__plan-line">Plan: <span data-account-plan></span></p>
+          </div>
+          <ul class="account__items">
+            <li><a class="account__item" href="https://billing.stripe.com/p/login/8x2aEW9sYaf0cYd6Q3gQE00" rel="noopener" data-app-portal>Manage subscription</a></li>
+            <li><button class="account__item" type="button" data-app-signout>Sign out</button></li>
+          </ul>
+        </div>
+      </div>
+    </template>
+    <template data-app-account-menu-item>
+      <div class="account-nav">
+        <p class="account-nav__who"><span class="account-nav__label">Signed in as</span> <span class="account-nav__email" data-account-email></span> <span class="account-nav__plan">Plan: <span data-account-plan></span></span></p>
+        <a class="account-nav__link" href="https://billing.stripe.com/p/login/8x2aEW9sYaf0cYd6Q3gQE00" rel="noopener" data-app-portal>Manage subscription</a>
+        <button class="account-nav__link" type="button" data-app-signout>Sign out</button>
+      </div>
+    </template>
+    <!-- The Account section's details and actions (views.js clones it): the Stripe portal link is this static markup,
+         never an href set from data. -->
+    <template data-app-billing-template>
+      <dl class="facts">
+        <div class="facts__item"><dt>Signed in as</dt><dd data-account-email></dd></div>
+        <div class="facts__item"><dt>Plan</dt><dd data-account-plan></dd></div>
+        <div class="facts__item"><dt>Questions</dt><dd data-account-questions></dd></div>
+        <div class="facts__item"><dt>Brands</dt><dd data-account-brands></dd></div>
+      </dl>
+      <div class="actions">
+        <a class="btn btn--primary" href="https://billing.stripe.com/p/login/8x2aEW9sYaf0cYd6Q3gQE00" rel="noopener" data-app-portal>Manage subscription</a>
+        <button class="btn" type="button" data-app-signout>Sign out</button>
+      </div>
+      <p class="dash__note">Manage subscription opens Stripe, where you can change your payment details, see invoices or cancel.</p>
+    </template>
   </main>
 
   <!-- BEGIN shared:footer -->

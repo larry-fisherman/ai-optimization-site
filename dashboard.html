@@ -45,6 +45,7 @@
   <main id="main" class="page app" tabindex="-1" data-app="dashboard">
     <div class="shell">
       <nav class="shell__nav nav" aria-label="Dashboard" data-shell-nav>
+        <div class="shell__nav-inner">
         <div class="nav__groups">
           <ul class="nav__list">
             <li><a class="nav__link" href="/dashboard?section=overview" data-nav-section="overview"><svg class="nav__icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/></svg><span class="nav__label">Overview</span></a></li>
@@ -62,9 +63,10 @@
           </ul>
         </div>
         <div class="nav__help">
-          <p class="nav__help-title">Need a hand?</p>
-          <p class="nav__help-text">The Legible team can help with your results and your questions.</p>
-          <a class="nav__help-button" href="mailto:contact@legibletechnologies.com">Email Legible</a>
+          <p class="nav__help-title">Questions or changes?</p>
+          <p class="nav__help-text">Ask about your results, or for a change only Legible can make. We reply by email.</p>
+          <button class="nav__help-button" type="button" aria-haspopup="dialog" data-help-open>Get help from Legible</button>
+        </div>
         </div>
       </nav>
 
@@ -97,7 +99,6 @@
 
         <div class="dash" data-app-dash>
           <div class="dash__banners">
-            <p class="dash__banner dash__banner--setup" data-app-setup hidden><strong>We are setting up your account.</strong> We are adding the brands to follow and the questions to check. Your results will appear here after the first daily checks have run.</p>
             <p class="dash__banner" data-app-readonly hidden>Daily checks are paused because your subscription is not active. The results collected so far are shown below and no new ones will be added. To restart the checks, use Manage subscription in the account menu or email <a href="mailto:contact@legibletechnologies.com">contact@legibletechnologies.com</a>.</p>
             <p class="dash__banner" data-app-capped hidden>Some checks in this period were paused by a spending limit on our side. Your results for those checks are missing; Legible has been notified and will be in touch.</p>
             <p class="dash__banner" data-app-no-brands hidden></p>
@@ -246,7 +247,47 @@
                 <p class="dash__note" data-app-usage></p>
                 <div class="dash__brands" data-app-brands></div>
               </div>
-              <p class="dash__note">These are read-only here. To change your brands, questions or competitors, email Legible at <a href="mailto:contact@legibletechnologies.com">contact@legibletechnologies.com</a> and we will make the change.</p>
+              <p class="dash__note" data-app-prompts-owner hidden>Owner view: to change this account, use the owner area.</p>
+              <p class="dash__note" data-app-prompts-paused hidden>Your questions can be changed again once your subscription is active.</p>
+            </div>
+            <!-- The question editor (js/app/setup.js, Phase 11A-2): one panel per brand, built from GET /api/dashboard/setup. -->
+            <div class="editor" data-editor hidden>
+              <div class="card editor__top">
+                <div class="card__head">
+                  <div>
+                    <h2 class="card__title">Your brands, questions and competitors</h2>
+                    <p class="dash__note" data-editor-changed></p>
+                  </div>
+                  <ul class="editor__counts" aria-label="Your plan">
+                    <li class="meter" data-editor-used></li>
+                    <li class="meter" data-editor-brand-count></li>
+                    <li class="meter" data-editor-saves></li>
+                  </ul>
+                </div>
+                <p class="editor__rule">Changes apply from the next daily check. A question you remove stops being checked straight away; its past results stay visible here until they are 90 days old.</p>
+              </div>
+              <p class="dash__state" role="status" aria-live="polite" data-editor-state></p>
+              <div class="skel" aria-hidden="true" data-editor-skeleton>
+                <div class="skel__panel"></div>
+              </div>
+              <div class="form-alert" role="alert" data-editor-alert></div>
+              <div class="editor__brands" data-editor-brands></div>
+              <div class="editor__more" data-editor-more hidden>
+                <button class="btn" type="button" data-editor-add-brand><span aria-hidden="true">+</span> Add a brand</button>
+                <p class="dash__note" data-editor-add-note></p>
+              </div>
+              <div class="card" data-editor-removed-card hidden>
+                <h2 class="card__title">Removed questions</h2>
+                <p class="dash__note">These questions are no longer checked. Their past results stay in Results by question until they are 90 days old. To check one again, add it back with the same words, and its history comes back with it.</p>
+                <ul class="removed" data-editor-removed></ul>
+              </div>
+              <div class="savebar" data-editor-savebar>
+                <p class="savebar__state" role="status" aria-live="polite" data-editor-save-state></p>
+                <div class="savebar__actions">
+                  <button class="btn" type="button" data-editor-undo>Undo changes</button>
+                  <button class="btn btn--primary" type="button" data-editor-save>Save changes</button>
+                </div>
+              </div>
             </div>
           </section>
           <section class="view" id="view-reports" aria-labelledby="page-title" data-view="reports" hidden>
@@ -292,9 +333,124 @@
                 <p><a class="link-arrow" href="/methodology#plans">How the checks work, in full</a></p>
               </div>
               <div class="card">
-                <h2 class="card__title">Contact Legible</h2>
-                <p class="dash__note dash__note--body">For a question about your results, a change to your brands or questions, or anything else, email <a href="mailto:contact@legibletechnologies.com">contact@legibletechnologies.com</a>. We reply by email.</p>
+                <h2 class="card__title">Get help from Legible</h2>
+                <p class="dash__note dash__note--body">For a question about your results or your setup, a change to your brand’s name or website, or anything else, send the Legible team a request. We reply by email. You can also email <a href="mailto:contact@legibletechnologies.com">contact@legibletechnologies.com</a>.</p>
+                <p><button class="btn btn--primary" type="button" aria-haspopup="dialog" data-help-open>Get help from Legible</button></p>
               </div>
+            </div>
+          </section>
+          <!-- The guided setup (js/app/setup.js, Phase 11A-2, D14): shown in place of the sections until the account is
+               set up, and for "Add a brand" in Your questions (steps 1 to 3, then the check). What is typed is kept in
+               memory only. -->
+          <section class="wizard" aria-labelledby="wizard-title" data-wizard hidden>
+            <p class="wizard__lede" data-wizard-lede>Tell us about your business and choose the questions to put to the AI assistants every day. It takes a few minutes.</p>
+            <ol class="steps" aria-label="Setup steps">
+              <li class="steps__item" data-wizard-progress="1"><span class="steps__num" aria-hidden="true">1</span><span class="steps__label">Your business</span></li>
+              <li class="steps__item" data-wizard-progress="2"><span class="steps__num" aria-hidden="true">2</span><span class="steps__label">Questions to check</span></li>
+              <li class="steps__item" data-wizard-progress="3"><span class="steps__num" aria-hidden="true">3</span><span class="steps__label">Competitors</span></li>
+              <li class="steps__item" data-wizard-progress="4"><span class="steps__num" aria-hidden="true">4</span><span class="steps__label">Check and start</span></li>
+            </ol>
+            <form class="card wizard__card" novalidate data-wizard-form>
+              <h2 class="wizard__title" id="wizard-title" tabindex="-1"><span class="wizard__count" data-wizard-count>Step 1 of 4</span> <span data-wizard-heading>Your business</span></h2>
+              <div class="form-alert" role="alert" data-wizard-alert></div>
+
+              <div class="wizard__step" data-wizard-step="1">
+                <p class="wizard__text">The AI assistants are asked about businesses like yours, and each answer is checked for this name and the other names below.</p>
+                <div class="fields">
+                  <div class="field">
+                    <label class="field__label" for="wz-name">Business name</label>
+                    <input class="field__input" id="wz-name" type="text" maxlength="80" autocomplete="organization" aria-describedby="wz-name-error" data-wizard-field="name">
+                    <p class="field__error" id="wz-name-error" data-wizard-error="name"></p>
+                  </div>
+                  <div class="field">
+                    <label class="field__label" for="wz-domain">Website</label>
+                    <input class="field__input" id="wz-domain" type="text" inputmode="url" maxlength="253" autocomplete="url" autocapitalize="none" spellcheck="false" placeholder="yourbusiness.com" aria-describedby="wz-domain-hint wz-domain-error" data-wizard-field="domain">
+                    <p class="field__hint" id="wz-domain-hint">On web search days we count the answers that cite a page of this site.</p>
+                    <p class="field__error" id="wz-domain-error" data-wizard-error="domain"></p>
+                  </div>
+                  <div class="field">
+                    <label class="field__label" for="wz-category">What your business does</label>
+                    <input class="field__input" id="wz-category" type="text" maxlength="80" aria-describedby="wz-category-hint wz-category-error" data-wizard-field="category">
+                    <p class="field__hint" id="wz-category-hint">In a few words, for example “family law firm” or “bike repair shop”. We use it to suggest questions.</p>
+                    <p class="field__error" id="wz-category-error" data-wizard-error="category"></p>
+                  </div>
+                  <div class="field">
+                    <label class="field__label" for="wz-location">Where your customers are <span class="field__optional">(optional)</span></label>
+                    <input class="field__input" id="wz-location" type="text" maxlength="80" aria-describedby="wz-location-hint wz-location-error" data-wizard-field="location">
+                    <p class="field__hint" id="wz-location-hint">A town or region, or “online or nationwide”.</p>
+                    <p class="field__error" id="wz-location-error" data-wizard-error="location"></p>
+                  </div>
+                  <div class="field field--wide">
+                    <label class="field__label" for="wz-aliases">Other names people use <span class="field__optional">(optional)</span></label>
+                    <input class="field__input" id="wz-aliases" type="text" aria-describedby="wz-aliases-hint wz-aliases-error" data-wizard-field="aliases">
+                    <p class="field__hint" id="wz-aliases-hint">Separate them with commas, for example a short name or a former name. An answer that uses one counts as naming you.</p>
+                    <p class="field__error" id="wz-aliases-error" data-wizard-error="aliases"></p>
+                  </div>
+                </div>
+                <p class="wizard__note" data-wizard-lock-note>Once your checks start, the business name and website can only be changed by Legible, so that your results stay with the right business. Ask us at any time.</p>
+              </div>
+
+              <div class="wizard__step" data-wizard-step="2" hidden>
+                <p class="wizard__text">Choose the questions to put to the AI assistants every day. Edit any of them, or add your own. Questions about your field show whether the assistants name you; questions about your business show whether they recognise you.</p>
+                <p class="meter meter--wide" data-wizard-used></p>
+                <p class="dash__state" role="status" aria-live="polite" data-wizard-suggest-state></p>
+                <div class="skel" aria-hidden="true" data-wizard-skeleton>
+                  <div class="skel__row"></div><div class="skel__row"></div><div class="skel__row"></div>
+                </div>
+                <p class="wizard__ai-note" data-wizard-ai-note hidden>Suggested automatically: check each one before you keep it.</p>
+                <fieldset class="choices" data-wizard-group="category">
+                  <legend class="choices__title">About your field</legend>
+                  <p class="dash__note">Questions someone might ask when looking for a business like yours.</p>
+                  <ul class="choices__list" data-wizard-list="category"></ul>
+                </fieldset>
+                <fieldset class="choices" data-wizard-group="brand">
+                  <legend class="choices__title">About your business</legend>
+                  <p class="dash__note">Questions that name your business, to see whether the assistants recognise it.</p>
+                  <ul class="choices__list" data-wizard-list="brand"></ul>
+                </fieldset>
+                <div class="own">
+                  <p class="own__title" id="wz-own-title">Add your own question</p>
+                  <div class="own__row">
+                    <div class="field">
+                      <label class="field__label" for="wz-own-kind">About</label>
+                      <select class="field__input" id="wz-own-kind" data-wizard-own-kind>
+                        <option value="category">Your field</option>
+                        <option value="brand">Your business</option>
+                      </select>
+                    </div>
+                    <div class="field field--grow">
+                      <label class="field__label" for="wz-own-text">Question</label>
+                      <input class="field__input" id="wz-own-text" type="text" maxlength="200" aria-describedby="wz-own-error" data-wizard-own-text>
+                    </div>
+                    <button class="btn" type="button" data-wizard-own-add>Add question</button>
+                  </div>
+                  <p class="field__error" id="wz-own-error" data-wizard-error="own"></p>
+                </div>
+                <p class="field__error" data-wizard-error="questions"></p>
+              </div>
+
+              <div class="wizard__step" data-wizard-step="3" hidden>
+                <p class="wizard__text">Optional. List up to <span data-wizard-competitor-max>10</span> businesses you compete with, so they are marked in your results. The assistants’ answers are checked for every other name they give anyway.</p>
+                <ul class="rows" data-wizard-competitors></ul>
+                <p class="field__error" data-wizard-error="competitors"></p>
+                <p><button class="btn" type="button" data-wizard-competitor-add><span aria-hidden="true">+</span> Add a competitor</button></p>
+              </div>
+
+              <div class="wizard__step" data-wizard-step="4" hidden>
+                <div class="review" data-wizard-review></div>
+                <p class="wizard__note wizard__note--start" data-wizard-start-note>Your first checks run at the next daily run (06:00 UTC), and results appear here after it.</p>
+              </div>
+
+              <div class="wizard__nav">
+                <button class="btn" type="button" data-wizard-back>Back</button>
+                <button class="btn" type="button" data-wizard-cancel hidden>Cancel</button>
+                <button class="btn btn--primary" type="submit" data-wizard-next>Next</button>
+              </div>
+              <p class="dash__state" role="status" aria-live="polite" data-wizard-state></p>
+            </form>
+            <div class="wizard__foot">
+              <p>What you type here is kept on this page only until you finish: if you leave or reload the page before then, it is lost.</p>
+              <button class="link-button" type="button" aria-haspopup="dialog" data-help-open data-help-topic="setup">Get help from Legible</button>
             </div>
           </section>
           </div>
@@ -310,12 +466,58 @@
               <div class="dash__answers" data-app-drill-answers></div>
             </div>
           </dialog>
+
+          <!-- "Get help from Legible" (js/app/setup.js, D18): a help request to the Legible team. -->
+          <dialog class="sheet sheet--help" aria-labelledby="help-title" data-help>
+            <div class="sheet__head">
+              <h2 class="sheet__title" id="help-title" tabindex="-1">Get help from Legible</h2>
+              <button class="sheet__close" type="button" data-help-close><span aria-hidden="true">×</span><span class="visually-hidden">Close help request</span></button>
+            </div>
+            <div class="sheet__body">
+              <form class="help-form" novalidate data-help-form>
+                <p class="dash__note dash__note--body">Tell the Legible team what you need: a question about your results or your setup, or a change only Legible can make, such as your brand’s name or website. We reply by email.</p>
+                <div class="field">
+                  <label class="field__label" for="help-topic">What is it about?</label>
+                  <select class="field__input" id="help-topic" data-help-subject>
+                    <option value="setup">Setting up</option>
+                    <option value="questions">Your questions</option>
+                    <option value="website">Your brand’s name or website</option>
+                    <option value="other">Something else</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label class="field__label" for="help-message">Your message <span class="field__optional">(optional)</span></label>
+                  <textarea class="field__input field__input--area" id="help-message" rows="6" maxlength="1000" aria-describedby="help-count help-error" data-help-message></textarea>
+                  <p class="field__hint" id="help-count" data-help-count>0 of 1,000 characters</p>
+                </div>
+                <p class="form-alert" id="help-error" role="alert" data-help-error></p>
+                <div class="actions">
+                  <button class="btn btn--primary" type="submit" data-help-send>Send request</button>
+                  <button class="btn" type="button" data-help-cancel>Cancel</button>
+                </div>
+              </form>
+              <div class="help-sent" tabindex="-1" data-help-sent hidden>
+                <p class="help-sent__title"><span class="help-sent__icon" aria-hidden="true">✓</span> Request sent</p>
+                <p>Thanks. We’ve let the Legible team know and will reply by email.</p>
+                <p><button class="btn" type="button" data-help-done>Close</button></p>
+              </div>
+            </div>
+          </dialog>
         </div>
 
         <div class="dash__foot">
           <p>How these results are made: each engine is asked through its API. Results marked “With live web search” come from the checks on Mondays and Fridays (UTC), and more often on Pro, when each assistant looks things up online, so they reflect what it finds there. Results marked “From built-in knowledge” come from the other days, when it answers without looking anything up. Either way, the answers can differ from what the engines’ own apps show a person. “Named” and “recognised” are simple text checks on each answer, not a judgement of what the answer says. “Your site cited as a source” counts the search answers that listed a page of your website among their sources. <a href="/methodology#plans">How the checks work</a>.</p>
         </div>
         <p class="audit-form__fallback">The dashboard needs JavaScript. If you cannot turn it on, email <a href="mailto:contact@legibletechnologies.com">contact@legibletechnologies.com</a> and we will send your results.</p>
+        <!-- The app's own quiet link row: the shared site footer below stays in the markup (byte-identical on every
+             page) but is not shown on the dashboard when JavaScript runs. -->
+        <nav class="app-links" aria-label="Legal and contact">
+          <ul class="app-links__list">
+            <li><a href="/privacy">Privacy</a></li>
+            <li><a href="/terms">Terms</a></li>
+            <li><a href="/contact">Contact</a></li>
+          </ul>
+        </nav>
       </div>
     </div>
 

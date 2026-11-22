@@ -691,19 +691,21 @@ main[data-app="dashboard"]:focus-visible { outline-offset: -3px; }
   width: 100%; max-width: 100rem; padding: var(--space-m) var(--space-s) var(--space-xl);
 }
 .shell__main > * { min-width: 0; }
+/* the sidebar is a full-height column (its white runs to the foot of the page, however long the section is); its
+   contents stick under the top bar, so the links stay in reach while the page scrolls (Phase 11A-2 fix) */
 @media (min-width: 45em) {
-  .shell { grid-template-columns: var(--app-rail-w) minmax(0, 1fr); }
-  .shell__nav {
-    position: sticky; top: var(--nav-h); z-index: 30; display: flex; flex-direction: column; justify-content: space-between; gap: var(--space-m);
-    height: calc(100vh - var(--nav-h)); padding: var(--space-m) var(--space-2xs);
-    background: var(--app-nav-bg); border-right: 1px solid var(--app-divider);
+  .shell { grid-template-columns: var(--app-rail-w) minmax(0, 1fr); min-height: calc(100vh - var(--nav-h)); }
+  .shell__nav { position: relative; z-index: 30; display: block; background: var(--app-nav-bg); border-right: 1px solid var(--app-divider); }
+  .shell__nav-inner {
+    position: sticky; top: var(--nav-h); display: flex; flex-direction: column; justify-content: space-between; gap: var(--space-m);
+    height: calc(100vh - var(--nav-h)); height: calc(100dvh - var(--nav-h)); padding: var(--space-m) var(--space-2xs);
   }
-  .shell__main { padding: var(--space-l) var(--space-m) var(--space-xl); }
+  .shell__main { padding: var(--space-l) var(--space-m) var(--space-l); }
 }
 @media (min-width: 67.5em) {
   .shell { grid-template-columns: var(--app-sidebar-w) minmax(0, 1fr); }
-  .shell__nav { overflow-y: auto; padding: var(--space-m) var(--space-s); }
-  .shell__main { padding: var(--space-l) var(--space-l) var(--space-xl); }
+  .shell__nav-inner { overflow-y: auto; padding: var(--space-m) var(--space-s); }
+  .shell__main { padding: var(--space-l) var(--space-l) var(--space-l); }
 }
 
 /* nav items: a line icon and a label; the current one a brand-tinted pill, brand-coloured, heavier, with a bar at
@@ -731,9 +733,11 @@ main[data-app="dashboard"]:focus-visible { outline-offset: -3px; }
 .nav__help-title { font-size: var(--fs-small); font-weight: 600; }
 .nav__help-text { color: var(--mist); font-size: var(--fs-mono-l); line-height: 1.45; }
 .nav__help-button {
-  display: flex; align-items: center; justify-content: center; min-height: 2.75rem; margin-top: var(--space-3xs);
-  color: var(--blue-700); background: var(--white); border-radius: var(--radius-pill); font-size: var(--fs-small); font-weight: 600; text-decoration: none;
+  display: flex; align-items: center; justify-content: center; width: 100%; min-height: 2.75rem; margin-top: var(--space-3xs); padding: .4rem var(--space-s);
+  color: var(--blue-700); background: var(--white); border: 0; border-radius: var(--radius-pill);
+  font: inherit; font-size: var(--fs-small); font-weight: 600; line-height: 1.25; text-decoration: none; cursor: pointer;
 }
+.nav__help-button:hover { background: var(--mist); }
 .nav__help-button:focus-visible { outline: 2px solid var(--white); outline-offset: 2px; }
 
 /* the rail (45em to 67.49em): icons only; the label is kept for screen readers and shown as a tip on hover and focus */
@@ -1021,6 +1025,19 @@ html:has(.drawer[open]) { overflow: hidden; }
 /* ---------- the note at the foot, and the site footer below the shell ---------- */
 [data-app="dashboard"] .dash__foot { padding-top: var(--space-m); border-top: 1px solid var(--app-divider); color: var(--app-fg-muted); font-size: var(--fs-mono-l); line-height: 1.55; }
 body:has(main[data-app="dashboard"]) .site-footer { padding-block: var(--space-l); background: var(--app-surface); border-top-color: var(--app-divider); }
+/* the shared site footer stays in the markup (byte-identical on every page) but is not part of the app: with
+   JavaScript on, the app's own link row (.app-links) stands in for it (Phase 11A-2). Without JavaScript the footer
+   shows as on every page. */
+.js body:has(main[data-app="dashboard"]) .site-footer { display: none; }
+.app-links { padding-top: var(--space-s); }
+.app-links__list { display: flex; flex-wrap: wrap; gap: var(--space-3xs) var(--space-m); }
+.app-links a {
+  display: inline-flex; align-items: center; min-height: 2.75rem; color: var(--app-fg-muted); font-size: var(--fs-mono-l); font-weight: 500;
+  text-decoration: underline; text-decoration-color: var(--app-border); text-underline-offset: .25em;
+}
+.app-links a:hover { color: var(--app-fg); text-decoration-color: currentColor; }
+.app-links a:focus-visible { outline: 2px solid var(--app-focus); outline-offset: 2px; border-radius: 4px; }
+html:not(.js) .app-links { display: none; }
 
 @media (forced-colors: active) {
   .nav__link[aria-current="page"], .tabbar__link[aria-current="page"] { outline: 2px solid Highlight; }
@@ -1033,3 +1050,246 @@ body:has(main[data-app="dashboard"]) .site-footer { padding-block: var(--space-l
   [data-app="dashboard"] .view[hidden] { display: grid; }
   .kpi, [data-app="dashboard"] .card { box-shadow: none; }
 }
+
+
+/* ==========================================================================
+   Self-serve setup in the dashboard (Phase 11A-2): the guided setup, the
+   question editor and the help request (js/app/setup.js). Same cards,
+   borders (3:1), type sizes and focus ring as the 11B shell above.
+   ========================================================================== */
+
+/* ---------- form parts shared by the wizard, the editor and the help dialog ---------- */
+.fields { display: grid; gap: var(--space-s) var(--space-m); grid-template-columns: minmax(0, 1fr); }
+@media (min-width: 45em) { .fields { grid-template-columns: repeat(2, minmax(0, 1fr)); } .field--wide { grid-column: 1 / -1; } }
+.field { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-3xs); align-content: start; min-width: 0; }
+.field__label { color: var(--app-fg); font-size: var(--fs-small); font-weight: 600; }
+.field__optional { color: var(--app-fg-muted); font-weight: 400; }
+.field__hint { color: var(--app-fg-muted); font-size: var(--fs-mono-l); line-height: 1.45; }
+.field__input {
+  width: 100%; max-width: 100%; min-height: 2.75rem; padding: .55rem .8rem; color: var(--app-fg); font: inherit; font-size: var(--fs-small);
+  background: var(--app-surface); border: 1px solid var(--app-border); border-radius: 10px;
+}
+.field__input::placeholder { color: var(--app-fg-muted); opacity: 1; }
+select.field__input { padding-right: 2rem; cursor: pointer; }
+.field__input--area { min-height: 8rem; resize: vertical; line-height: 1.5; }
+/* a question's wording: grows with its text where the browser can (field-sizing), otherwise two lines and resizable */
+.field__input--text { display: block; min-height: 2.75rem; resize: vertical; line-height: 1.45; field-sizing: content; }
+@supports not (field-sizing: content) { .field__input--text { min-height: 4.25rem; } }
+.field__input:hover { border-color: var(--app-fg-muted); }
+.field__input:focus-visible { outline: 2px solid var(--app-focus); outline-offset: 2px; border-color: var(--app-focus); }
+.field__input[aria-invalid="true"] { border-color: var(--app-status-bad); box-shadow: inset 0 0 0 1px var(--app-status-bad); }
+.field__error { color: var(--app-status-bad); font-size: var(--fs-mono-l); font-weight: 600; line-height: 1.4; }
+.field__error:empty { display: none; }
+.field__error::before { content: "! "; font-weight: 700; }
+.field--grow { flex: 1 1 16rem; }
+
+/* the summary of what is wrong, above a form (role="alert"; empty, it takes no room) */
+.form-alert {
+  padding: var(--space-s) var(--space-m); color: var(--app-fg); background: var(--app-surface);
+  border: 1px solid var(--app-border); border-left: 4px solid var(--app-status-bad); border-radius: 12px; font-size: var(--fs-small);
+}
+.form-alert:empty { display: none; }
+.form-alert__title { font-weight: 600; }
+.form-alert__list { margin-top: var(--space-3xs); padding-left: 1.25rem; list-style: disc; }
+.form-alert__list li + li { margin-top: .15rem; }
+.form-alert .btn { margin-top: var(--space-xs); }
+
+/* a counter chip: "6 of 125 questions used across all your brands" */
+.meter {
+  display: inline-flex; align-items: center; gap: .4rem; justify-self: start; padding: .3rem .8rem;
+  color: var(--app-fg); background: var(--app-surface-muted); border-radius: var(--radius-pill);
+  font-size: var(--fs-mono-l); font-weight: 600; font-variant-numeric: tabular-nums;
+}
+.meter:empty { display: none; }
+.meter--over { color: var(--app-status-bad); background: var(--app-surface); box-shadow: inset 0 0 0 1px var(--app-status-bad); }
+.meter--over::before { content: "!"; font-weight: 700; }
+
+.tag {
+  display: inline-flex; align-items: center; justify-self: start; padding: .05rem .55rem; color: var(--app-fg-muted);
+  border: 1px solid var(--app-border); border-radius: var(--radius-pill); font-size: var(--fs-mono-l); font-weight: 500; white-space: nowrap;
+}
+.tag--ai { color: var(--app-accent-text); background: var(--app-accent-tint); border-color: var(--app-accent-fill); }
+
+/* a button that reads as a link (Change, Ask Legible to change this, See past results) */
+.link-button {
+  display: inline-flex; align-items: center; min-height: 2.75rem; padding: 0; color: var(--app-accent-text);
+  font: inherit; font-size: var(--fs-small); font-weight: 600; text-align: left;
+  background: none; border: 0; cursor: pointer; text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: .2em;
+}
+.link-button:hover { text-decoration-thickness: 2px; }
+.link-button:focus-visible { outline: 2px solid var(--app-focus); outline-offset: 2px; border-radius: 4px; }
+.btn--quiet { border-color: var(--app-border); color: var(--app-fg); }
+/* a control that cannot be used yet (Save changes with nothing changed): muted, but its words still readable (D22) */
+.btn[disabled], .btn--primary[disabled] { opacity: 1; color: var(--app-fg-muted); background: var(--app-surface-muted); border-color: var(--app-border); cursor: not-allowed; }
+.actions .btn span[aria-hidden="true"], .editor__more .btn span[aria-hidden="true"], .wizard__step .btn span[aria-hidden="true"] { margin-right: .35rem; font-weight: 700; }
+
+/* rows of inputs: questions in the editor, competitors */
+.rows { display: grid; gap: var(--space-xs); }
+.row { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2xs); align-items: start; padding: var(--space-xs); background: var(--app-surface-muted); border-radius: 12px; }
+.row > * { min-width: 0; }
+.row .field__label { font-size: var(--fs-mono-l); }
+.row__remove { justify-self: start; }
+@media (min-width: 45em) {
+  .row--competitor { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; }
+  .row--question { grid-template-columns: minmax(11rem, 13rem) minmax(0, 1fr) auto; }
+  .row--competitor .row__remove { margin-top: 1.6rem; }
+}
+.choices__empty { padding: var(--space-xs) var(--space-s); color: var(--app-fg-muted); border: 1px dashed var(--app-border); border-radius: 12px; font-size: var(--fs-mono-l); }
+
+/* ---------- the guided setup ---------- */
+.wizard { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-m); max-width: 56rem; scroll-margin-top: calc(var(--nav-h) + var(--space-s)); }
+.editor, .form-alert { scroll-margin-top: calc(var(--nav-h) + var(--space-s)); scroll-margin-bottom: 6rem; }
+.wizard > * { min-width: 0; }
+.wizard__lede { color: var(--app-fg-muted); font-size: var(--fs-small); max-width: var(--measure); }
+.steps { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-2xs); counter-reset: none; }
+.steps__item { display: flex; align-items: center; gap: var(--space-2xs); min-width: 0; padding-top: var(--space-2xs); border-top: 3px solid var(--app-border); color: var(--app-fg-muted); font-size: var(--fs-mono-l); font-weight: 500; }
+.steps__num {
+  display: inline-grid; place-items: center; flex: none; width: 1.6rem; height: 1.6rem; border-radius: 50%;
+  color: var(--app-fg-muted); background: var(--app-surface); box-shadow: inset 0 0 0 1.5px var(--app-border); font-weight: 700; font-variant-numeric: tabular-nums;
+}
+.steps__item.is-done { color: var(--app-fg); border-top-color: var(--app-accent-fill); }
+.steps__item.is-done .steps__num { position: relative; font-size: 0; background: var(--app-accent-fill); box-shadow: none; }
+.steps__item.is-done .steps__num::after { content: "✓"; position: absolute; inset: 0; display: grid; place-items: center; color: var(--app-on-accent); font-size: var(--fs-mono-l); }
+.steps__item[aria-current="step"] { color: var(--app-accent-text); border-top-color: var(--app-accent-fill); font-weight: 700; }
+.steps__item[aria-current="step"] .steps__num { color: var(--app-on-accent); background: var(--app-accent-fill); box-shadow: none; }
+@media (max-width: 44.99em) {
+  .steps__label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  .steps__item { justify-content: center; }
+}
+[data-app="dashboard"] .wizard__card { gap: var(--space-m); padding: var(--space-l); }
+@media (max-width: 44.99em) { [data-app="dashboard"] .wizard__card { padding: var(--space-m) var(--space-s); } }
+.wizard__title { display: grid; gap: var(--space-3xs); color: var(--app-fg); font-size: 1.125rem; font-weight: 650; line-height: 1.25; letter-spacing: -.01em; }
+.wizard__title:focus { outline: none; }
+.wizard__title:focus-visible { outline: 2px solid var(--app-focus); outline-offset: 4px; border-radius: 4px; }
+.wizard__count { color: var(--app-accent-text); font-size: var(--fs-mono-l); font-weight: 600; letter-spacing: .05em; text-transform: uppercase; }
+.wizard__step { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-m); min-width: 0; }
+.wizard__step > * { min-width: 0; }
+.wizard__text { color: var(--app-fg-muted); font-size: var(--fs-small); max-width: var(--measure); }
+.wizard__note {
+  padding: var(--space-xs) var(--space-s); color: var(--app-fg); background: var(--app-surface-muted);
+  border-left: 4px solid var(--app-accent-fill); border-radius: 10px; font-size: var(--fs-mono-l); line-height: 1.5;
+}
+.wizard__note--start { font-size: var(--fs-small); font-weight: 500; }
+.wizard__ai-note { display: flex; gap: .45rem; align-items: baseline; color: var(--app-accent-text); font-size: var(--fs-mono-l); font-weight: 600; }
+.wizard__ai-note::before { content: "i"; display: inline-grid; place-items: center; flex: none; width: 1.1rem; height: 1.1rem; border-radius: 50%; color: var(--app-on-accent); background: var(--app-accent-fill); font-size: .7rem; font-weight: 700; font-style: italic; }
+.wizard__nav { display: flex; flex-wrap: wrap; gap: var(--space-2xs); justify-content: flex-end; padding-top: var(--space-s); border-top: 1px solid var(--app-divider); }
+.wizard__nav [data-wizard-back] { margin-right: auto; }
+.wizard__nav .btn--primary { min-width: 8rem; }
+.wizard__foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0 var(--space-m); color: var(--app-fg-muted); font-size: var(--fs-mono-l); }
+.wizard__foot p { flex: 1 1 22rem; max-width: var(--measure); }
+.wizard .dash__state:empty { display: none; }
+.wizard__step.is-loading > [data-wizard-skeleton] { display: grid; gap: var(--space-xs); }
+[data-wizard-skeleton] { display: none; }
+/* while the suggestions load, the skeleton stands in for the two groups (not their empty state) */
+.wizard__step.is-loading > .choices { display: none; }
+
+/* step 2: the suggested questions, a tick and the editable wording on each */
+.choices { display: grid; gap: var(--space-2xs); min-width: 0; margin: 0; padding: 0; border: 0; }
+.choices__title { padding: 0; color: var(--app-fg); font-size: var(--fs-small); font-weight: 650; }
+.choices__list { display: grid; gap: var(--space-2xs); margin-top: var(--space-3xs); }
+.choice { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--space-xs); align-items: start; }
+.choice.is-off .choice__text { color: var(--app-fg-muted); background: var(--app-surface-muted); border-style: dashed; }
+.choice__body { display: grid; gap: var(--space-3xs); min-width: 0; }
+.choice__tick { width: 1.375rem; height: 1.375rem; margin: .7rem 0 0 .15rem; accent-color: var(--app-accent-fill); cursor: pointer; }
+.choice__tick:focus-visible { outline: 2px solid var(--app-focus); outline-offset: 3px; }
+.choice--ai .choice__text { border-left: 4px solid var(--app-accent-fill); }
+.own { display: grid; gap: var(--space-2xs); padding: var(--space-s); border: 1px dashed var(--app-border); border-radius: 12px; }
+.own__title { color: var(--app-fg); font-size: var(--fs-small); font-weight: 650; }
+.own__row { display: flex; flex-wrap: wrap; align-items: end; gap: var(--space-2xs) var(--space-xs); }
+.own__row > .field:first-child { flex: 0 1 11rem; }
+
+/* step 4: the check before starting */
+.review { display: grid; gap: var(--space-s); }
+.review__group { display: grid; gap: var(--space-2xs); padding: var(--space-s) var(--space-m); border: 1px solid var(--app-border); border-radius: 12px; }
+.review__head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0 var(--space-s); }
+.review__title { color: var(--app-fg); font-size: var(--fs-small); font-weight: 650; }
+.review__row { display: grid; grid-template-columns: minmax(0, 1fr); gap: .1rem var(--space-m); padding-block: .4rem; border-top: 1px solid var(--app-divider); font-size: var(--fs-small); }
+@media (min-width: 45em) { .review__row { grid-template-columns: 12rem minmax(0, 1fr); } }
+.review__row dt { color: var(--app-fg-muted); font-size: var(--fs-mono-l); }
+.review__row dd { color: var(--app-fg); overflow-wrap: anywhere; }
+.review__list { display: grid; gap: .25rem; padding-left: 1.1rem; list-style: disc; }
+
+/* ---------- the question editor ---------- */
+.editor { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-m); }
+.editor[hidden] { display: none; }
+.editor > * { min-width: 0; }
+.editor .dash__state:empty { display: none; }
+.editor.is-loading > [data-editor-skeleton] { display: grid; }
+[data-editor-skeleton] { display: none; }
+.editor.is-loading > :is(.editor__brands, .editor__more, [data-editor-removed-card], .savebar) { display: none; }
+.editor__counts { display: flex; flex-wrap: wrap; gap: var(--space-2xs); }
+.editor__rule { color: var(--app-fg); font-size: var(--fs-mono-l); line-height: 1.5; padding: var(--space-xs) var(--space-s); background: var(--app-surface-muted); border-radius: 10px; max-width: none; }
+.editor__brands { display: grid; gap: var(--space-m); }
+.editor__more { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2xs) var(--space-m); }
+.editor__more .dash__note { flex: 1 1 18rem; }
+[data-app="dashboard"] .brand-panel { gap: var(--space-m); }
+.brand-panel__head { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-3xs) var(--space-s); }
+.brand-panel__site { color: var(--app-fg-muted); font-family: var(--font-mono); font-size: var(--fs-mono-l); overflow-wrap: anywhere; }
+.brand-panel__part { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-xs); padding-top: var(--space-s); border-top: 1px solid var(--app-divider); }
+.brand-panel__part > * { min-width: 0; }
+.brand-panel__part-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0 var(--space-s); }
+.brand-panel__sub { color: var(--app-fg); font-size: var(--fs-small); font-weight: 650; }
+.brand-panel__count { color: var(--app-fg-muted); font-size: var(--fs-mono-l); font-variant-numeric: tabular-nums; }
+.field--locked .locked {
+  display: flex; align-items: center; gap: .5rem; min-height: 2.75rem; padding: .55rem .8rem; color: var(--app-fg);
+  background: var(--app-surface-muted); border: 1px dashed var(--app-border); border-radius: 10px; font-size: var(--fs-small); overflow-wrap: anywhere;
+}
+/* a padlock drawn in CSS (a shape, not colour alone; the words "(locked)" are there for screen readers) */
+.locked__icon { position: relative; flex: none; width: .75rem; height: .6rem; margin-top: .35rem; border-radius: 2px; background: var(--app-fg-muted); }
+.locked__icon::before { content: ""; position: absolute; left: .12rem; right: .12rem; bottom: 100%; height: .4rem; border: 2px solid var(--app-fg-muted); border-bottom: 0; border-radius: .3rem .3rem 0 0; }
+.locked__value { min-width: 0; }
+.field--locked .field__hint { display: grid; justify-items: start; gap: .4rem; }
+/* the button sits clear of the line above, so its focus ring has only the card around it */
+.field--locked .link-button { min-height: 2.25rem; padding-inline: .3rem; margin-left: -.3rem; font-size: var(--fs-mono-l); }
+.suggest { display: grid; gap: var(--space-xs); padding: var(--space-s); border: 1px solid var(--app-accent-fill); border-radius: 12px; background: var(--app-surface); }
+.suggest[hidden] { display: none; }
+.suggest__title { color: var(--app-fg); font-size: var(--fs-small); font-weight: 650; }
+.suggest__list { display: grid; gap: var(--space-3xs); }
+.suggest__item { display: flex; gap: var(--space-xs); align-items: flex-start; padding: .35rem 0; border-bottom: 1px solid var(--app-divider); }
+.suggest__item .choice__tick { margin-top: .15rem; }
+.suggest__label { display: flex; flex-wrap: wrap; gap: .3rem .6rem; align-items: baseline; color: var(--app-fg); font-size: var(--fs-small); cursor: pointer; }
+.removed { display: grid; }
+.removed__item { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0 var(--space-m); padding-block: var(--space-2xs); border-bottom: 1px solid var(--app-divider); }
+.removed__item:first-child { border-top: 1px solid var(--app-border); }
+.removed__body { flex: 1 1 18rem; min-width: 0; }
+.removed__text { color: var(--app-fg); font-size: var(--fs-small); overflow-wrap: anywhere; }
+.removed__meta { color: var(--app-fg-muted); font-size: var(--fs-mono-l); }
+
+/* Save changes and Undo changes: a bar that stays in reach at the foot of the screen while the editor scrolls */
+.savebar {
+  position: relative; z-index: 20; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2xs) var(--space-m);
+  padding: var(--space-xs) var(--space-s) var(--space-xs) var(--space-m); background: var(--app-surface); border: 1px solid var(--app-border); border-radius: var(--app-radius); box-shadow: var(--app-shadow);
+}
+@media (max-width: 44.99em) { .js .editor.is-dirty .savebar { bottom: calc(var(--app-tabbar-h) + env(safe-area-inset-bottom) + var(--space-2xs)); } }
+.editor.is-dirty .savebar { position: sticky; bottom: var(--space-s); border-color: var(--app-accent-fill); box-shadow: inset 4px 0 0 var(--app-accent-fill), var(--app-shadow-pop); }
+.savebar__state { flex: 1 1 14rem; color: var(--app-fg); font-size: var(--fs-mono-l); font-weight: 500; }
+.savebar__actions { display: flex; flex-wrap: wrap; gap: var(--space-2xs); }
+
+/* ---------- "Get help from Legible": the sheet, its form and the sent state ---------- */
+.sheet--help { width: min(34rem, 100%); }
+.help-form { display: grid; gap: var(--space-s); }
+.help-form[hidden], .help-sent[hidden] { display: none; }
+.help-sent { display: grid; gap: var(--space-xs); padding: var(--space-m); border: 1px solid var(--app-border); border-left: 4px solid var(--app-status-ok); border-radius: 12px; font-size: var(--fs-small); }
+.help-sent:focus { outline: none; }
+.help-sent:focus-visible { outline: 2px solid var(--app-focus); outline-offset: 2px; }
+.help-sent__title { display: flex; align-items: center; gap: .5rem; color: var(--app-fg); font-size: 1.125rem; font-weight: 650; }
+.help-sent__icon { display: inline-grid; place-items: center; width: 1.6rem; height: 1.6rem; border-radius: 50%; color: var(--white); background: var(--app-status-ok); font-size: .9rem; }
+.form-alert#help-error { padding: var(--space-xs) var(--space-s); }
+
+/* ---------- Results by question: removed questions under their own heading row; a question opened from the editor ---------- */
+[data-app="dashboard"] .data-table .dash__group-row th {
+  padding-top: var(--space-s); color: var(--app-fg); background: var(--app-surface-muted); font-size: var(--fs-mono-l); font-weight: 650;
+  letter-spacing: .05em; text-transform: uppercase; text-align: left;
+}
+[data-app="dashboard"] .data-table .dash__group-row .dash__cell-days { display: block; margin-top: .15rem; letter-spacing: 0; text-transform: none; font-weight: 400; }
+@media (max-width: 44.99em) { [data-app="dashboard"] .dash__grid .dash__group-row th { position: sticky; left: 0; } }
+[data-app="dashboard"] .data-table tr.is-target > th { box-shadow: inset 4px 0 0 var(--app-accent-fill); }
+[data-app="dashboard"] .data-table tr.is-target > th:focus { outline: none; }
+[data-app="dashboard"] .data-table tr.is-target > th:focus-visible { outline: 2px solid var(--app-focus); outline-offset: -2px; }
+
+@media (forced-colors: active) {
+  .steps__item[aria-current="step"] .steps__num, .steps__item.is-done .steps__num { forced-color-adjust: none; background: Highlight; color: HighlightText; }
+  .field__input[aria-invalid="true"] { border-width: 2px; }
+  .locked__icon, .locked__icon::before { forced-color-adjust: none; background: CanvasText; border-color: CanvasText; }
+}
+@media print { .savebar, .wizard__nav, .wizard__foot, .app-links { display: none; } }

@@ -80,7 +80,7 @@ export function initShell(root, onSelect) {
       // "More" is the current item on phones when the section is not one of the bar's own.
       if (more) {
         const inBar = links.some(l => sectionOf(l) === section && l.closest('[data-shell-tabbar]'));
-        more.classList.toggle('is-current', !inBar);
+        more.classList.toggle('is-current', !!section && !inBar);
       }
     },
   };

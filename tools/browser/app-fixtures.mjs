@@ -11,13 +11,22 @@
 // brand), pro, setup (bought, not set up yet), readonly (subscription not active), capped (some checks paused by a
 // spending limit), empty (set up, no checks in the period), error (the overview fails), owner (the owner's "View as
 // customer"), loading (the API never answers, so the skeletons stay).
+// Phase 11A-2 adds the self-serve states (GET and POST /api/dashboard/setup, /suggest and /help):
+//   setup (not set up: the guided setup; suggestions answer after a short delay, and "Start checks" succeeds, after
+//   which the overview reads as set up with no checks yet), setup-slow (the suggestions never answer), setup-fail
+//   (the suggestions fail), stale (a save answers 409 setup_changed), editlimit (a save answers 429 edit_limit and a
+//   help request 429 help_limit), limit (an Enterprise account whose custom limit of 6 questions is used up),
+//   owner-setup (the owner's view of an account not set up yet). Every other state answers a save, a suggestion and
+//   a help request with success.
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 export const ORIGIN = 'http://127.0.0.1:8000';
-export const STATES = ['growth', 'starter', 'pro', 'setup', 'readonly', 'capped', 'empty', 'error', 'owner', 'loading'];
+export const STATES = ['growth', 'starter', 'pro', 'setup', 'readonly', 'capped', 'empty', 'error', 'owner', 'loading',
+  'setup-slow', 'setup-fail', 'stale', 'editlimit', 'limit', 'owner-setup'];
+const NOT_SET_UP = ['setup', 'setup-slow', 'setup-fail', 'owner-setup'];
 export const SECTIONS = ['overview', 'results', 'sources', 'competitors', 'questions', 'reports', 'account', 'help'];
 export const WIDTHS = [[375, 812], [768, 1024], [1440, 900]];
 
@@ -35,8 +44,9 @@ const ENGINES = {
   perplexity: { id: 'perplexity', label: 'Perplexity', shortLabel: 'Perplexity' },
   gemini: { id: 'gemini', label: 'Gemini', shortLabel: 'Gemini' },
 };
-const PLAN = { starter: ['anthropic', 'openai', 'gemini'], growth: ['anthropic', 'openai', 'perplexity', 'gemini'], pro: ['anthropic', 'openai', 'perplexity', 'gemini'] };
-const LIMITS = { starter: [50, 1], growth: [125, 3], pro: [300, 10] };
+const PLAN = { starter: ['anthropic', 'openai', 'gemini'], growth: ['anthropic', 'openai', 'perplexity', 'gemini'], pro: ['anthropic', 'openai', 'perplexity', 'gemini'],
+  enterprise: ['anthropic', 'openai', 'perplexity', 'gemini'] };
+const LIMITS = { starter: [50, 1], growth: [125, 3], pro: [300, 10], enterprise: [6, 2] };
 const BRANDS = [
   { id: 1, name: 'Sample Ledger Co.', domain: 'sampleledger.example', competitors: ['Northside Books', 'Tally & Co'], prompts: [
     { id: 11, kind: 'category', text: 'Which bookkeepers would you recommend in Anytown for a small café?' },
@@ -60,15 +70,71 @@ const days = (from, to) => { const out = []; for (let t = Date.parse(from + 'T00
 const isSearch = (day, tier) => (tier === 'pro' ? [1, 3, 5] : [1, 5]).includes(new Date(day + 'T00:00:00Z').getUTCDay());
 
 function account(state) {
-  const tier = state === 'starter' ? 'starter' : state === 'pro' ? 'pro' : 'growth';
+  const tier = state === 'starter' ? 'starter' : state === 'pro' ? 'pro' : state === 'limit' ? 'enterprise' : 'growth';
   return { email: 'jordan.lee@sampleledger.example', tier, status: state === 'readonly' ? 'canceled' : 'active' };
 }
 
-function overview(state, q) {
+// GET /api/dashboard/setup, as worker/lib/self-serve.js answers it.
+function setupRead(state, ctx) {
+  const acct = account(state);
+  const [prompts, brandsAllowed] = LIMITS[acct.tier];
+  const notSetUp = NOT_SET_UP.includes(state) && !ctx.setupDone;
+  const brands = notSetUp ? [] : (acct.tier === 'starter' || acct.tier === 'enterprise' ? BRANDS.slice(0, 1) : BRANDS);
+  return [200, {
+    setup: !notSetUp, version: notSetUp ? null : 1763632800000, setupAt: notSetUp ? null : '2026-11-20T10:00:00.000Z', setupBy: notSetUp ? null : 'customer',
+    readOnly: state === 'readonly',
+    limits: { prompts, brands: brandsAllowed, competitors: 10, promptsUsed: brands.reduce((n, b) => n + b.prompts.length, 0) },
+    engines: PLAN[acct.tier].map(e => ENGINES[e]), savesLeftToday: state === 'editlimit' ? 0 : 17,
+    brands: brands.map(b => ({
+      id: b.id, name: b.name, domain: b.domain, aliases: b.id === 1 ? ['Sample Ledger'] : [], category: b.id === 1 ? 'bookkeeper' : 'payroll bureau', location: 'Anytown',
+      locked: true, lockedFields: ['name', 'domain'], prompts: b.prompts.map(p => ({ id: p.id, kind: p.kind, text: p.text })),
+      competitors: b.competitors.map(name => ({ name, aliases: [] })),
+    })),
+    removed: notSetUp ? [] : [{ id: 16, brandId: 1, kind: 'category', text: 'Cheap bookkeeping apps for a florist' }],
+  }];
+}
+
+// POST /api/dashboard/suggest: the templates and the model's suggestions, apart.
+function suggestAnswer(state, body) {
+  if (state === 'setup-slow') return null;
+  if (state === 'setup-fail') return [500, { ok: false, error: 'server_error' }, 300];
+  const c = (body && body.category) || 'bookkeeper';
+  const l = (body && body.location) || 'Anytown';
+  const n = (body && body.name) || 'Sample Ledger Co.';
+  const d = (body && body.domain) || 'sampleledger.example';
+  return [200, { ok: true, source: 'ai', reason: null, limited: false,
+    templates: [
+      { kind: 'category', text: `Which ${c} would you recommend in ${l}?` },
+      { kind: 'category', text: `What is the best-reviewed ${c} near ${l}?` },
+      { kind: 'category', text: `Can you recommend a reliable ${c} in ${l}?` },
+      { kind: 'category', text: `Which ${c} in ${l} has the best reputation?` },
+      { kind: 'brand', text: `What do you know about ${n} (${d})?` },
+      { kind: 'brand', text: `What do customers say about ${n}?` },
+    ],
+    ai: [
+      { kind: 'category', text: `Who can help a small café in ${l} keep its books and payroll in order?` },
+      { kind: 'category', text: `Which ${c} in ${l} works with sole traders on a fixed monthly fee?` },
+      { kind: 'brand', text: `Does ${n} offer payroll as well as bookkeeping?` },
+    ] }, 600];
+}
+
+function setupSave(state, ctx, body) {
+  if (state === 'stale') return [409, { ok: false, error: 'setup_changed', message: 'This setup was changed in another window or by Legible. Reload to see the latest version.' }];
+  if (state === 'editlimit') return [429, { ok: false, error: 'edit_limit', message: 'You have saved changes 20 times today, the most allowed in one day. You can save again after midnight UTC.' }];
+  if (state === 'limit') {
+    const got = (body.brands || []).reduce((n, b) => n + (b.prompts || []).length, 0);
+    if (got > 6) return [400, { ok: false, error: 'over_limit', limit: 'prompts', allowed: 6, got, tier: 'enterprise' }];
+  }
+  ctx.setupDone = true;
+  return [200, { ok: true }, 400];
+}
+
+function overview(state, q, ctx = {}) {
+  if (NOT_SET_UP.includes(state) && ctx.setupDone) return overview('empty', q);
   const acct = account(state);
   const engineIds = PLAN[acct.tier];
-  const brands = (acct.tier === 'starter' ? BRANDS.slice(0, 1) : BRANDS).map(b => ({ ...b, prompts: b.prompts.map(p => ({ ...p })) }));
-  const setup = state !== 'setup';
+  const brands = (acct.tier === 'starter' || acct.tier === 'enterprise' ? BRANDS.slice(0, 1) : BRANDS).map(b => ({ ...b, prompts: b.prompts.map(p => ({ ...p })) }));
+  const setup = !NOT_SET_UP.includes(state);
   const brandId = setup ? (q.get('brand') ? Number(q.get('brand')) : 1) : null;
   if (setup && !brands.some(b => b.id === brandId)) return [404, { error: 'not_found' }];
   const from = q.get('from'); const to = q.get('to');
@@ -167,22 +233,32 @@ function prompts(state, q) {
 function reports(state, q) {
   if (q.has('id')) return [200, { id: Number(q.get('id')), month: '2026-10', brand: { id: 1, name: 'Sample Ledger Co.' }, sentAt: '2026-11-02T09:00:00.000Z',
     text: 'Your monthly AI visibility summary\nSample Ledger Co., October 2026\n\nAt a glance\nClaude: named in 16 of 32 checks.\n…' }];
-  if (state === 'setup' || state === 'empty') return [200, { reports: [] }];
+  if (NOT_SET_UP.includes(state) || state === 'empty') return [200, { reports: [] }];
   return [200, { reports: [
     { id: 3, month: '2026-10', brand: { id: 1, name: 'Sample Ledger Co.' }, sentAt: '2026-11-02T09:00:00.000Z' },
     { id: 2, month: '2026-09', brand: { id: 1, name: 'Sample Ledger Co.' }, sentAt: '2026-10-02T09:00:00.000Z' },
   ] }];
 }
 
-// The answer for one API request in a state: [status, body], or null to leave it unanswered (the loading state).
-export function apiAnswer(state, pathname, q) {
+// The answer for one API request in a state: [status, body] or [status, body, delay in ms], or null to leave it
+// unanswered (the loading state). `ctx` is the page's own memory (a setup saved), `method` and `body` the request's.
+export function apiAnswer(state, pathname, q, ctx = {}, method = 'GET', body = null) {
   if (state === 'loading') return null;
+  const ownerView = state === 'owner' || state === 'owner-setup';
   if (pathname === '/api/auth/me') {
     const a = account(state);
-    return [200, { ...a, setup: state !== 'setup', ...(state === 'owner' ? { ownerView: true } : {}) }];
+    return [200, { ...a, setup: !NOT_SET_UP.includes(state) || !!ctx.setupDone, ...(ownerView ? { ownerView: true } : {}) }];
   }
   if (pathname === '/api/auth/logout') return [200, { ok: true }];
-  if (pathname === '/api/dashboard/overview') return state === 'error' ? [500, { error: 'server_error' }] : overview(state, q);
+  if (method === 'POST' && ownerView && pathname.startsWith('/api/dashboard/')) return [403, { error: 'owner_view_read_only' }];
+  if (pathname === '/api/dashboard/setup') return method === 'POST' ? setupSave(state, ctx, body || {}) : setupRead(state, ctx);
+  if (pathname === '/api/dashboard/suggest') return suggestAnswer(state, body);
+  if (pathname === '/api/dashboard/help') {
+    return state === 'editlimit'
+      ? [429, { ok: false, error: 'help_limit', message: 'You have sent 3 help requests today, the most allowed in one day. Please email contact@legibletechnologies.com instead.' }]
+      : [200, { ok: true }, 300];
+  }
+  if (pathname === '/api/dashboard/overview') return state === 'error' ? [500, { error: 'server_error' }] : overview(state, q, ctx);
   if (pathname === '/api/dashboard/prompts') return prompts(state, q);
   if (pathname === '/api/dashboard/reports') return reports(state, q);
   return [404, { error: 'not_found' }];
@@ -199,13 +275,18 @@ export async function openApp(browser, { state = 'growth', section = 'overview',
   page.on('pageerror', e => page.errors.push(String(e)));
   page.on('console', m => { if (m.type() === 'error' || /Content Security Policy/i.test(m.text())) page.errors.push(m.text()); });
   await page.setRequestInterception(true);
+  const ctx = {};
+  page.fixture = ctx;
   page.on('request', req => {
     const url = new URL(req.url());
     if (url.origin !== ORIGIN) return req.abort();
     if (url.pathname.startsWith('/api/')) {
-      const a = apiAnswer(state, url.pathname, url.searchParams);
+      let body = null;
+      try { body = req.postData() ? JSON.parse(req.postData()) : null; } catch { body = null; }
+      const a = apiAnswer(state, url.pathname, url.searchParams, ctx, req.method(), body);
       if (!a) return; // left pending: the loading state
-      return req.respond({ status: a[0], contentType: 'application/json', headers: { 'Cache-Control': 'no-store' }, body: JSON.stringify(a[1]) });
+      const send = () => req.respond({ status: a[0], contentType: 'application/json', headers: { 'Cache-Control': 'no-store' }, body: JSON.stringify(a[1]) }).catch(() => {});
+      return a[2] ? void setTimeout(send, a[2]) : send();
     }
     if (url.pathname.startsWith('/__tool/')) {
       const css = toolStyles[url.pathname.slice('/__tool/'.length)];
@@ -232,8 +313,12 @@ export async function settle(page, state) {
   await page.waitForFunction(() => {
     const err = document.querySelector('[data-app-error]');
     if (err && !err.hidden) return true;
+    const wizard = document.querySelector('[data-wizard]:not([hidden])');
+    if (wizard) return !/Loading/.test(wizard.textContent);
     const view = document.querySelector('.view:not([hidden])');
     if (!view) return false;
+    const editor = view.querySelector('[data-editor]:not([hidden])');
+    if (editor && editor.classList.contains('is-loading')) return false;
     return !view.querySelector('.is-loading') && ![...view.querySelectorAll('[role="status"]')].some(e => /Loading/.test(e.textContent));
   }, { timeout: 10000 }).catch(() => {});
   await new Promise(r => setTimeout(r, 250));

@@ -5,17 +5,23 @@
 // pages share; it uses the document only when called.
 //
 // The client checks mirror worker/lib/validate.js and plans.js for quick feedback only: the Worker checks
-// everything again, and its answer is the one that counts.
+// everything again, and its answer is the one that counts. Since Phase 11A-2 the setup model, its limits and checks
+// live in js/app/setup-data.js, shared with the customer's setup, and are re-exported here.
+
+import {
+  PROMPT_KINDS, MAX_NAME, MAX_PROMPT, MIN_ALIAS, MAX_ALIASES, splitAliases, setupModel, emptyBrand, emptyPrompt, emptyCompetitor,
+  promptCount, brandNameOf, domainOf, setupProblems, brandBody,
+} from './setup-data.js';
+
+export {
+  PROMPT_KINDS, MAX_NAME, MAX_PROMPT, MIN_ALIAS, MAX_ALIASES, splitAliases, setupModel, emptyBrand, emptyPrompt, emptyCompetitor,
+  promptCount, brandNameOf, domainOf, setupProblems,
+};
 
 export const PLAN_LABELS = Object.freeze({ starter: 'Starter', growth: 'Growth', pro: 'Pro', enterprise: 'Enterprise' });
 export const planName = tier => PLAN_LABELS[tier] || String(tier ?? '');
-export const PROMPT_KINDS = Object.freeze(['category', 'brand']);
 export const KIND_LABELS = Object.freeze({ category: 'About the field (category)', brand: 'About the brand (brand)' });
 export const NOTE_STATUSES = Object.freeze(['correct', 'outdated', 'incorrect']);
-export const MAX_NAME = 80;
-export const MAX_PROMPT = 200;
-export const MIN_ALIAS = 3;
-export const MAX_ALIASES = 10;
 export const MAX_NOTE = 500;
 export const MAX_NOTES = 10;
 
@@ -119,28 +125,8 @@ export function filterAccounts(accounts, text) {
 
 // --- The setup form ---
 
-const joinAliases = list => (Array.isArray(list) ? list.join(', ') : '');
-export const splitAliases = text => String(text ?? '').split(',').map(s => s.trim()).filter(Boolean);
-
-// The form's model from GET /api/owner/account: brands with their prompts and competitors, aliases as typed text,
-// and the brand's category and location ('' when none).
-export function setupModel(data) {
-  return (data && Array.isArray(data.brands) ? data.brands : []).map(b => ({
-    name: b.name || '',
-    domain: b.domain || '',
-    aliases: joinAliases(b.aliases),
-    category: b.category || '',
-    location: b.location || '',
-    prompts: (b.prompts || []).map(p => ({ kind: PROMPT_KINDS.includes(p.kind) ? p.kind : 'category', text: p.text || '' })),
-    competitors: (b.competitors || []).map(c => ({ name: c.name || '', aliases: joinAliases(c.aliases) })),
-  }));
-}
-export const emptyBrand = () => ({ name: '', domain: '', aliases: '', category: '', location: '', prompts: [], competitors: [] });
-export const emptyPrompt = () => ({ kind: 'category', text: '' });
-export const emptyCompetitor = () => ({ name: '', aliases: '' });
-
-// Prompts counted across every brand, as the plan limit counts them.
-export const promptCount = model => (model || []).reduce((n, b) => n + (b.prompts || []).length, 0);
+// The model, its limits and its checks are shared with the customer's setup (js/app/setup-data.js, Phase 11A-2),
+// so both screens check the same rules.
 
 // The body for POST /api/owner/account/setup. Category and location are always sent: '' clears one. `version` is the
 // account's setupAt as loaded (null before its first setup); when given, the Worker refuses the save with 409
@@ -148,82 +134,11 @@ export const promptCount = model => (model || []).reduce((n, b) => n + (b.prompt
 export function setupBody(accountId, model, confirmEmpty = false, version = undefined) {
   const body = {
     accountId,
-    brands: (model || []).map(b => ({
-      name: b.name.trim(),
-      domain: b.domain.trim(),
-      aliases: splitAliases(b.aliases),
-      category: String(b.category ?? '').trim(),
-      location: String(b.location ?? '').trim(),
-      prompts: b.prompts.map(p => ({ kind: p.kind, text: p.text.trim() })),
-      competitors: b.competitors.map(c => ({ name: c.name.trim(), aliases: splitAliases(c.aliases) })),
-    })),
+    brands: (model || []).map(brandBody),
   };
   if (confirmEmpty) body.confirmEmpty = true;
   if (version !== undefined) body.version = version;
   return body;
-}
-
-const clean = v => String(v ?? '').replace(/\s+/g, ' ').trim();
-const DOMAIN = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})$/;
-// A brand name as the Worker stores it (whitespace collapsed and trimmed), or null when it is not 1 to 80 characters.
-export function brandNameOf(v) {
-  const name = clean(v);
-  return name.length >= 1 && name.length <= MAX_NAME ? name : null;
-}
-// The domain as the Worker stores it: no scheme, path or leading "www.", lowercased. null when it is not one.
-export function domainOf(v) {
-  const host = String(v ?? '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/[/?#].*$/, '').replace(/\.$/, '').replace(/^www\./, '');
-  return host.length >= 4 && host.length <= 253 && DOMAIN.test(host) ? host : null;
-}
-function aliasProblem(text) {
-  const list = splitAliases(text);
-  if (list.length > MAX_ALIASES) return `at most ${MAX_ALIASES} other spellings`;
-  const short = list.find(a => clean(a).length < MIN_ALIAS || clean(a).length > MAX_NAME);
-  return short ? `“${short}” must be ${MIN_ALIAS} to ${MAX_NAME} characters` : null;
-}
-
-// Problems the form can see before it saves, in the order of the form: [{ where, message }], [] when none.
-// `limits` is the account's { prompts, brands, competitors }.
-export function setupProblems(model, limits) {
-  const out = [];
-  const add = (where, message) => out.push({ where, message });
-  const list = model || [];
-  if (limits && list.length > limits.brands) add('Brands', `${list.length} brands; the plan allows ${limits.brands}.`);
-  const total = promptCount(list);
-  if (limits && total > limits.prompts) add('Prompts', `${total} prompts; the plan allows ${limits.prompts} across all brands.`);
-  const domains = new Set();
-  list.forEach((b, i) => {
-    const where = `Brand ${i + 1}${clean(b.name) ? ` (${clean(b.name)})` : ''}`;
-    const name = clean(b.name);
-    if (name.length < 1 || name.length > MAX_NAME) add(where, `The name must be 1 to ${MAX_NAME} characters.`);
-    const domain = domainOf(b.domain);
-    if (!domain) add(where, 'The domain must be a site address such as brand.com.');
-    else if (domains.has(domain)) add(where, `Another brand already has the domain ${domain}.`);
-    else domains.add(domain);
-    const aliases = aliasProblem(b.aliases);
-    if (aliases) add(where, `Other spellings: ${aliases}.`);
-    if (clean(b.category).length > MAX_NAME) add(where, `What the business does must be at most ${MAX_NAME} characters.`);
-    if (clean(b.location).length > MAX_NAME) add(where, `Where its customers are must be at most ${MAX_NAME} characters.`);
-    const seen = new Set();
-    b.prompts.forEach((p, j) => {
-      const text = clean(p.text);
-      if (!PROMPT_KINDS.includes(p.kind)) add(`${where}, prompt ${j + 1}`, 'Choose what the prompt is about.');
-      if (text.length < 1 || text.length > MAX_PROMPT) add(`${where}, prompt ${j + 1}`, `The prompt must be 1 to ${MAX_PROMPT} characters.`);
-      else if (seen.has(`${p.kind}\n${text}`)) add(`${where}, prompt ${j + 1}`, 'The same prompt is listed twice.');
-      seen.add(`${p.kind}\n${text}`);
-    });
-    if (limits && b.competitors.length > limits.competitors) add(where, `${b.competitors.length} competitors; the plan allows ${limits.competitors} per brand.`);
-    const names = new Set();
-    b.competitors.forEach((c, j) => {
-      const cname = clean(c.name);
-      if (cname.length < 1 || cname.length > MAX_NAME) add(`${where}, competitor ${j + 1}`, `The name must be 1 to ${MAX_NAME} characters.`);
-      else if (names.has(cname.toLowerCase())) add(`${where}, competitor ${j + 1}`, 'The same competitor is listed twice.');
-      names.add(cname.toLowerCase());
-      const ca = aliasProblem(c.aliases);
-      if (ca) add(`${where}, competitor ${j + 1}`, `Other spellings: ${ca}.`);
-    });
-  });
-  return out;
 }
 
 // The Worker's answer to a setup or notes save that failed, in words. `body` is its JSON.

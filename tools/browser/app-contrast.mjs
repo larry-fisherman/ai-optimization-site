@@ -14,24 +14,34 @@
 //    percentile (so another control's 1px edge touching the band does not count as the surface; the worst single
 //    pixel is printed beside it). 3:1.
 // Prints the worst case for each check and every failure, and exits non-zero on any failure.
-// Usage: NODE_MODULES=… node tools/browser/app-contrast.mjs [--quick]   (--quick: 1440 and 375 only, no focus)
+// Usage: NODE_MODULES=… node tools/browser/app-contrast.mjs [--quick] [--11a2]   (--quick: 1440 and 375 only, no
+// focus; --11a2: the Phase 11A-2 self-serve screens of app-shots-11a2.mjs instead of the 11B set)
 import { launch, check, done } from './_lib.mjs';
 import { openApp, addToolStyle, SECTIONS, WIDTHS } from './app-fixtures.mjs';
+import { SHOTS_11A2 } from './app-shots-11a2.mjs';
 
 const quick = process.argv.includes('--quick');
+const selfServe = process.argv.includes('--11a2');
 const HIDE_TEXT = `*, *::before, *::after { color: transparent !important; text-decoration-color: transparent !important; text-shadow: none !important; caret-color: transparent !important; }
   svg text { fill: transparent !important; } .chart__search-key { color: transparent !important; }`;
 const BOUNDARY = ['.card', '.kpi', '.dash__card', '.table-scroll', '.dash__control select', '.segmented', '.segmented__button[aria-pressed="true"]',
   '.btn', '.account__button', '.account__menu', '.dash__banner', '.dash__alert', '.facts__item', '.dash__brand', '.dash__answer', '.dash__chip',
-  '.sheet__close', '.tabbar', '.nav__help-button', '.dash__state--empty', '.dash__empty'];
-const FOCUSABLE = 'a[href], button:not([disabled]), select, summary, [tabindex="0"]';
+  '.sheet__close', '.tabbar', '.nav__help-button', '.dash__state--empty', '.dash__empty',
+  // Phase 11A-2: fields, the alert summary, the step check, the save bar, the suggestions, the locked fields, the sent state
+  '.field__input', '.form-alert', '.review__group', '.savebar', '.suggest', '.help-sent', '.field--locked .locked', '.own', '.tag--ai', '.meter--over'];
+const FOCUSABLE = 'a[href], button:not([disabled]), select, summary, input, textarea, [tabindex="0"]';
 
 const pages = [];
-for (const section of SECTIONS) pages.push({ state: 'growth', section });
-for (const state of ['loading', 'empty', 'setup', 'readonly', 'capped', 'error', 'owner', 'starter', 'pro']) pages.push({ state, section: 'overview' });
-pages.push({ state: 'readonly', section: 'results' }, { state: 'setup', section: 'account' }, { state: 'empty', section: 'reports' });
-pages.push({ state: 'growth', section: 'overview', act: 'menu' }, { state: 'growth', section: 'results', act: 'answers' },
-  { state: 'growth', section: 'help', act: 'drawer', widths: [375] }, { state: 'growth', section: 'overview', act: 'tip', widths: [768] });
+// (the shots that only scroll the page to show behaviour, `contrast: false`, are left out: what they show is measured
+// in the full-page shots)
+if (selfServe) pages.push(...SHOTS_11A2.filter(s => s.contrast !== false).map(s => ({ section: 'overview', ...s })));
+else for (const section of SECTIONS) pages.push({ state: 'growth', section });
+if (!selfServe) {
+  for (const state of ['loading', 'empty', 'setup', 'readonly', 'capped', 'error', 'owner', 'starter', 'pro']) pages.push({ state, section: 'overview' });
+  pages.push({ state: 'readonly', section: 'results' }, { state: 'setup', section: 'account' }, { state: 'empty', section: 'reports' });
+  pages.push({ state: 'growth', section: 'overview', act: 'menu' }, { state: 'growth', section: 'results', act: 'answers' },
+    { state: 'growth', section: 'help', act: 'drawer', widths: [375] }, { state: 'growth', section: 'overview', act: 'tip', widths: [768] });
+}
 
 const worst = {};
 const fails = [];
@@ -133,6 +143,7 @@ async function measure(p, label, { focus }) {
     const segs = [];
     for (const e of document.querySelectorAll('.chart__named, .chart__not-named, .chart__axis')) {
       if (!visible(e.closest('svg'))) continue;
+      if (layer && !layer.contains(e)) continue; // under an open dialog: measured in the runs without it
       const r = e.getBoundingClientRect();
       const cs = getComputedStyle(e);
       segs.push({ sel: e.getAttribute('class'), color: e.matches('line') ? cs.stroke : cs.fill, r: [r.left + sx, r.top + sy, r.width, r.height] });
@@ -187,7 +198,7 @@ async function measure(p, label, { focus }) {
   await p.keyboard.press('Shift'); // keyboard modality for :focus-visible
   const count = await p.evaluate((FOCUSABLE, visibleSrc) => {
     const visible = eval(visibleSrc);
-    const scope = [...document.querySelectorAll('.shell__nav, .tabbar, .app__head, .view:not([hidden]), .site-header, dialog[open]')];
+    const scope = [...document.querySelectorAll('.shell__nav, .tabbar, .app__head, .view:not([hidden]), [data-wizard]:not([hidden]), .app-links, .site-header, dialog[open]')];
     const list = [];
     const seenCls = new Map();
     for (const root of scope) for (const e of root.querySelectorAll(FOCUSABLE)) {
@@ -242,6 +253,11 @@ const widths = quick ? WIDTHS.filter(([w]) => w !== 768) : WIDTHS;
 for (const pg of pages) for (const [w, h] of widths) {
   if (pg.widths && !pg.widths.includes(w)) continue;
   const p = await openApp(b, { state: pg.state, section: pg.section, width: w, height: h, toolStyles: { 'hide-text.css': HIDE_TEXT } });
+  if (typeof pg.act === 'function') {
+    try { await pg.act(p); } catch (err) { note('tool ran', 0, 1, `${pg.name}@${w}: act failed: ${err.message}`); }
+    // the resting look is measured here: the focus ring left on the last field typed into is measured in the focus pass
+    await p.evaluate(() => { if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur(); });
+  }
   if (pg.act === 'menu') await p.click('[data-account-button]');
   if (pg.act === 'answers') { await p.click('.dash__cell-button'); await p.waitForFunction(() => !document.querySelector('[data-app-drill-state]').textContent, { timeout: 5000 }).catch(() => {}); }
   if (pg.act === 'drawer') await p.click('[data-nav-more]');
@@ -250,15 +266,18 @@ for (const pg of pages) for (const [w, h] of widths) {
   // the viewport as tall as the page, so the screenshot and the boxes read from the page agree (fixed and sticky
   // parts included); the open menu, sheet or drawer stays open
   const fullH = await p.evaluate(() => document.documentElement.scrollHeight);
-  if (!pg.act) { await p.setViewport({ width: w, height: Math.max(h, fullH), deviceScaleFactor: 1, isMobile: w < 500, hasTouch: w < 500 }); await new Promise(r => setTimeout(r, 150)); }
-  const label = `${pg.state}/${pg.section}${pg.act ? '+' + pg.act : ''}@${w}`;
-  const focus = !quick && !pg.act && (pg.state === 'growth' || ['setup', 'error', 'owner'].includes(pg.state));
+  if (!pg.act || (typeof pg.act === 'function' && !pg.viewport)) {
+    await p.evaluate(() => window.scrollTo(0, 0)); await p.setViewport({ width: w, height: Math.max(h, fullH), deviceScaleFactor: 1, isMobile: w < 500, hasTouch: w < 500 }); await new Promise(r => setTimeout(r, 150)); }
+  const label = pg.name ? `${pg.name}@${w}` : `${pg.state}/${pg.section}${pg.act ? '+' + pg.act : ''}@${w}`;
+  const focus = !quick && (selfServe
+    ? ['setup-step1', 'setup-step2', 'setup-step3', 'setup-step4', 'editor', 'editor-suggest', 'editor-errors'].includes(pg.name)
+    : !pg.act && (pg.state === 'growth' || ['setup', 'error', 'owner'].includes(pg.state)));
   try {
     await measure(p, label, { focus });
   } catch (err) {
     note('tool ran', 0, 1, `${label}: ${err.message}`);
   }
-  if (p.errors.filter(e => !(pg.state === 'error' && /500/.test(e))).length) note('no script errors or CSP violations', 0, 1, `${label}: ${p.errors.join(' | ')}`);
+  if (p.errors.filter(e => !(pg.state === 'error' && /500/.test(e)) && !(pg.expectError && /^Failed to load resource: the server responded with a status of [45]\d\d/.test(e))).length) note('no script errors or CSP violations', 0, 1, `${label}: ${p.errors.join(' | ')}`);
   await p.close();
 }
 await b.close();

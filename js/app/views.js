@@ -6,10 +6,12 @@
 // - Results by question: the question by assistant table, its view (search or plain), the answers sheet;
 // - Sources and citations: "Your site cited as a source", per assistant and per question;
 // - Competitors and other names: the competitors listed and the two other-names lists;
-// - Your questions: the read-only list (the editor comes in 11A-2);
+// - Your questions: the question editor (js/app/setup.js, Phase 11A-2), or the read-only list in an owner view or
+//   while the subscription is not active;
 // - Findings and reports: the team's notes and the monthly reports;
 // - Account: the plan, the address, questions and brands used, Manage subscription and Sign out;
-// - Help: how the checks work and how to reach Legible.
+// - Help: how the checks work and "Get help from Legible".
+// Until the account is set up, the guided setup (setup.js) is shown in place of every section (Phase 11A-2, D14).
 // The account menu stays in the site header (account.js). Data comes from GET /api/dashboard/overview (loaded for
 // every section, for the banners and the pickers), GET /api/dashboard/prompts (when Results or Sources is first
 // shown for a brand and period) and GET /api/dashboard/reports (when Findings and reports is first shown); a 401
@@ -37,6 +39,7 @@
 import { api } from './api.js';
 import { mountAccountMenu } from './account.js';
 import { initShell } from './shell.js';
+import { initSetup } from './setup.js';
 import { chartKindRows, chartKindTotals, chartPoints, formatDay, historyChart, joinList, searchDayList } from './chart.js';
 
 export { formatDay };
@@ -67,6 +70,8 @@ const CONTACT = 'contact@legibletechnologies.com';
 const SECTION_FAILED = 'Sorry, this part of the dashboard didn’t load. Refresh the page to try again.';
 const GRID_FAILED = 'Sorry, the results table didn’t load. Refresh the page to try again.';
 const DRILL_FAILED = 'Sorry, the answers didn’t load. Try again, or refresh the page.';
+const SETUP_TITLE = 'Set up your dashboard';
+const FIRST_RESULTS = 'Your first results will appear after the next daily check.';
 
 // ---------- pure helpers ----------
 
@@ -280,6 +285,13 @@ export function citedCell(row) {
   if (!checked) return { text: 'No web search answer', tone: 'none' };
   const cited = Math.min(num(s.cited), checked);
   return { text: `Cited on ${cited} of ${checked} ${checked === 1 ? 'day' : 'days'}`, tone: cited ? 'positive' : 'negative' };
+}
+
+// The questions of a results table in their order: the active ones, then the removed ones (still in the raw window)
+// under their own heading. { active: [...], removed: [...] }.
+export function promptGroups(prompts) {
+  const list = Array.isArray(prompts) ? prompts : [];
+  return { active: list.filter(p => p && p.active !== false), removed: list.filter(p => p && p.active === false) };
 }
 
 // The tab a key press on the tab list moves to (index), or null for any other key: arrows wrap, Home and End go
@@ -602,6 +614,8 @@ export function initDashboard(root) {
   let reportsAsked = false;
   let me = null; // GET /api/auth/me's answer
   let ownerView = false; // the owner's "View as customer" session (GET /api/auth/me ownerView, Phase 10D)
+  let setupMode = false; // the account is not set up yet: the guided setup is shown in place of the sections
+  let pendingPrompt = null; // a question to bring into view when the results table is drawn ("See past results")
 
   const shell = initShell(root, section => {
     if (!SECTIONS.includes(section)) return;
@@ -624,6 +638,35 @@ export function initDashboard(root) {
     if (ownerView) window.location.assign('/owner');
     else window.location.assign('/login');
   }
+
+  // The guided setup, the question editor and "Get help from Legible" (Phase 11A-2).
+  const setupCtl = initSetup(root, {
+    isOwnerView: () => ownerView,
+    announce: text => { status.textContent = text; },
+    // The first setup is saved: the dashboard opens on Overview, waiting for the first daily check.
+    onSetupDone: () => {
+      setupMode = false;
+      state.section = DEFAULT_SECTION;
+      writeState(state);
+      load().then(() => {
+        title.focus();
+        status.textContent = 'Your setup is saved. ' + FIRST_RESULTS;
+      });
+    },
+    // A save in the editor: the overview's lists (brands, questions, competitors) are read again.
+    onSaved: () => { load(); },
+    // "See past results" for a removed question: Results by question, at that question.
+    openResults: (brandId, promptId) => {
+      const brand = BRAND_ID.test(String(brandId)) ? String(brandId) : null;
+      const reload = brand !== null && (!shown || String(shown.data.brand) !== brand);
+      pendingPrompt = promptId;
+      state.brand = brand ?? state.brand;
+      state.section = 'results';
+      pushSection(state);
+      if (reload) load();
+      else show(true);
+    },
+  });
 
   rangeSelect.value = state.range;
   rangeSelect.addEventListener('change', () => {
@@ -657,7 +700,7 @@ export function initDashboard(root) {
   drill.addEventListener('close', afterDrillClosed);
 
   show(false);
-  loadAccount();
+  const meReady = loadAccount();
   load();
 
   // The section on screen: its view shown and the others hidden, its links marked current, its name as the page's
@@ -666,16 +709,33 @@ export function initDashboard(root) {
   function show(moved) {
     const section = state.section;
     closeDrill(false);
-    for (const [s, view] of Object.entries(views)) view.hidden = s !== section;
-    shell.setCurrent(section);
-    title.textContent = SECTION_LABELS[section];
+    // Not set up yet: the guided setup stands in for every section, so no section is marked current.
+    shell.setCurrent(setupMode ? null : section);
+    if (setupMode) {
+      for (const view of Object.values(views)) view.hidden = true;
+      title.textContent = SETUP_TITLE;
+      document.title = `${SETUP_TITLE} — Legible`;
+      controls.hidden = true;
+      $('[data-app-brand-name]').parentElement.hidden = true;
+      if (moved) {
+        window.scrollTo(0, 0);
+        title.focus();
+        status.textContent = 'Finish setting up to see this section.';
+      }
+      return;
+    }
+    if (moved) setupCtl.leave();
+    const adding = setupCtl.addingBrand();
+    for (const [s, view] of Object.entries(views)) view.hidden = s !== section || (adding && s === 'questions');
+    title.textContent = adding ? 'Add a brand' : SECTION_LABELS[section];
     document.title = documentTitle(section);
+    const editing = section === 'questions' && showQuestions();
     const c = controlsFor(section);
     rangeControl.hidden = !c.range;
-    brandControl.hidden = !c.brand || !shown || !shown.data.brands || shown.data.brands.length < 2;
+    brandControl.hidden = !c.brand || editing || adding || !shown || !shown.data.brands || shown.data.brands.length < 2;
     controls.classList.toggle('is-empty', brandControl.hidden && rangeControl.hidden);
-    // the brand and period line belongs to the sections with results, not to Account and Help
-    $('[data-app-brand-name]').parentElement.hidden = section === 'account' || section === 'help';
+    // the brand and period line belongs to the sections with results, not to Account, Help or the editor
+    $('[data-app-brand-name]').parentElement.hidden = section === 'account' || section === 'help' || editing || adding;
     if (moved) {
       window.scrollTo(0, 0);
       title.focus();
@@ -683,6 +743,19 @@ export function initDashboard(root) {
     }
     if ((section === 'results' || section === 'sources') && shown && shown.outcome === 'ready') ensureGrid();
     if (section === 'reports' && !reportsAsked) loadReports();
+  }
+
+  // Your questions: the editor for an account that can change them; otherwise (an owner view, a subscription that
+  // is not active, nothing loaded yet) the read-only list with a line saying why. True when the editor is shown.
+  function showQuestions() {
+    const ready = !!shown && shown.outcome === 'ready';
+    const canEdit = ready && shown.data.readOnly !== true && !ownerView;
+    parts.prompts.hidden = canEdit;
+    $('[data-app-prompts-owner]').hidden = !(ready && ownerView);
+    $('[data-app-prompts-paused]').hidden = !(ready && !ownerView && shown.data.readOnly === true);
+    if (canEdit) setupCtl.showEditor();
+    else setupCtl.hideEditor();
+    return canEdit;
   }
 
   // The account menu in the header, once GET /api/auth/me answers (a 401 has already sent the browser to /login).
@@ -802,6 +875,9 @@ export function initDashboard(root) {
       return;
     }
     if (outcome === 'fail') { failPage(); return; }
+    // whether this is the owner's view decides what Your questions and an account not set up show
+    await meReady;
+    if (!pageGate.isCurrent(ticket)) return;
     const data = res.data;
     shown = { data, outcome, from, to };
     try {
@@ -819,14 +895,25 @@ export function initDashboard(root) {
     }
     // Not set up yet, or no brand to show: the banner says so, and each section with results says there is nothing
     // to show yet. Account and Help still work.
+    setupMode = outcome === 'setup' && data.readOnly !== true && !ownerView;
+    if (setupMode) {
+      $('[data-app-no-brands]').hidden = true;
+      status.textContent = 'Your account is ready to set up.';
+      show(false);
+      setupCtl.showWizard();
+      return;
+    }
+    setupCtl.hideWizard();
     if (outcome === 'setup' || outcome === 'no-brands') {
       controls.hidden = true;
       $('[data-app-brand-name]').textContent = '';
       $('[data-app-last-check]').textContent = '';
       $('[data-app-period]').textContent = '';
       const none = $('[data-app-no-brands]');
-      none.textContent = `No brands are set up on your account yet. Email ${CONTACT} if you expected to see one.`;
-      none.hidden = outcome !== 'no-brands';
+      none.textContent = outcome === 'setup'
+        ? 'This account is not set up yet. Owner view: to change this account, use the owner area.'
+        : `No brands are set up on your account yet. Email ${CONTACT} if you expected to see one.`;
+      none.hidden = outcome === 'setup' && !ownerView;
       const waiting = outcome === 'setup'
         ? 'Nothing to show yet: your results appear here after your account is set up and the first daily checks have run.'
         : 'Nothing to show yet: no brands are set up on your account.';
@@ -861,7 +948,6 @@ export function initDashboard(root) {
   }
 
   function renderBanners(data) {
-    $('[data-app-setup]').hidden = data.setup === true;
     $('[data-app-readonly]').hidden = data.readOnly !== true;
     $('[data-app-capped]').hidden = !(data.setup === true && data.costCapped === true);
   }
@@ -897,7 +983,7 @@ export function initDashboard(root) {
   function renderOverview(data) {
     const sec = parts.overview;
     if (isEmpty(data)) {
-      section(sec, EMPTY_PERIOD, false, 'empty');
+      section(sec, data.lastCheckAt ? EMPTY_PERIOD : FIRST_RESULTS, false, 'empty');
       return;
     }
     section(sec, readOnlyNote(data), true);
@@ -1017,7 +1103,7 @@ export function initDashboard(root) {
     }));
     const cells = Object.create(null);
     for (const r of data.rows) cells[`${r.promptId}:${r.engine}`] = r;
-    $('[data-app-cited-rows]').replaceChildren(...data.prompts.map(prompt => {
+    $('[data-app-cited-rows]').replaceChildren(...groupedRows(data.prompts, data.engines.length + 1, prompt => {
       const tr = make('tr');
       const th = make('th');
       th.scope = 'row';
@@ -1162,13 +1248,15 @@ export function initDashboard(root) {
 
     const cells = Object.create(null);
     for (const r of data.rows) cells[`${r.promptId}:${r.engine}`] = r;
-    $('[data-app-grid-rows]').replaceChildren(...data.prompts.map(prompt => {
+    const rowHeads = Object.create(null);
+    $('[data-app-grid-rows]').replaceChildren(...groupedRows(data.prompts, data.engines.length + 1, prompt => {
       const tr = make('tr');
       const th = make('th');
       th.scope = 'row';
       th.appendChild(make('span', 'dash__prompt-text', prompt.text));
       th.appendChild(make('span', 'dash__cell-days', ' ' + kindLabel(prompt.kind) + (prompt.active === false ? ' (removed)' : '')));
       tr.appendChild(th);
+      rowHeads[prompt.id] = th;
       for (const engine of data.engines) {
         const row = cells[`${prompt.id}:${engine.id}`];
         const c = viewCell(row, prompt.kind, state.view);
@@ -1192,6 +1280,34 @@ export function initDashboard(root) {
       }
       return tr;
     }));
+    // "See past results" asked for a question: bring its row into view and give it focus.
+    if (pendingPrompt !== null) {
+      const th = rowHeads[pendingPrompt];
+      pendingPrompt = null;
+      if (th) {
+        th.tabIndex = -1;
+        th.parentElement.classList.add('is-target');
+        th.scrollIntoView({ block: 'center' });
+        th.focus();
+      } else {
+        status.textContent = 'That question has no results in the period shown. Try a longer period.';
+      }
+    }
+  }
+
+  // A table's rows: the active questions, then the removed ones under a "Removed questions" heading row.
+  function groupedRows(prompts, columns, rowFor) {
+    const { active, removed } = promptGroups(prompts);
+    const rows = active.map(rowFor);
+    if (removed.length) {
+      const tr = make('tr', 'dash__group-row');
+      const th = make('th', '', 'Removed questions');
+      th.colSpan = columns;
+      th.appendChild(make('span', 'dash__cell-days', 'No longer checked. Their results stay here until they are 90 days old.'));
+      tr.appendChild(th);
+      rows.push(tr, ...removed.map(rowFor));
+    }
+    return rows;
   }
 
   // The table's view toggle, a segmented control of pressed-state buttons, the chosen one kept in the address as

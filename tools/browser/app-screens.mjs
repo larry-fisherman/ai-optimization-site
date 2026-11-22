@@ -3,26 +3,37 @@
 // account menu open, the answers sheet open, the rail's label tip and the phone drawer open, at 375, 768 and
 // 1440 px, full page. Served by app-fixtures.mjs (no server; the real CSP header). Saved to OUT (default
 // .agent/dashboard-previews/11b/, gitignored). Prints any script error or CSP violation and exits non-zero on one.
-// Usage: NODE_MODULES=… node tools/browser/app-screens.mjs [only-this-substring]
+// With SET=11a2 (Phase 11A-2), the self-serve screens instead, to .agent/dashboard-previews/11a2/: each step of
+// the guided setup, the suggestions loading, loaded and failed, the errors, the question editor (locked name and
+// website, unsaved changes, "Suggest more", errors, the plan's limit, the day's save limit, a stale version), "Add a
+// brand", the help request (open, prefilled, sent, refused), read-only and owner views, removed questions in Results,
+// and the full-height sidebar with no site footer. Each is driven by `act` (a function of the page).
+// Usage: NODE_MODULES=… [SET=11a2] node tools/browser/app-screens.mjs [only-this-substring]
 import fs from 'fs';
 import path from 'path';
 import { launch, check, done } from './_lib.mjs';
 import { openApp, SECTIONS, WIDTHS } from './app-fixtures.mjs';
+import { SHOTS_11A2 } from './app-shots-11a2.mjs';
 
-const OUT = process.env.OUT || path.join(process.cwd(), '.agent', 'dashboard-previews', '11b');
+const SET = process.env.SET || '11b';
+const OUT = process.env.OUT || path.join(process.cwd(), '.agent', 'dashboard-previews', SET);
 fs.mkdirSync(OUT, { recursive: true });
 const only = process.argv[2] || '';
 
 const shots = [];
-for (const section of SECTIONS) shots.push({ name: `growth-${section}`, state: 'growth', section });
-for (const state of ['loading', 'empty', 'setup', 'readonly', 'capped', 'error', 'owner', 'starter', 'pro']) shots.push({ name: `${state}-overview`, state, section: 'overview' });
-shots.push({ name: 'readonly-results', state: 'readonly', section: 'results' });
-shots.push({ name: 'setup-questions', state: 'setup', section: 'questions' });
-shots.push({ name: 'empty-reports', state: 'empty', section: 'reports' });
-shots.push({ name: 'growth-account-menu', state: 'growth', section: 'overview', act: 'menu', viewport: true });
-shots.push({ name: 'growth-answers', state: 'growth', section: 'results', act: 'answers', viewport: true });
-shots.push({ name: 'growth-drawer', state: 'growth', section: 'competitors', act: 'drawer', viewport: true, widths: [375] });
-shots.push({ name: 'growth-rail-tip', state: 'growth', section: 'overview', act: 'tip', viewport: true, widths: [768] });
+if (SET === '11a2') {
+  shots.push(...SHOTS_11A2.map(s => ({ section: 'overview', ...s })));
+} else {
+  for (const section of SECTIONS) shots.push({ name: `growth-${section}`, state: 'growth', section });
+  for (const state of ['loading', 'empty', 'setup', 'readonly', 'capped', 'error', 'owner', 'starter', 'pro']) shots.push({ name: `${state}-overview`, state, section: 'overview' });
+  shots.push({ name: 'readonly-results', state: 'readonly', section: 'results' });
+  shots.push({ name: 'setup-questions', state: 'setup', section: 'questions' });
+  shots.push({ name: 'empty-reports', state: 'empty', section: 'reports' });
+  shots.push({ name: 'growth-account-menu', state: 'growth', section: 'overview', act: 'menu', viewport: true });
+  shots.push({ name: 'growth-answers', state: 'growth', section: 'results', act: 'answers', viewport: true });
+  shots.push({ name: 'growth-drawer', state: 'growth', section: 'competitors', act: 'drawer', viewport: true, widths: [375] });
+  shots.push({ name: 'growth-rail-tip', state: 'growth', section: 'overview', act: 'tip', viewport: true, widths: [768] });
+}
 
 const b = await launch();
 for (const s of shots) {
@@ -30,7 +41,13 @@ for (const s of shots) {
   for (const [w, h] of WIDTHS) {
     if (s.widths && !s.widths.includes(w)) continue;
     const p = await openApp(b, { state: s.state, section: s.section, width: w, height: h });
-    if (s.act === 'menu') {
+    if (typeof s.act === 'function') {
+      try {
+        await s.act(p);
+      } catch (err) {
+        p.errors.push(`act failed: ${err.message}`);
+      }
+    } else if (s.act === 'menu') {
       await p.click('[data-account-button]');
     } else if (s.act === 'answers') {
       await p.click('.dash__cell-button');
@@ -42,6 +59,8 @@ for (const s of shots) {
       await p.focus('.shell__nav a[data-nav-section="sources"]');
     }
     await new Promise(r => setTimeout(r, 200));
+    // a full-page shot starts from the top, so the sticky top bar sits where it belongs
+    if (!s.viewport) await p.evaluate(() => window.scrollTo(0, 0));
     const file = path.join(OUT, `${s.name}-${w}.png`);
     // full page; on phones the viewport is made as tall as the page first, so the fixed tab bar sits at the foot
     // where a person scrolled to the end would see it, not stamped over the middle of the picture
@@ -51,7 +70,7 @@ for (const s of shots) {
       await new Promise(r => setTimeout(r, 150));
     }
     await p.screenshot({ path: file, fullPage: !s.viewport });
-    const errs = p.errors.filter(e => !(s.state === 'error' && /500/.test(e)));
+    const errs = p.errors.filter(e => !(s.state === 'error' && /500/.test(e)) && !(s.expectError && /^Failed to load resource: the server responded with a status of [45]\d\d/.test(e)));
     check(`${s.name} at ${w}: no script errors or CSP violations`, errs.length === 0, errs.join(' | '));
     await p.close();
   }

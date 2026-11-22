@@ -837,7 +837,23 @@ class Dashboard(unittest.TestCase):
         self.assertNotIn('without live web search', foot)
         self.assertIn('simple text checks', foot)
         self.assertIn('href="/methodology#plans"', foot)
-        self.assertIn('email Legible at <a href="mailto:contact@legibletechnologies.com">', src)
+        # Phase 11A-2: changes are made by the customer in Your questions (the editor's fixed rule line) or asked of
+        # Legible through the help dialog; no "email Legible at" line for changes.
+        self.assertNotIn('email Legible at', src)
+        self.assertIn('<p class="editor__rule">Changes apply from the next daily check. A question you remove stops being checked straight away; its past results stay visible here until they are 90 days old.</p>', src)
+        self.assertIn('Your first checks run at the next daily run (06:00 UTC), and results appear here after it.', src)
+        self.assertIn('lost.', re.search(r'<div class="wizard__foot">(.*?)</div>', src, re.S).group(1))  # unsaved input is lost if the page is left
+        help_dialog = re.search(r'<dialog class="sheet sheet--help" aria-labelledby="help-title" data-help>(.*?)</dialog>', src, re.S).group(1)
+        self.assertEqual(re.findall(r'<option value="([a-z]+)">', help_dialog), ['setup', 'questions', 'website', 'other'])  # HELP_TOPICS
+        self.assertIn('maxlength="1000"', help_dialog)
+        self.assertIn('Thanks. We’ve let the Legible team know and will reply by email.', help_dialog)
+        # "Get help from Legible" opens the dialog from the sidebar, the Help section and the wizard
+        self.assertGreaterEqual(len(re.findall(r'<button [^>]*data-help-open[^>]*>Get help from Legible</button>', src)), 3)
+        self.assertNotIn('Email Legible</a>', src)
+        # the quiet link row in the app (the shared footer is not shown on the dashboard when JS runs)
+        links = re.search(r'<nav class="app-links" aria-label="Legal and contact">(.*?)</nav>', src, re.S).group(1)
+        self.assertEqual(re.findall(r'href="([^"]+)"', links), ['/privacy', '/terms', '/contact'])
+        self.assertIn('.js body:has(main[data-app="dashboard"]) .site-footer { display: none; }', read('css/dashboard.css'))
         # The cost-cap banner blames no one: the cap may be the account's monthly one or Legible's shared daily one.
         self.assertIn('Some checks in this period were paused by a spending limit on our side. Your results for those checks are missing; Legible has been notified and will be in touch.', src)
         self.assertIn('role="alert" data-app-error hidden', src)
@@ -949,9 +965,9 @@ class Dashboard(unittest.TestCase):
         # Every request goes to a fixed path written as a plain string; values travel only in api()'s `query`
         # option (encoded by api.js with URLSearchParams) or a JSON body, so no value can change which endpoint
         # is called. fetch is called only from api.js. (Comments are left out: they describe calls in prose.)
-        # the holder, the pure chart, the page starter, the account menu, the app shell's navigation and the owner area's
-        # pure helpers make no requests
-        no_api = ('token.js', 'chart.js', 'boot.js', 'account.js', 'shell.js', 'owner-data.js')
+        # the holder, the pure chart, the page starter, the account menu, the app shell's navigation, the owner area's
+        # pure helpers and the setup rules shared by owner and customer make no requests
+        no_api = ('token.js', 'chart.js', 'boot.js', 'account.js', 'shell.js', 'owner-data.js', 'setup-data.js')
         for name, src in self.app_sources():
             if name.endswith('api.js'):
                 continue
@@ -975,6 +991,16 @@ class Dashboard(unittest.TestCase):
         views = self.code_only(read('js/app/views.js'))
         for path in ('/api/dashboard/overview', '/api/dashboard/prompts', '/api/auth/logout'):
             self.assertIn("api('%s'" % path, views)
+        # Phase 11A-2: the setup, suggestion and help endpoints are called from setup.js only, and setup.js calls
+        # nothing else.
+        self_serve = ('/api/dashboard/setup', '/api/dashboard/suggest', '/api/dashboard/help')
+        for name, src in self.app_sources():
+            calls = set(re.findall(r"\bapi\('([^']*)'", self.code_only(src)))
+            with self.subTest(file=name, check='self-serve calls'):
+                if name.endswith('/setup.js'):
+                    self.assertEqual(calls, set(self_serve))
+                else:
+                    self.assertFalse(calls & set(self_serve), calls)
         # The token is posted in a JSON body, once, on load, and only to the verify endpoint (Phase 10B: no
         # "Finish signing in" click). It goes from the holder straight into signInFromLink and nowhere else.
         self.assertEqual(len(re.findall(r'\btoken\b(?=\s*})', login)), 1)

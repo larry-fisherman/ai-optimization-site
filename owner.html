@@ -43,64 +43,62 @@
   <!-- END shared:header -->
 
   <main id="main" class="page app" tabindex="-1" data-app="owner">
-    <div class="wrap app__wrap">
-      <p class="visually-hidden" role="status" aria-live="polite" data-app-status></p>
-
-      <div class="app__head">
-        <div class="app__heading">
-          <p class="app__eyebrow">Legible</p>
-          <h1 class="app__title" id="page-title">Owner area</h1>
-          <p class="app__meta" data-owner-meta></p>
+    <div class="shell">
+      <!-- The owner area's sections (Phase 11C, D23): the dashboard's shell (js/app/shell.js). The section is held in
+           memory only (no address); each link goes to /owner, which opens on Accounts. Shown once signed in. -->
+      <nav class="shell__nav nav" aria-label="Owner area" data-shell-nav data-owner-nav hidden>
+        <div class="shell__nav-inner">
+        <div class="nav__groups">
+          <p class="nav__title">Owner area</p>
+          <ul class="nav__list">
+            <li><a class="nav__link" href="/owner" data-nav-section="accounts"><svg class="nav__icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8.5" r="3.5"/><path d="M3 19.5c.6-3.2 3-5 6-5s5.4 1.8 6 5"/><path d="M15.5 5.2a3.5 3.5 0 0 1 0 6.6M17.5 14.8c1.8.7 3 2.3 3.5 4.7"/></svg><span class="nav__label">Accounts</span></a></li>
+            <li><a class="nav__link" href="/owner" data-nav-section="help"><svg class="nav__icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="3.5"/><path d="M6 6l3.5 3.5M14.5 14.5 18 18M18 6l-3.5 3.5M9.5 14.5 6 18"/></svg><span class="nav__label">Help requests</span><span class="nav__count" data-owner-help-count hidden></span></a></li>
+            <li><a class="nav__link" href="/owner" data-nav-section="reports"><svg class="nav__icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 3.5h7l4 4v12a1 1 0 0 1-1 1h-10a1 1 0 0 1-1-1v-15a1 1 0 0 1 1-1z"/><path d="M13.5 3.5v4h4M8.5 12.5h7M8.5 16h5"/></svg><span class="nav__label">Reports</span></a></li>
+            <li><a class="nav__link" href="/owner" data-nav-section="today"><svg class="nav__icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="5" width="17" height="15.5" rx="2"/><path d="M3.5 9.5h17M8 3v4M16 3v4M8 13.5h3v3H8z"/></svg><span class="nav__label">Today</span></a></li>
+          </ul>
         </div>
-      </div>
+        </div>
+      </nav>
 
-      <div class="login__signing" data-owner-signing>
-        <span class="login__spinner" aria-hidden="true"></span>
-        <p role="status" aria-live="polite">Signing you in…</p>
-      </div>
+      <div class="shell__main">
+        <p class="visually-hidden" role="status" aria-live="polite" data-app-status></p>
 
-      <section class="card owner-signin" aria-labelledby="owner-signin-title" data-owner-signin hidden>
-        <h2 class="card__title" id="owner-signin-title">Sign in</h2>
-        <p class="dash__note">For the Legible owner only. Enter your address and we will email you a sign-in link. The link expires 15 minutes after it is sent; once you are signed in, you stay signed in on this device for 12 hours.</p>
-        <form class="audit-form__live" id="owner-sign-in" method="post" data-owner-form>
-          <div class="audit-form__field">
-            <label for="of-email">Your email</label>
-            <input id="of-email" name="email" type="email" autocomplete="email" required maxlength="254">
+        <div class="app__head">
+          <div class="app__heading">
+            <h1 class="app__title" id="page-title" tabindex="-1" data-app-title>Owner area</h1>
           </div>
-          <div class="cf-turnstile" data-sitekey="0x4AAAAAAF8HABnpek6Z3rcS" data-theme="dark"></div>
-          <div class="audit-form__actions">
-            <button class="button button--pill" type="submit">Email me a sign-in link</button>
-            <p class="audit-form__status" role="status" aria-live="polite" data-form-status></p>
-          </div>
-        </form>
-        <script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit" async defer data-turnstile-script></script>
-      </section>
+        </div>
 
-      <div class="owner" data-owner-area hidden>
-        <div class="tabs">
-          <div class="tabs__list" role="tablist" aria-label="Owner area">
-            <button class="tabs__tab" type="button" role="tab" id="otab-accounts" aria-controls="opanel-accounts" aria-selected="true" data-owner-tab>Accounts</button>
-            <button class="tabs__tab" type="button" role="tab" id="otab-reports" aria-controls="opanel-reports" aria-selected="false" tabindex="-1" data-owner-tab>Reports</button>
-            <button class="tabs__tab" type="button" role="tab" id="otab-today" aria-controls="opanel-today" aria-selected="false" tabindex="-1" data-owner-tab>Today</button>
-          </div>
+        <!-- Signed out: only the sign-in (the sections above and the tab bar below stay hidden). -->
+        <div class="login__signing" data-owner-signing>
+          <span class="login__spinner" aria-hidden="true"></span>
+          <p role="status" aria-live="polite">Signing you in…</p>
+        </div>
 
+        <section class="card owner-signin" aria-labelledby="owner-signin-title" data-owner-signin hidden>
+          <h2 class="card__title" id="owner-signin-title">Sign in</h2>
+          <p class="dash__note">For the Legible owner only. Enter your address and we will email you a sign-in link. The link expires 15 minutes after it is sent; once you are signed in, you stay signed in on this device for 12 hours.</p>
+          <form class="audit-form__live" id="owner-sign-in" method="post" data-owner-form>
+            <div class="audit-form__field">
+              <label for="of-email">Your email</label>
+              <input id="of-email" name="email" type="email" autocomplete="email" required maxlength="254">
+            </div>
+            <div class="cf-turnstile" data-sitekey="0x4AAAAAAF8HABnpek6Z3rcS" data-theme="light"></div>
+            <div class="audit-form__actions">
+              <button class="btn btn--primary" type="submit">Email me a sign-in link</button>
+              <p class="audit-form__status" role="status" aria-live="polite" data-form-status></p>
+            </div>
+          </form>
+          <script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit" async defer data-turnstile-script></script>
+        </section>
+
+        <div class="owner" data-owner-area hidden>
           <!-- Accounts: the table, or one account -->
-          <section class="tabs__panel" id="opanel-accounts" role="tabpanel" aria-labelledby="otab-accounts" tabindex="-1">
-            <section class="card" aria-labelledby="owner-help-title" data-owner-help>
-              <div class="card__head">
-                <div>
-                  <h2 class="card__title" id="owner-help-title">Open help requests</h2>
-                  <p class="dash__note">Sent from the dashboard with “Get help from Legible”; each one was also emailed to you. Mark a request resolved once you have answered it.</p>
-                </div>
-              </div>
-              <p class="dash__state" role="status" aria-live="polite" data-owner-help-state></p>
-              <ul class="owner__list" data-owner-help-list></ul>
-            </section>
-
+          <section class="view" aria-labelledby="page-title" data-owner-view="accounts">
             <div class="card" data-owner-list>
               <div class="card__head">
                 <div>
-                  <h2 class="card__title">Accounts</h2>
+                  <h2 class="card__title">All accounts</h2>
                   <p class="dash__note" data-owner-count></p>
                 </div>
                 <div class="dash__control owner__filter">
@@ -133,7 +131,7 @@
 
             <div class="owner__account" data-owner-account hidden>
               <div class="owner__bar">
-                <button class="owner__back" type="button" data-owner-back><span aria-hidden="true">←</span> All accounts</button>
+                <a class="owner__back" href="/owner" data-owner-back><span aria-hidden="true">←</span> Back to accounts</a>
               </div>
               <p class="dash__state" role="status" aria-live="polite" data-oa-state></p>
               <div class="owner__stack" data-oa-body hidden>
@@ -144,7 +142,7 @@
                       <p class="dash__note" data-oa-sub></p>
                     </div>
                     <div class="owner__actions">
-                      <button class="button button--pill button--sm" type="button" data-oa-view-as>View as customer</button>
+                      <button class="btn btn--primary" type="button" data-oa-view-as>View as customer</button>
                     </div>
                   </div>
                   <p class="dash__note" role="status" aria-live="polite" data-oa-view-state></p>
@@ -200,7 +198,7 @@
                     </div>
                     <label class="owner__check" data-oa-confirm-empty hidden><input type="checkbox" data-oa-confirm-empty-box> Save with no brands (switches this account’s checks off)</label>
                     <div class="owner__save">
-                      <button class="button button--pill" type="submit" data-oa-save>Save setup</button>
+                      <button class="btn btn--primary" type="submit" data-oa-save>Save setup</button>
                       <button class="owner__link-button" type="button" data-oa-reset>Undo changes</button>
                       <p class="audit-form__status" role="status" aria-live="polite" data-oa-save-state></p>
                     </div>
@@ -238,7 +236,7 @@
                       <div class="owner__reviews" data-oa-reviews></div>
                     </fieldset>
                     <div class="owner__save">
-                      <button class="button button--pill" type="submit" data-oa-notes-save>Save notes</button>
+                      <button class="btn btn--primary" type="submit" data-oa-notes-save>Save notes</button>
                       <p class="audit-form__status" role="status" aria-live="polite" data-oa-notes-state></p>
                     </div>
                   </form>
@@ -253,8 +251,22 @@
             </div>
           </section>
 
+          <!-- Help requests: the open ones across accounts (Phase 11C) -->
+          <section class="view" aria-labelledby="page-title" data-owner-view="help" hidden>
+            <section class="card" aria-labelledby="oh-title">
+              <div class="card__head">
+                <div>
+                  <h2 class="card__title" id="oh-title" tabindex="-1" data-oh-title>Open help requests</h2>
+                  <p class="dash__note">Sent from the dashboard with “Get help from Legible”; each one was also emailed to you. Mark a request resolved once you have answered it.</p>
+                </div>
+              </div>
+              <p class="dash__state" role="status" aria-live="polite" data-oh-state></p>
+              <ul class="owner__help-list" data-oh-list></ul>
+            </section>
+          </section>
+
           <!-- Reports across accounts -->
-          <section class="tabs__panel" id="opanel-reports" role="tabpanel" aria-labelledby="otab-reports" tabindex="-1" hidden>
+          <section class="view" aria-labelledby="page-title" data-owner-view="reports" hidden>
             <div class="card">
               <div class="card__head">
                 <div>
@@ -278,7 +290,7 @@
           </section>
 
           <!-- The day's figures -->
-          <section class="tabs__panel" id="opanel-today" role="tabpanel" aria-labelledby="otab-today" tabindex="-1" hidden>
+          <section class="view" aria-labelledby="page-title" data-owner-view="today" hidden>
             <div class="card">
               <div class="card__head">
                 <div>
@@ -294,61 +306,80 @@
               <dl class="owner__digest" data-ot-rows></dl>
             </div>
           </section>
-        </div>
 
-        <!-- A report's preview: its text as it would be sent (or as it was), and Send with a confirm step -->
-        <dialog class="sheet owner__sheet" aria-labelledby="or-preview-title" data-or-preview>
-          <div class="sheet__head">
-            <h2 class="sheet__title" id="or-preview-title" tabindex="-1" data-or-preview-title>Report</h2>
-            <button class="sheet__close" type="button" data-or-preview-close><span aria-hidden="true">×</span><span class="visually-hidden">Close the preview</span></button>
-          </div>
-          <div class="sheet__body">
-            <p class="dash__note" data-or-preview-meta></p>
-            <p class="dash__state" role="status" aria-live="polite" data-or-preview-state></p>
-            <p class="owner__subject" data-or-preview-subject></p>
-            <pre class="owner__pre" tabindex="0" data-or-preview-text></pre>
-            <div class="owner__send" data-or-send-area hidden>
-              <p class="owner__confirm" data-or-confirm hidden></p>
-              <div class="owner__save">
-                <button class="button button--pill" type="button" data-or-send>Send to the customer</button>
-                <button class="owner__link-button" type="button" data-or-cancel hidden>Cancel</button>
+          <!-- A report's preview: its text as it would be sent (or as it was), and Send with a confirm step -->
+          <dialog class="sheet owner__sheet" aria-labelledby="or-preview-title" data-or-preview>
+            <div class="sheet__head">
+              <h2 class="sheet__title" id="or-preview-title" tabindex="-1" data-or-preview-title>Report</h2>
+              <button class="sheet__close" type="button" data-or-preview-close><span aria-hidden="true">×</span><span class="visually-hidden">Close the preview</span></button>
+            </div>
+            <div class="sheet__body">
+              <p class="dash__note" data-or-preview-meta></p>
+              <p class="dash__state" role="status" aria-live="polite" data-or-preview-state></p>
+              <p class="owner__subject" data-or-preview-subject></p>
+              <pre class="owner__pre" tabindex="0" data-or-preview-text></pre>
+              <div class="owner__send" data-or-send-area hidden>
+                <p class="owner__confirm" data-or-confirm hidden></p>
+                <div class="owner__save">
+                  <button class="btn btn--primary" type="button" data-or-send>Send to the customer</button>
+                  <button class="owner__link-button" type="button" data-or-cancel hidden>Cancel</button>
+                </div>
+                <p class="audit-form__status" role="status" aria-live="polite" data-or-send-state></p>
               </div>
-              <p class="audit-form__status" role="status" aria-live="polite" data-or-send-state></p>
             </div>
-          </div>
-        </dialog>
+          </dialog>
+        </div>
+        <p class="audit-form__fallback">The owner area needs JavaScript.</p>
+        <!-- The app's own quiet link row, as on the dashboard: the shared site footer below stays in the markup
+             (byte-identical on every page) but is not shown here when JavaScript runs. -->
+        <nav class="app-links" aria-label="Legal and contact">
+          <ul class="app-links__list">
+            <li><a href="/privacy">Privacy</a></li>
+            <li><a href="/terms">Terms</a></li>
+            <li><a href="/contact">Contact</a></li>
+          </ul>
+        </nav>
       </div>
-      <p class="audit-form__fallback">The owner area needs JavaScript.</p>
-
-      <!-- The account menu, put in the site header's place by js/app/account.js (mountOwnerMenu) once the owner is
-           signed in (the static shared header above stays as it is). -->
-      <template data-app-account-template>
-        <div class="account">
-          <button class="account__button" type="button" aria-expanded="false" aria-controls="account-menu" data-account-button>
-            <span class="visually-hidden">Account menu:</span>
-            <span class="account__avatar" aria-hidden="true" data-account-initial></span>
-            <span class="account__summary"><span class="account__email" data-account-short></span> <span class="account__plan" data-account-plan-short></span></span>
-            <span class="account__chevron" aria-hidden="true"></span>
-          </button>
-          <div class="account__menu" id="account-menu" hidden data-account-menu>
-            <div class="account__who">
-              <p class="account__label">Signed in as</p>
-              <p class="account__full-email" data-account-email></p>
-              <p class="account__plan-line"><span data-account-plan></span></p>
-            </div>
-            <ul class="account__items">
-              <li><button class="account__item" type="button" data-app-signout>Sign out</button></li>
-            </ul>
-          </div>
-        </div>
-      </template>
-      <template data-app-account-menu-item>
-        <div class="account-nav">
-          <p class="account-nav__who"><span class="account-nav__label">Signed in as</span> <span class="account-nav__email" data-account-email></span> <span class="account-nav__plan"><span data-account-plan></span></span></p>
-          <button class="account-nav__link" type="button" data-app-signout>Sign out</button>
-        </div>
-      </template>
     </div>
+
+    <!-- Phones: the four sections in a bar at the foot of the screen (js/app/shell.js); shown once signed in. -->
+    <nav class="tabbar tabbar--four" aria-label="Owner area, sections" data-shell-tabbar data-owner-tabbar hidden>
+      <ul class="tabbar__list">
+          <li><a class="tabbar__link" href="/owner" data-nav-section="accounts"><svg class="tabbar__icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8.5" r="3.5"/><path d="M3 19.5c.6-3.2 3-5 6-5s5.4 1.8 6 5"/><path d="M15.5 5.2a3.5 3.5 0 0 1 0 6.6M17.5 14.8c1.8.7 3 2.3 3.5 4.7"/></svg><span class="tabbar__label"><span>Accounts</span></span></a></li>
+          <li><a class="tabbar__link" href="/owner" data-nav-section="help"><svg class="tabbar__icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="3.5"/><path d="M6 6l3.5 3.5M14.5 14.5 18 18M18 6l-3.5 3.5M9.5 14.5 6 18"/></svg><span class="tabbar__label"><span>Help</span><span class="visually-hidden"> requests</span></span><span class="tabbar__count" data-owner-help-count hidden></span></a></li>
+          <li><a class="tabbar__link" href="/owner" data-nav-section="reports"><svg class="tabbar__icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 3.5h7l4 4v12a1 1 0 0 1-1 1h-10a1 1 0 0 1-1-1v-15a1 1 0 0 1 1-1z"/><path d="M13.5 3.5v4h4M8.5 12.5h7M8.5 16h5"/></svg><span class="tabbar__label"><span>Reports</span></span></a></li>
+          <li><a class="tabbar__link" href="/owner" data-nav-section="today"><svg class="tabbar__icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="5" width="17" height="15.5" rx="2"/><path d="M3.5 9.5h17M8 3v4M16 3v4M8 13.5h3v3H8z"/></svg><span class="tabbar__label"><span>Today</span></span></a></li>
+      </ul>
+    </nav>
+
+    <!-- The account menu, put in the site header's place by js/app/account.js (mountOwnerMenu) once the owner is
+         signed in (the static shared header above stays as it is). -->
+    <template data-app-account-template>
+      <div class="account">
+        <button class="account__button" type="button" aria-expanded="false" aria-controls="account-menu" data-account-button>
+          <span class="visually-hidden">Account menu:</span>
+          <span class="account__avatar" aria-hidden="true" data-account-initial></span>
+          <span class="account__summary"><span class="account__email" data-account-short></span> <span class="account__plan" data-account-plan-short></span></span>
+          <span class="account__chevron" aria-hidden="true"></span>
+        </button>
+        <div class="account__menu" id="account-menu" hidden data-account-menu>
+          <div class="account__who">
+            <p class="account__label">Signed in as</p>
+            <p class="account__full-email" data-account-email></p>
+            <p class="account__plan-line"><span data-account-plan></span></p>
+          </div>
+          <ul class="account__items">
+            <li><button class="account__item" type="button" data-app-signout>Sign out</button></li>
+          </ul>
+        </div>
+      </div>
+    </template>
+    <template data-app-account-menu-item>
+      <div class="account-nav">
+        <p class="account-nav__who"><span class="account-nav__label">Signed in as</span> <span class="account-nav__email" data-account-email></span> <span class="account-nav__plan"><span data-account-plan></span></span></p>
+        <button class="account-nav__link" type="button" data-app-signout>Sign out</button>
+      </div>
+    </template>
   </main>
 
   <!-- BEGIN shared:footer -->

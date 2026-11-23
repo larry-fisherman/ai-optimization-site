@@ -1228,6 +1228,42 @@ class Dashboard(unittest.TestCase):
         views = self.code_only(read('js/app/views.js'))
         self.assertIn('if (res.ok && res.data && res.data.ownerView === true) {', views)
         self.assertIn("$('[data-app-owner-view-email]').textContent = res.data.email;", views)
+        # Phase 11C (D23): the owner area on the dashboard's shell. Four sections, as static links in the sidebar and
+        # the phone tab bar, each to /owner (the section is held in memory, never in the address), with these labels;
+        # both hidden until the owner is signed in. The sign-in card is not part of the signed-in area, the page keeps
+        # one <h1>, "Help requests" carries the open count as text, and one account has its way back.
+        self.assertIn('<nav class="shell__nav nav" aria-label="Owner area" data-shell-nav data-owner-nav hidden>', page)
+        self.assertIn('<nav class="tabbar tabbar--four" aria-label="Owner area, sections" data-shell-tabbar data-owner-tabbar hidden>', page)
+        labels = {'accounts': 'Accounts', 'help': 'Help requests', 'reports': 'Reports', 'today': 'Today'}
+        for key, label in labels.items():
+            with self.subTest(section=key):
+                self.assertEqual(len(re.findall(r'<a class="nav__link" href="/owner" data-nav-section="%s">.*?<span class="nav__label">%s</span>' % (key, re.escape(label)), page)), 1)
+                self.assertEqual(len(re.findall(r'<a class="tabbar__link" href="/owner" data-nav-section="%s">' % key, page)), 1)
+                self.assertEqual(page.count('data-owner-view="%s"' % key), 1)
+        self.assertEqual(re.findall(r'data-nav-section="([a-z]+)"', page), list(labels) * 2)
+        self.assertEqual(page.count('data-owner-help-count hidden'), 2)
+        self.assertEqual(len(re.findall(r'<h1[\s>]', page)), 1)
+        area = re.search(r'<div class="owner" data-owner-area hidden>.*?\n        </div>\n', page, re.S).group(0)
+        self.assertNotIn('data-owner-signin', area)
+        self.assertNotIn('data-owner-form', area)
+        self.assertIn('<a class="owner__back" href="/owner" data-owner-back><span aria-hidden="true">←</span> Back to accounts</a>', page)
+        self.assertNotIn('role="tablist"', page)
+        owner = self.code_only(read('js/app/owner.js'))
+        self.assertIn("import { initShell } from './shell.js';", owner)
+        self.assertIn("export const OWNER_SECTIONS = Object.freeze(['accounts', 'help', 'reports', 'today']);", owner)
+        self.assertNotIn('tabIndexFor', owner)
+        for name, src in self.app_sources():
+            if os.path.basename(name).startswith('owner'):
+                with self.subTest(file=name, check='no address reads'):
+                    for word in ('location.search', 'URLSearchParams', 'pushState', 'popstate'):
+                        self.assertNotIn(word, self.code_only(src))
+        help_code = self.code_only(read('js/app/owner-help.js'))
+        self.assertIn("api('/api/owner/help', { stayOn401: true })", help_code)
+        self.assertIn("api('/api/owner/help/resolve', { method: 'POST', body: { id: r.id }, stayOn401: true })", help_code)
+        # the same quiet link row as the dashboard; the shared footer stays in the markup but is not shown with JS
+        links = re.search(r'<nav class="app-links" aria-label="Legal and contact">(.*?)</nav>', page, re.S).group(1)
+        self.assertEqual(re.findall(r'href="([^"]+)"', links), ['/privacy', '/terms', '/contact'])
+        self.assertIn('.js body:has(main[data-app="owner"]) .site-footer { display: none; }', read('css/dashboard.css'))
 
 
 class Research(unittest.TestCase):

@@ -268,6 +268,18 @@ export function apiAnswer(state, pathname, q, ctx = {}, method = 'GET', body = n
 // `toolStyles` ({ name: css }) are served at /__tool/<name>, so a tool can add a stylesheet to the page with a
 // same-origin <link> (addToolStyle) instead of an inline style the page's CSP would rightly refuse.
 export async function openApp(browser, { state = 'growth', section = 'overview', width = 1440, height = 900, query = '', reducedMotion = true, toolStyles = {} } = {}) {
+  const qs = new URLSearchParams(query);
+  if (section !== 'overview') qs.set('section', section);
+  const s = qs.toString();
+  const page = await servePage(browser, { path: `/dashboard${s ? '?' + s : ''}`, width, height, reducedMotion, toolStyles,
+    answer: (pathname, q, ctx, method, body) => apiAnswer(state, pathname, q, ctx, method, body) });
+  await settle(page, state);
+  return page;
+}
+
+// A page of this repository served with the real CSP, its /api/* requests answered by `answer(pathname, query, ctx,
+// method, body)` ([status, body] or [status, body, delay], or null to leave the request pending).
+async function servePage(browser, { path: start, width, height, reducedMotion = true, toolStyles = {}, answer }) {
   const page = await browser.newPage();
   await page.setViewport({ width, height, deviceScaleFactor: 1, isMobile: width < 500, hasTouch: width < 500 });
   if (reducedMotion) await page.emulateMediaFeatures([{ name: 'prefers-reduced-motion', value: 'reduce' }]);
@@ -279,11 +291,13 @@ export async function openApp(browser, { state = 'growth', section = 'overview',
   page.fixture = ctx;
   page.on('request', req => {
     const url = new URL(req.url());
+    // the owner sign-in's Turnstile script (no network here): an empty script, so the page loads as it would
+    if (url.origin === 'https://challenges.cloudflare.com') return req.respond({ status: 200, contentType: 'text/javascript', body: '' });
     if (url.origin !== ORIGIN) return req.abort();
     if (url.pathname.startsWith('/api/')) {
       let body = null;
       try { body = req.postData() ? JSON.parse(req.postData()) : null; } catch { body = null; }
-      const a = apiAnswer(state, url.pathname, url.searchParams, ctx, req.method(), body);
+      const a = answer(url.pathname, url.searchParams, ctx, req.method(), body);
       if (!a) return; // left pending: the loading state
       const send = () => req.respond({ status: a[0], contentType: 'application/json', headers: { 'Cache-Control': 'no-store' }, body: JSON.stringify(a[1]) }).catch(() => {});
       return a[2] ? void setTimeout(send, a[2]) : send();
@@ -298,12 +312,8 @@ export async function openApp(browser, { state = 'growth', section = 'overview',
     if (!full.startsWith(ROOT + path.sep) || !fs.existsSync(full)) return req.respond({ status: 404, contentType: 'text/plain', body: 'not found' });
     req.respond({ status: 200, contentType: TYPES[path.extname(full)] || 'application/octet-stream', headers: { 'Content-Security-Policy': CSP }, body: fs.readFileSync(full) });
   });
-  const qs = new URLSearchParams(query);
-  if (section !== 'overview') qs.set('section', section);
-  const s = qs.toString();
-  await page.goto(`${ORIGIN}/dashboard${s ? '?' + s : ''}`, { waitUntil: 'load' });
+  await page.goto(`${ORIGIN}${start}`, { waitUntil: 'load' });
   await page.evaluate(() => document.fonts.ready);
-  await settle(page, state);
   return page;
 }
 
@@ -331,4 +341,194 @@ export async function addToolStyle(page, name) {
     document.head.append(l);
   }), '/__tool/' + name);
   return () => handle.evaluate(l => l.remove());
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The owner area (Phase 11C): /owner with /api/owner/* answered from fixtures, as worker/lib/owner.js answers.
+// OWNER_STATES: signin (signed out: the sign-in form), signing (opened from an emailed link: the verify request never
+// answers, so "Signing you in…" stays), signed (the owner signed in, six accounts, two open help requests, four
+// reports), empty (signed in, nothing yet), loading (signed in; every other request never answers), error (signed
+// in; the accounts, help requests, reports and the day's figures fail), viewas (as signed, and "View as customer"
+// answers that this browser's own customer sign-in was replaced, so the page stays and says so).
+export const OWNER_STATES = ['signin', 'signing', 'signed', 'empty', 'loading', 'error', 'viewas'];
+const OWNER = { email: 'owner@legible.example' };
+const NOW = Date.now();
+const isoAgo = (days, hour = 6, min = 0) => { const d = new Date(NOW - days * DAY); d.setUTCHours(hour, min, 0, 0); return d.toISOString(); };
+const MONTH = new Date(NOW).toISOString().slice(0, 7);
+const prevMonth = (n) => { const d = new Date(Date.UTC(new Date(NOW).getUTCFullYear(), new Date(NOW).getUTCMonth() - n, 1)); return d.toISOString().slice(0, 7); };
+const OWNER_ACCOUNTS = [
+  { id: 6, email: 'hello@northfield-dental.example', customerId: 'cus_example6', tier: 'starter', status: 'active', setup: false, setupAt: null, setupBy: null, brands: 0, promptsUsed: 0, promptsAllowed: 50, lastCheckAt: null, spendUsd: 0.0003, latestReport: null, helpOpen: 1 },
+  { id: 5, email: 'team@harbourview-lettings.example', customerId: 'cus_example5', tier: 'pro', status: 'active', setup: true, setupAt: isoAgo(12, 10, 4), setupBy: 'customer', brands: 3, promptsUsed: 212, promptsAllowed: 300, lastCheckAt: isoAgo(0, 6, 41), spendUsd: 96.4, latestReport: { month: prevMonth(1), status: 'draft' }, helpOpen: 1 },
+  { id: 4, email: 'office@millbrook-solicitors.example', customerId: 'cus_example4', tier: 'growth', status: 'past_due', setup: true, setupAt: isoAgo(40, 9, 30), setupBy: 'owner', brands: 1, promptsUsed: 64, promptsAllowed: 125, lastCheckAt: isoAgo(0, 6, 22), spendUsd: 31.75, latestReport: { month: prevMonth(1), status: 'failed' }, helpOpen: 0 },
+  { id: 3, email: 'jordan.lee@sampleledger.example', customerId: 'cus_example3', tier: 'growth', status: 'active', setup: true, setupAt: isoAgo(30, 10, 0), setupBy: 'customer', brands: 2, promptsUsed: 6, promptsAllowed: 125, lastCheckAt: isoAgo(0, 6, 12), spendUsd: 12.3, latestReport: { month: prevMonth(1), status: 'draft' }, helpOpen: 0 },
+  { id: 2, email: 'marketing@brightside-cafe.example', customerId: 'cus_example2', tier: 'starter', status: 'canceled', setup: true, setupAt: isoAgo(90, 14, 0), setupBy: 'token', brands: 1, promptsUsed: 18, promptsAllowed: 50, lastCheckAt: isoAgo(21, 6, 8), spendUsd: 0, latestReport: { month: prevMonth(1), status: 'sent' }, helpOpen: 0 },
+  { id: 1, email: 'ops@averyveryverylongbusinessname-and-partners.example', customerId: null, tier: 'enterprise', status: 'active', setup: true, setupAt: isoAgo(120, 8, 0), setupBy: 'token', brands: 2, promptsUsed: 6, promptsAllowed: 6, lastCheckAt: isoAgo(0, 6, 3), spendUsd: 148.02, latestReport: { month: prevMonth(1), status: 'sent' }, helpOpen: 0 },
+];
+const OWNER_HELP = [
+  { id: 12, accountId: 6, email: 'hello@northfield-dental.example', topic: 'setup', message: 'We are not sure which questions to pick for a dental practice. Could someone take a look before our checks start?', createdAt: isoAgo(0, 9, 12) },
+  { id: 11, accountId: 5, email: 'team@harbourview-lettings.example', topic: 'website', message: 'Our lettings brand moved to harbourviewhomes.example last week.\nPlease change the website and keep our history if you can.', createdAt: isoAgo(1, 16, 45) },
+];
+const OWNER_REPORTS = [
+  { id: 31, month: prevMonth(1), status: 'draft', error: null, brand: { id: 51, name: 'Harbourview Lettings' }, account: { id: 5, email: 'team@harbourview-lettings.example' }, createdAt: isoAgo(20, 7, 0), sentAt: null },
+  { id: 30, month: prevMonth(1), status: 'draft', error: null, brand: { id: 1, name: 'Sample Ledger Co.' }, account: { id: 3, email: 'jordan.lee@sampleledger.example' }, createdAt: isoAgo(20, 7, 0), sentAt: null },
+  { id: 29, month: prevMonth(1), status: 'failed', error: 'no_data', brand: { id: 41, name: 'Millbrook Solicitors' }, account: { id: 4, email: 'office@millbrook-solicitors.example' }, createdAt: isoAgo(20, 7, 0), sentAt: null },
+  { id: 28, month: prevMonth(1), status: 'sent', error: null, brand: { id: 21, name: 'Brightside Café' }, account: { id: 2, email: 'marketing@brightside-cafe.example' }, createdAt: isoAgo(20, 7, 0), sentAt: isoAgo(19, 9, 30) },
+  { id: 22, month: prevMonth(2), status: 'sent', error: null, brand: { id: 1, name: 'Sample Ledger Co.' }, account: { id: 3, email: 'jordan.lee@sampleledger.example' }, createdAt: isoAgo(50, 7, 0), sentAt: isoAgo(49, 10, 5) },
+];
+const REPORT_TEXT = brand => `Your monthly AI visibility summary
+${brand}, ${prevMonth(1)}
+
+At a glance
+With live web search: named in 14 of 32 checks.
+From built-in knowledge: named in 9 of 64 checks.
+Your site cited as a source in 6 of 32 search answers.
+
+By AI assistant
+Claude: with live web search, named in 5 of 8; from built-in knowledge, named in 3 of 16.
+ChatGPT (via API): with live web search, named in 3 of 8; from built-in knowledge, named in 2 of 16.
+
+Site readability findings
+- The services page lists bookkeeping and payroll in an image only, so assistants cannot read them.
+
+Prioritised recommendations
+1. Add the service list to the services page as text.
+2. Match the opening hours on every page and listing.
+
+See every result in your dashboard: https://legible.example/dashboard`;
+
+function ownerAccount(id) {
+  const a = OWNER_ACCOUNTS.find(x => x.id === id);
+  if (!a) return [404, { ok: false, error: 'account_not_found' }];
+  const [prompts, brandsAllowed] = LIMITS[a.tier];
+  const brands = a.id === 6 ? [] : BRANDS.slice(0, a.tier === 'starter' ? 1 : 2).map(b => ({
+    id: b.id, name: b.name, domain: b.domain, aliases: b.id === 1 ? ['Sample Ledger'] : [], category: b.id === 1 ? 'bookkeeper' : 'payroll bureau', location: 'Anytown',
+    prompts: b.prompts.map(p => ({ ...p })), competitors: b.competitors.map((name, i) => ({ id: b.id * 10 + i, name, aliases: i === 0 ? ['Northside'] : [] })),
+  }));
+  const engines = PLAN[a.tier];
+  const rows = [];
+  for (const e of engines) {
+    rows.push({ engine: e, mode: 'search', status: 'ok', n: e === 'gemini' ? 8 : 10 }, { engine: e, mode: 'plain', status: 'ok', n: 25 });
+    if (e === 'gemini') rows.push({ engine: e, mode: 'search', status: 'failed', n: 2 });
+    if (a.status === 'past_due' && e === 'openai') rows.push({ engine: e, mode: 'plain', status: 'skipped', n: 5 });
+  }
+  const help = a.id === 5
+    ? [{ ...OWNER_HELP[1], resolvedAt: null, resolvedBy: null }, { id: 7, topic: 'questions', message: 'Can we add questions about short lets?', createdAt: isoAgo(20, 11, 0), resolvedAt: isoAgo(19, 15, 0), resolvedBy: 1 }]
+    : a.id === 6 ? [{ ...OWNER_HELP[0], resolvedAt: null, resolvedBy: null }] : [];
+  return [200, {
+    ok: true,
+    account: { id: a.id, email: a.email, tier: a.tier, status: a.status, customerId: a.customerId, limits: { prompts, brands: brandsAllowed, competitors: 10 }, limitsOverride: a.tier === 'enterprise' ? { prompts: 6, brands: 2 } : null,
+      engines, promptsUsed: brands.reduce((n, b) => n + b.prompts.length, 0), setupAt: a.setupAt ? Date.parse(a.setupAt) : null, inactiveSince: a.status === 'canceled' ? Date.parse(isoAgo(21)) : null,
+      spendUsd: a.spendUsd, lastCheckAt: a.lastCheckAt, setupBy: a.setupBy },
+    brands,
+    checks: { from: isoAgo(6).slice(0, 10), to: isoAgo(0).slice(0, 10), rows },
+    reports: OWNER_REPORTS.filter(r => r.account.id === a.id).map(({ account, ...r }) => r),
+    help,
+    engineLabels: Object.values(ENGINES).map(e => ({ id: e.id, label: e.label })),
+  }];
+}
+
+function ownerToday(q) {
+  const day = q.get('day') || isoAgo(0).slice(0, 10);
+  return [200, { ok: true, day, subject: `Legible daily checks: ${day}`, checks: 412, lines: [
+    `Daily checks for ${day} (UTC)`,
+    'Checks: 412 (ok 404, failed 6, skipped 2)',
+    'Stored versus planned at the current setup: 412 of 420 (8 missing)',
+    'Claude: 103 ok, 1 failed, 0 skipped, spend $0.84',
+    'ChatGPT (via API): 102 ok, 2 failed, 1 skipped, spend $1.12',
+    'Perplexity: 100 ok, 0 failed, 1 skipped, spend $2.05',
+    'Gemini: 99 ok, 3 failed, 0 skipped, spend $0.61',
+    'Dead letter (ran out of deliveries): 0',
+    'Skipped by a cost cap: 0',
+    'Skipped, engine not configured: 0',
+    'Spend: $4.62 (estimated from token counts; DAILY_SPEND_CAP_USD is $40.00)',
+    'Other names found by AI: 380 checks; by the rule: 24 checks. Name-cleaning spend: $0.09 (part of the spend above)',
+    'Web search checks: 140 (ok 137); citations: 611; checks citing the brand\'s own site: 38',
+    'Web search spend: Perplexity $1.20, Claude $0.30 (part of the spend above)',
+    'Rows in checks: 18,204',
+    'Database size: 41.2 MB (D1 Free allows 500 MB per database)',
+    'Estimated queue operations: 1,281 (3 x 427 messages: 412 checks, 9 fan-out pages, 6 retries). This is an estimate; the exact figure is in the Cloudflare dashboard under Queues.',
+  ] }];
+}
+
+// The answer for one owner API request in `state` (as apiAnswer for the dashboard). `ctx` remembers resolved help
+// requests and sent reports, so the lists catch up as they would.
+export function ownerAnswer(state, pathname, q, ctx = {}, method = 'GET', body = null) {
+  ctx.resolved = ctx.resolved || new Set();
+  ctx.sent = ctx.sent || new Set();
+  if (pathname === '/api/owner/me') return state === 'signin' ? [401, { ok: false, error: 'unauthorized' }] : state === 'signing' ? [401, { ok: false, error: 'unauthorized' }] : [200, OWNER];
+  if (pathname === '/api/owner/auth/verify') return null; // "Signing you in…" stays
+  if (pathname === '/api/owner/auth/request') return [200, { ok: true }, 300];
+  if (pathname === '/api/owner/auth/logout') return [200, { ok: true }];
+  if (state === 'loading') return null;
+  const failing = state === 'error' && ['/api/owner/accounts', '/api/owner/help', '/api/owner/reports', '/api/owner/today'].includes(pathname);
+  if (failing) return [500, { ok: false, error: 'server_error' }];
+  const empty = state === 'empty';
+  if (pathname === '/api/owner/accounts') {
+    const accounts = empty ? [] : OWNER_ACCOUNTS.map(a => ({ ...a, helpOpen: OWNER_HELP.filter(h => h.accountId === a.id && !ctx.resolved.has(h.id)).length }));
+    return [200, { ok: true, month: MONTH, accounts, truncated: false }];
+  }
+  if (pathname === '/api/owner/help') return [200, { ok: true, requests: empty ? [] : OWNER_HELP.filter(h => !ctx.resolved.has(h.id)), truncated: false }];
+  if (pathname === '/api/owner/help/resolve') {
+    if (ctx.resolved.has(body && body.id)) return [404, { ok: false, error: 'help_not_found' }];
+    ctx.resolved.add(body && body.id);
+    return [200, { ok: true, id: body && body.id }, 250];
+  }
+  if (pathname === '/api/owner/account') return ownerAccount(Number(q.get('id')));
+  if (pathname === '/api/owner/view-as') return state === 'viewas' ? [200, { ok: true, accountId: body.accountId, expiresInSeconds: 3600, replacedOwnCustomerSession: true }, 300] : [200, { ok: true, accountId: body.accountId, expiresInSeconds: 3600 }, 300];
+  if (pathname === '/api/owner/notes') {
+    if (method === 'POST') return [200, { ok: true, month: body.month }, 300];
+    const has = q.get('brandId') === '1' && q.get('month') === MONTH;
+    return [200, { ok: true, brand: { id: Number(q.get('brandId')), name: 'Sample Ledger Co.', accountId: 3 }, month: q.get('month'),
+      readability: has ? ['The services page lists bookkeeping and payroll in an image only, so assistants cannot read them.'] : [],
+      recommendations: has ? ['Add the service list to the services page as text.', 'Match the opening hours on every page and listing.'] : [],
+      descriptions: has ? [{ engine: 'anthropic', status: 'outdated', text: 'Says the firm is based on Mill Street; it moved to Station Road in 2025.' }] : [] }];
+  }
+  if (pathname === '/api/owner/account/setup') return [200, { ok: true, account: { promptsUsed: 6 }, brands: [] }, 300];
+  if (pathname === '/api/owner/brand/domain' || pathname === '/api/owner/brand/name') return [200, { ok: true, brand: { id: body.brandId, accountId: 3, name: body.name || 'Sample Ledger Co.', domain: body.domain || 'sampleledger.example' } }, 300];
+  if (pathname === '/api/owner/reports') {
+    const m = q.get('month');
+    const list = empty ? [] : OWNER_REPORTS.filter(r => !m || r.month === m).map(r => (ctx.sent.has(r.id) ? { ...r, status: 'sent', sentAt: new Date(NOW).toISOString() } : r));
+    return [200, { ok: true, month: m || null, reports: list }];
+  }
+  if (pathname === '/api/owner/report') {
+    const r = OWNER_REPORTS.find(x => x.id === Number(q.get('id')));
+    if (!r) return [404, { ok: false, error: 'report_not_found' }];
+    if (r.status === 'failed') return [409, { ok: false, error: 'report_failed', id: r.id, reason: r.error }];
+    const sent = r.status === 'sent' || ctx.sent.has(r.id);
+    return [200, { ok: true, id: r.id, month: r.month, status: sent ? 'sent' : r.status, brand: r.brand, to: r.account.email, sentAt: sent ? (r.sentAt || new Date(NOW).toISOString()) : null,
+      subject: `Your AI visibility summary for ${r.brand.name}, ${r.month}`, text: REPORT_TEXT(r.brand.name), html: '<p>(not shown)</p>' }, 200];
+  }
+  if (pathname === '/api/owner/report/send') {
+    const r = OWNER_REPORTS.find(x => x.id === body.id);
+    ctx.sent.add(body.id);
+    return [200, { ok: true, id: r.id, month: r.month, brand: r.brand, to: r.account.email, subject: 'Your AI visibility summary', sentAt: new Date(NOW).toISOString() }, 400];
+  }
+  if (pathname === '/api/owner/today') return ownerToday(q);
+  return [404, { ok: false, error: 'not_found' }];
+}
+
+// The owner area in `state` at `width` x `height`, settled: the sign-in form, "Signing you in…", or the Accounts
+// section drawn. `toolStyles` as openApp's.
+export async function openOwner(browser, { state = 'signed', width = 1440, height = 900, reducedMotion = true, toolStyles = {} } = {}) {
+  const page = await servePage(browser, { path: state === 'signing' ? '/owner#t=example-token-not-real' : '/owner', width, height, reducedMotion, toolStyles,
+    answer: (pathname, q, ctx, method, body) => ownerAnswer(state, pathname, q, ctx, method, body) });
+  await settleOwner(page, state);
+  return page;
+}
+
+// Wait until the owner page has drawn what it is waiting for: no "Loading…" left in the shown section (or the
+// sign-in form, or "Signing you in…").
+export async function settleOwner(page, state) {
+  if (state === 'loading' || state === 'signing') { await new Promise(r => setTimeout(r, 400)); return; }
+  await page.waitForFunction(() => {
+    const signin = document.querySelector('[data-owner-signin]');
+    if (signin && !signin.hidden) return true;
+    const area = document.querySelector('[data-owner-area]');
+    if (!area || area.hidden) return false;
+    const view = document.querySelector('[data-owner-view]:not([hidden])');
+    const dialog = document.querySelector('dialog[open]');
+    const scope = [view, dialog].filter(Boolean);
+    return scope.length > 0 && !scope.some(s => [...s.querySelectorAll('[role="status"]')].some(e => /Loading|Opening|Marking|Sending|Changing|Renaming|Saving/.test(e.textContent)));
+  }, { timeout: 10000 }).catch(() => {});
+  await new Promise(r => setTimeout(r, 250));
 }

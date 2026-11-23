@@ -435,15 +435,17 @@ html:has(.sheet[open]) { overflow: hidden; }
 
 
 /* ==========================================================================
-   The owner area (owner.html, Phase 10D): the dashboard's frame, cards, tabs,
+   The owner area (owner.html, Phase 10D): the dashboard's frame, cards,
    tables and sheet, plus an admin table, a setup form and a report preview.
-   Tokens only, as above.
+   Since Phase 11C it sits on the dashboard's app shell and light theme (the
+   11B rules below cover both pages); its own parts here use the same
+   surfaces. Tokens only, as above.
    ========================================================================== */
 /* sign-in: the customer sign-in form's look */
 [data-app="owner"] .audit-form__field label { font-size: var(--fs-small); color: var(--fg); }
 [data-app="owner"] .audit-form__field input {
-  width: 100%; min-height: 3rem; padding: .7rem .9rem; color: var(--fg); font: inherit;
-  background: var(--night); border: 1px solid var(--field-line); border-radius: 10px;
+  width: 100%; min-height: 3rem; padding: .7rem .9rem; color: var(--app-fg); font: inherit;
+  background: var(--app-surface); border: 1px solid var(--app-border); border-radius: 10px;
 }
 [data-app="owner"] .audit-form__field input:hover { border-color: var(--fg-soft); }
 [data-app="owner"] .audit-form__field input:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-color: var(--focus); }
@@ -475,13 +477,14 @@ html:not(.js) [data-app="owner"] :is(.owner-signin, .owner) { display: none; }
 .owner__filter { min-width: min(100%, 18rem); }
 .owner__filter input, .owner__field input, .owner__field select, .owner__field textarea {
   width: 100%; max-width: 100%; min-height: 2.75rem; padding: .5rem .75rem; color: var(--fg); font: inherit; font-size: var(--fs-small);
-  background: var(--night); border: 1px solid var(--field-line); border-radius: var(--radius-s);
+  background: var(--app-surface); border: 1px solid var(--app-border); border-radius: 10px;
 }
+.owner__filter input::placeholder, .owner__field :is(input, textarea)::placeholder { color: var(--app-fg-muted); opacity: 1; }
 .owner__field textarea { min-height: 6.5rem; resize: vertical; line-height: 1.5; }
 .owner__field select { padding-right: 2rem; cursor: pointer; }
 .owner__filter input:hover, .owner__field :is(input, select, textarea):hover { border-color: var(--fg-soft); }
 .owner__filter input:focus-visible, .owner__field :is(input, select, textarea):focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-color: var(--focus); }
-.owner__field :is(input, select, textarea):disabled { opacity: .55; cursor: not-allowed; }
+.owner__field :is(input, select, textarea):disabled { color: var(--app-fg-muted); background: var(--app-surface-muted); cursor: not-allowed; }
 .owner__field { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-3xs); align-content: start; min-width: 0; }
 .owner__field > label { color: var(--fg-soft); font-size: var(--fs-small); }
 .owner__fields { display: grid; gap: var(--space-s); grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); }
@@ -512,7 +515,7 @@ th.dash__num .owner__sort { margin-left: auto; }
 .owner__table tbody th { min-width: 14rem; font-weight: 400; }
 .owner__status { display: inline-flex; align-items: center; gap: .4rem; white-space: nowrap; }
 .owner__status::before { content: ""; width: .5rem; height: .5rem; border-radius: 50%; border: 1px solid var(--fg-soft); }
-.owner__status--on::before { background: var(--blue); border-color: var(--blue); }
+.owner__status--on::before { background: var(--app-status-ok); border-color: var(--app-status-ok); }
 .owner__report-status { white-space: nowrap; }
 .owner__report-status--draft, .owner__report-status--sending { color: var(--accent-text); }
 .owner__report-status--failed { color: var(--accent-text); font-weight: 500; }
@@ -549,7 +552,7 @@ th.dash__num .owner__sort { margin-left: auto; }
 .owner__brands { display: grid; gap: var(--space-s); }
 .owner__brand {
   display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-s); min-width: 0;
-  padding: var(--space-s); border: 1px solid var(--line); border-radius: var(--radius-s); background: var(--bg);
+  padding: var(--space-s); border: 1px solid var(--app-border); border-radius: 12px; background: var(--app-surface-muted);
 }
 .owner__brand > * { min-width: 0; }
 .owner__brand-title { padding: 0 .35rem; color: var(--fg); font-size: var(--fs-small); font-weight: 500; }
@@ -560,14 +563,14 @@ th.dash__num .owner__sort { margin-left: auto; }
 .owner__row { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2xs); align-items: end; counter-increment: owner-row; }
 .owner__row::before { content: counter(owner-row); align-self: center; color: var(--fg-soft); font-family: var(--font-mono); font-size: var(--fs-mono); }
 @media (min-width: 45em) {
-  .owner__row--prompt { grid-template-columns: 1.5rem minmax(9.5rem, 13rem) minmax(0, 1fr) auto; }
+  .owner__row--prompt { grid-template-columns: 1.5rem minmax(12rem, 15.5rem) minmax(0, 1fr) auto; }
   .owner__row--competitor { grid-template-columns: 1.5rem minmax(0, 1fr) minmax(0, 1fr) auto; }
 }
 @media (max-width: 44.99em) { .owner__row::before { display: none; } }
 .owner__remove--brand { justify-self: start; }
 .owner__row-actions { display: flex; flex-wrap: wrap; gap: var(--space-2xs); }
 .owner__brand > .owner__add { justify-self: start; }
-.owner__problems { padding: var(--space-s); border: 1px solid var(--accent-text); border-radius: var(--radius-s); background: var(--bg); }
+.owner__problems { padding: var(--space-s) var(--space-m); border: 1px solid var(--app-border); border-left: 4px solid var(--app-status-bad); border-radius: 12px; background: var(--app-surface); }
 .owner__problems[hidden] { display: none; }
 .owner__problems-title { margin-bottom: var(--space-3xs); color: var(--fg); font-size: var(--fs-small); font-weight: 500; }
 .owner__check { display: flex; align-items: center; gap: var(--space-2xs); color: var(--fg); font-size: var(--fs-small); }
@@ -577,7 +580,7 @@ th.dash__num .owner__sort { margin-left: auto; }
 .owner__save .button { cursor: pointer; }
 .owner__save .button:disabled { opacity: .6; cursor: progress; }
 .owner__save .audit-form__status { flex: 1 1 14rem; }
-.owner__fieldset { display: grid; gap: var(--space-2xs); min-width: 0; padding: var(--space-s); border: 1px solid var(--line); border-radius: var(--radius-s); }
+.owner__fieldset { display: grid; gap: var(--space-2xs); min-width: 0; padding: var(--space-s); border: 1px solid var(--app-border); border-radius: 12px; }
 .owner__fieldset legend { padding: 0 .35rem; color: var(--fg-soft); font-size: var(--fs-small); }
 .owner__reviews { display: grid; gap: var(--space-xs); }
 .owner__review { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2xs); align-items: end; }
@@ -599,13 +602,13 @@ th.dash__num .owner__sort { margin-left: auto; }
 .owner__pre {
   max-height: 60vh; overflow: auto; padding: var(--space-s); margin: 0;
   color: var(--fg); font-family: var(--font-mono); font-size: var(--fs-mono-l); line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere;
-  background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius-s);
+  background: var(--app-surface-muted); border: 1px solid var(--app-border); border-radius: 12px;
 }
 .owner__pre:empty { display: none; }
 .owner__pre:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .owner__send { display: grid; gap: var(--space-xs); padding-top: var(--space-s); border-top: 1px solid var(--line); }
 .owner__send[hidden] { display: none; }
-.owner__confirm { padding: var(--space-xs) var(--space-s); border-left: 3px solid var(--blue); background: var(--bg); color: var(--fg); font-size: var(--fs-small); }
+.owner__confirm { padding: var(--space-xs) var(--space-s); border-left: 4px solid var(--app-accent-fill); border-radius: 0 10px 10px 0; background: var(--app-accent-tint); color: var(--app-fg); font-size: var(--fs-small); }
 
 /* the day's figures */
 .owner__digest { display: grid; border-top: 1px solid var(--line); }
@@ -627,8 +630,8 @@ th.dash__num .owner__sort { margin-left: auto; }
 /* ==========================================================================
    The dashboard as an app shell (Phase 11B, D20 to D22): the light app
    theme, the sidebar, rail and phone tab bar, the section views, figure
-   cards, tables and chart. Scoped to the dashboard: the owner area keeps the
-   rules above until it moves to the shell (11C). Colours are the --app-*
+   cards, tables and chart. Shared by the owner area since Phase 11C (each
+   rule scoped to both pages with :is()). Colours are the --app-*
    tokens of css/tokens.css; their measured contrast is in its header.
    Type: four sizes only: 13px (--fs-mono-l: labels, notes, table heads),
    15px (--fs-small: body), 18px (1.125rem: card titles) and 28px
@@ -637,7 +640,7 @@ th.dash__num .owner__sort { margin-left: auto; }
 
 /* the site's semantic tokens, re-pointed at the light theme on this page only, so the shared header, footer, skip
    link and the shared app classes above follow it */
-html:has(main[data-app="dashboard"]) {
+html:has(main:is([data-app="dashboard"], [data-app="owner"])) {
   --bg: var(--app-canvas);
   --surface: var(--app-surface);
   --fg: var(--app-fg);
@@ -652,37 +655,37 @@ html:has(main[data-app="dashboard"]) {
 }
 /* stronger boundaries and text when the system asks for more contrast */
 @media (prefers-contrast: more) {
-  html:has(main[data-app="dashboard"]) {
+  html:has(main:is([data-app="dashboard"], [data-app="owner"])) {
     --app-border: var(--slate);
     --app-divider: var(--steel);
     --app-fg-muted: var(--charcoal);
     --app-nav-fg-muted: var(--charcoal);
   }
 }
-html:has(main[data-app="dashboard"]) body::before { display: none; }
-[data-app="dashboard"] [hidden] { display: none; }
-html:not(.js) [data-app="dashboard"] :is(.shell__nav, .tabbar, .app__head) { display: none; }
+html:has(main:is([data-app="dashboard"], [data-app="owner"])) body::before { display: none; }
+:is([data-app="dashboard"], [data-app="owner"]) [hidden] { display: none; }
+html:not(.js) :is([data-app="dashboard"], [data-app="owner"]) :is(.shell__nav, .tabbar, .app__head) { display: none; }
 
 /* ---------- the site header as the app's top bar: white, a hairline under it, the wordmark and the account menu;
    the marketing links are not shown here (the markup is the shared header, unchanged) ---------- */
-body:has(main[data-app="dashboard"]) .site-header { background: var(--app-surface); border-bottom: 1px solid var(--app-divider); }
-body:has(main[data-app="dashboard"]) .site-header > .wrap { max-width: none; padding-inline: var(--space-m); }
-.js body:has(main[data-app="dashboard"]) .site-nav { display: none; }
-body:has(main[data-app="dashboard"]) .account { display: block; }
-body:has(main[data-app="dashboard"]) .account__button {
+body:has(main:is([data-app="dashboard"], [data-app="owner"])) .site-header { background: var(--app-surface); border-bottom: 1px solid var(--app-divider); }
+body:has(main:is([data-app="dashboard"], [data-app="owner"])) .site-header > .wrap { max-width: none; padding-inline: var(--space-m); }
+.js body:has(main:is([data-app="dashboard"], [data-app="owner"])) .site-nav { display: none; }
+body:has(main:is([data-app="dashboard"], [data-app="owner"])) .account { display: block; }
+body:has(main:is([data-app="dashboard"], [data-app="owner"])) .account__button {
   min-height: 2.75rem; background: var(--app-surface); border-color: var(--app-border);
 }
-body:has(main[data-app="dashboard"]) .account__button:hover,
-body:has(main[data-app="dashboard"]) .account__button[aria-expanded="true"] { border-color: var(--app-fg-muted); background: var(--app-surface-muted); }
-body:has(main[data-app="dashboard"]) .account__avatar { background: var(--app-accent-fill); color: var(--app-on-accent); }
+body:has(main:is([data-app="dashboard"], [data-app="owner"])) .account__button:hover,
+body:has(main:is([data-app="dashboard"], [data-app="owner"])) .account__button[aria-expanded="true"] { border-color: var(--app-fg-muted); background: var(--app-surface-muted); }
+body:has(main:is([data-app="dashboard"], [data-app="owner"])) .account__avatar { background: var(--app-accent-fill); color: var(--app-on-accent); }
 /* a menu over the page: its border must stand out from whatever is under it and its shadow, so it is slate (7.6:1) */
-body:has(main[data-app="dashboard"]) .account__menu { border-color: var(--app-fg-muted); box-shadow: var(--app-shadow-pop); }
-body:has(main[data-app="dashboard"]) .account__item:hover { background: var(--app-surface-muted); }
-@media (max-width: 29.99em) { body:has(main[data-app="dashboard"]) .site-header .wordmark { font-size: 1.25rem; } }
+body:has(main:is([data-app="dashboard"], [data-app="owner"])) .account__menu { border-color: var(--app-fg-muted); box-shadow: var(--app-shadow-pop); }
+body:has(main:is([data-app="dashboard"], [data-app="owner"])) .account__item:hover { background: var(--app-surface-muted); }
+@media (max-width: 29.99em) { body:has(main:is([data-app="dashboard"], [data-app="owner"])) .site-header .wordmark { font-size: 1.25rem; } }
 
 /* ---------- the shell: sidebar (labels) from 67.5em, an icon rail from 45em, a bottom tab bar below ---------- */
-main[data-app="dashboard"] { background: var(--app-canvas); font-size: var(--fs-small); line-height: 1.55; }
-main[data-app="dashboard"]:focus-visible { outline-offset: -3px; }
+main:is([data-app="dashboard"], [data-app="owner"]) { background: var(--app-canvas); font-size: var(--fs-small); line-height: 1.55; }
+main:is([data-app="dashboard"], [data-app="owner"]):focus-visible { outline-offset: -3px; }
 .shell { display: grid; grid-template-columns: minmax(0, 1fr); }
 .shell > * { min-width: 0; }
 .shell__nav { display: none; }
@@ -759,11 +762,11 @@ main[data-app="dashboard"]:focus-visible { outline-offset: -3px; }
 /* phones: the main sections in a bar at the foot of the screen, "More" for every section in a drawer */
 .tabbar { display: none; }
 @media (max-width: 44.99em) {
-  .js [data-app="dashboard"] .tabbar {
+  .js :is([data-app="dashboard"], [data-app="owner"]) .tabbar {
     display: block; position: fixed; inset: auto 0 0 0; z-index: 45;
     padding-bottom: env(safe-area-inset-bottom); background: var(--app-surface); border-top: 1px solid var(--app-border);
   }
-  .js body:has(main[data-app="dashboard"]) { padding-bottom: calc(var(--app-tabbar-h) + env(safe-area-inset-bottom)); }
+  .js body:has(main:is([data-app="dashboard"], [data-app="owner"])) { padding-bottom: calc(var(--app-tabbar-h) + env(safe-area-inset-bottom)); }
 }
 .tabbar__list { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); }
 .tabbar__link {
@@ -793,74 +796,74 @@ main[data-app="dashboard"]:focus-visible { outline-offset: -3px; }
 html:has(.drawer[open]) { overflow: hidden; }
 
 /* ---------- the top row: the section's name (the page's one <h1>), the brand line, the pickers ---------- */
-[data-app="dashboard"] .app__head { align-items: end; gap: var(--space-s) var(--space-m); }
-[data-app="dashboard"] .app__heading { gap: var(--space-3xs); }
-[data-app="dashboard"] .app__title { font-size: var(--app-fs-kpi); font-weight: 650; line-height: 1.15; letter-spacing: -.025em; color: var(--app-fg); }
-[data-app="dashboard"] .app__title:focus { outline: none; }
-[data-app="dashboard"] .app__title:focus-visible { outline: 2px solid var(--app-focus); outline-offset: 4px; }
-[data-app="dashboard"] .app__meta { color: var(--app-fg-muted); font-size: var(--fs-mono-l); }
-[data-app="dashboard"] .app__brand { color: var(--app-fg); font-weight: 600; }
-[data-app="dashboard"] .dash__controls { gap: var(--space-xs); }
-[data-app="dashboard"] .dash__controls.is-empty { display: none; }
-[data-app="dashboard"] .dash__control { min-width: 10.5rem; }
-[data-app="dashboard"] .dash__control label { color: var(--app-fg-muted); font-size: var(--fs-mono-l); font-weight: 500; }
-[data-app="dashboard"] .dash__control select {
+:is([data-app="dashboard"], [data-app="owner"]) .app__head { align-items: end; gap: var(--space-s) var(--space-m); }
+:is([data-app="dashboard"], [data-app="owner"]) .app__heading { gap: var(--space-3xs); }
+:is([data-app="dashboard"], [data-app="owner"]) .app__title { font-size: var(--app-fs-kpi); font-weight: 650; line-height: 1.15; letter-spacing: -.025em; color: var(--app-fg); }
+:is([data-app="dashboard"], [data-app="owner"]) .app__title:focus { outline: none; }
+:is([data-app="dashboard"], [data-app="owner"]) .app__title:focus-visible { outline: 2px solid var(--app-focus); outline-offset: 4px; }
+:is([data-app="dashboard"], [data-app="owner"]) .app__meta { color: var(--app-fg-muted); font-size: var(--fs-mono-l); }
+:is([data-app="dashboard"], [data-app="owner"]) .app__brand { color: var(--app-fg); font-weight: 600; }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__controls { gap: var(--space-xs); }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__controls.is-empty { display: none; }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__control { min-width: 10.5rem; }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__control label { color: var(--app-fg-muted); font-size: var(--fs-mono-l); font-weight: 500; }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__control select {
   min-height: 2.75rem; padding-left: 1rem; color: var(--app-fg); background-color: var(--app-surface);
   border: 1px solid var(--app-border); border-radius: var(--radius-pill); font-weight: 500; box-shadow: var(--app-shadow);
 }
-[data-app="dashboard"] .dash__control select:hover { border-color: var(--app-fg-muted); }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__control select:hover { border-color: var(--app-fg-muted); }
 
 /* ---------- views, cards and the one card style ---------- */
-[data-app="dashboard"] .dash { gap: var(--space-m); }
-[data-app="dashboard"] .dash__body { gap: var(--space-m); }
+:is([data-app="dashboard"], [data-app="owner"]) .dash { gap: var(--space-m); }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__body { gap: var(--space-m); }
 .view { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-m); }
 .view > * { min-width: 0; }
-[data-app="dashboard"] .dash__stack { gap: var(--space-m); }
-[data-app="dashboard"] .dash__stack--tight { gap: var(--space-s); }
-[data-app="dashboard"] .card {
+:is([data-app="dashboard"], [data-app="owner"]) .dash__stack { gap: var(--space-m); }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__stack--tight { gap: var(--space-s); }
+:is([data-app="dashboard"], [data-app="owner"]) .card {
   gap: var(--space-s); padding: var(--space-m); border: 1px solid var(--app-border); border-radius: var(--app-radius);
   background: var(--app-surface); box-shadow: var(--app-shadow);
 }
-@media (max-width: 29.99em) { [data-app="dashboard"] .card { padding: var(--space-s); } }
-[data-app="dashboard"] .card__title { font-size: 1.125rem; font-weight: 600; letter-spacing: -.01em; line-height: 1.3; color: var(--app-fg); }
+@media (max-width: 29.99em) { :is([data-app="dashboard"], [data-app="owner"]) .card { padding: var(--space-s); } }
+:is([data-app="dashboard"], [data-app="owner"]) .card__title { font-size: 1.125rem; font-weight: 600; letter-spacing: -.01em; line-height: 1.3; color: var(--app-fg); }
 .card__subtitle { font-size: var(--fs-small); font-weight: 600; color: var(--app-fg); }
 .card__more { margin-top: auto; }
-[data-app="dashboard"] .dash__note { color: var(--app-fg-muted); font-size: var(--fs-mono-l); line-height: 1.5; }
-[data-app="dashboard"] .dash__note--body { font-size: var(--fs-small); }
-[data-app="dashboard"] :is(.dash__note, .dash__banner, .dash__foot, .dash__empty, .dash__alert) a { color: var(--app-accent-text); text-decoration-thickness: 1px; text-underline-offset: .2em; }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__note { color: var(--app-fg-muted); font-size: var(--fs-mono-l); line-height: 1.5; }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__note--body { font-size: var(--fs-small); }
+:is([data-app="dashboard"], [data-app="owner"]) :is(.dash__note, .dash__banner, .dash__foot, .dash__empty, .dash__alert) a { color: var(--app-accent-text); text-decoration-thickness: 1px; text-underline-offset: .2em; }
 /* a link inside a paragraph: the ring hugs the words, so it does not run into the lines above and below */
-[data-app="dashboard"] :is(.dash__note, .dash__banner, .dash__foot, .dash__empty, .dash__alert) a:focus-visible { outline-offset: 1px; border-radius: 3px; }
-[data-app="dashboard"] .dash__state { color: var(--app-fg-muted); font-size: var(--fs-small); }
-[data-app="dashboard"] .dash__state--error { color: var(--app-status-bad); font-weight: 500; }
+:is([data-app="dashboard"], [data-app="owner"]) :is(.dash__note, .dash__banner, .dash__foot, .dash__empty, .dash__alert) a:focus-visible { outline-offset: 1px; border-radius: 3px; }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__state { color: var(--app-fg-muted); font-size: var(--fs-small); }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__state--error { color: var(--app-status-bad); font-weight: 500; }
 .link-arrow { display: inline-flex; align-items: center; gap: .35rem; min-height: 2.75rem; color: var(--app-accent-text); font-weight: 600; text-decoration: none; }
 .link-arrow::after { content: "→"; }
 .link-arrow:hover { text-decoration: underline; text-underline-offset: .2em; }
 
 /* banners: white, a 3:1 border, a brand bar at the left */
-[data-app="dashboard"] .dash__banner, [data-app="dashboard"] .dash__alert {
+:is([data-app="dashboard"], [data-app="owner"]) .dash__banner, :is([data-app="dashboard"], [data-app="owner"]) .dash__alert {
   padding: var(--space-s) var(--space-m); color: var(--app-fg); background: var(--app-surface);
   border: 1px solid var(--app-border); border-left: 4px solid var(--app-accent-fill); border-radius: 12px; font-size: var(--fs-small);
 }
-[data-app="dashboard"] .dash__alert { border-left-color: var(--app-status-bad); color: var(--app-fg); }
-[data-app="dashboard"] .dash__banner--owner { border-left-color: var(--app-status-warn); }
-[data-app="dashboard"] .dash__banner strong { font-weight: 600; }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__alert { border-left-color: var(--app-status-bad); color: var(--app-fg); }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__banner--owner { border-left-color: var(--app-status-warn); }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__banner strong { font-weight: 600; }
 
 /* empty states: a dashed box on the card or canvas */
-[data-app="dashboard"] :is(.dash__state--empty, .dash__empty) {
+:is([data-app="dashboard"], [data-app="owner"]) :is(.dash__state--empty, .dash__empty) {
   padding: var(--space-l) var(--space-m); color: var(--app-fg-muted); background: var(--app-surface);
   border: 1px dashed var(--app-border); border-radius: var(--app-radius); font-size: var(--fs-small);
 }
-[data-app="dashboard"] .dash__empty--small { padding: var(--space-s); border-radius: 12px; text-align: left; font-size: var(--fs-mono-l); }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__empty--small { padding: var(--space-s); border-radius: 12px; text-align: left; font-size: var(--fs-mono-l); }
 
 /* skeletons */
-[data-app="dashboard"] :is(.skel__card, .skel__panel, .skel__row, .skel__line) {
+:is([data-app="dashboard"], [data-app="owner"]) :is(.skel__card, .skel__panel, .skel__row, .skel__line) {
   background: linear-gradient(90deg, var(--app-divider) 0%, var(--app-surface-muted) 50%, var(--app-divider) 100%) 0 0 / 200% 100%;
 }
-[data-app="dashboard"] :is(.skel__card, .skel__panel) { border-radius: var(--app-radius); }
+:is([data-app="dashboard"], [data-app="owner"]) :is(.skel__card, .skel__panel) { border-radius: var(--app-radius); }
 .skel__kpis { display: grid; gap: var(--space-m); grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr)); }
-[data-app="dashboard"] .skel__card { height: 9.5rem; }
-[data-app="dashboard"] .skel__panel { height: 18rem; }
-[data-app="dashboard"] .skel__panel--chart { height: 24rem; margin-top: 0; }
+:is([data-app="dashboard"], [data-app="owner"]) .skel__card { height: 9.5rem; }
+:is([data-app="dashboard"], [data-app="owner"]) .skel__panel { height: 18rem; }
+:is([data-app="dashboard"], [data-app="owner"]) .skel__panel--chart { height: 24rem; margin-top: 0; }
 
 /* ---------- figure cards: a title, the kind of answer as a label, a big value with its "of M", a supporting line ---------- */
 .kpis { display: grid; gap: var(--space-s); grid-template-columns: minmax(0, 1fr); }
@@ -904,82 +907,82 @@ html:has(.drawer[open]) { overflow: hidden; }
 .dash__names-lists--short .dash__names li { padding-block: .4rem; font-size: var(--fs-mono-l); }
 
 /* the per-assistant cards, inside the "By AI assistant" card */
-[data-app="dashboard"] .dash__cards { gap: var(--space-s); grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); }
-[data-app="dashboard"] .dash__card { gap: var(--space-xs); padding: var(--space-s); background: var(--app-surface); border: 1px solid var(--app-border); border-radius: 12px; }
-[data-app="dashboard"] .dash__card-title { font-size: var(--fs-small); font-weight: 600; letter-spacing: 0; }
-[data-app="dashboard"] .dash__card-mode { gap: var(--space-2xs); padding-top: var(--space-xs); border-top: 1px solid var(--app-divider); }
-[data-app="dashboard"] .dash__card-mode .kpi__mode { justify-self: start; }
-[data-app="dashboard"] .dash__card-stat dt { color: var(--app-fg-muted); font-size: var(--fs-mono-l); }
-[data-app="dashboard"] .dash__card-stat dd { color: var(--app-fg); font-size: var(--fs-small); font-weight: 500; }
-[data-app="dashboard"] .dash__card-missed { color: var(--app-status-warn); font-size: var(--fs-mono-l); font-weight: 500; }
-[data-app="dashboard"] .dash__card-cited { padding-top: var(--space-xs); border-top: 1px solid var(--app-divider); font-size: var(--fs-mono-l); }
-[data-app="dashboard"] .dash__card-review { background: var(--app-surface-muted); font-size: var(--fs-mono-l); }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__cards { gap: var(--space-s); grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__card { gap: var(--space-xs); padding: var(--space-s); background: var(--app-surface); border: 1px solid var(--app-border); border-radius: 12px; }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__card-title { font-size: var(--fs-small); font-weight: 600; letter-spacing: 0; }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__card-mode { gap: var(--space-2xs); padding-top: var(--space-xs); border-top: 1px solid var(--app-divider); }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__card-mode .kpi__mode { justify-self: start; }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__card-stat dt { color: var(--app-fg-muted); font-size: var(--fs-mono-l); }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__card-stat dd { color: var(--app-fg); font-size: var(--fs-small); font-weight: 500; }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__card-missed { color: var(--app-status-warn); font-size: var(--fs-mono-l); font-weight: 500; }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__card-cited { padding-top: var(--space-xs); border-top: 1px solid var(--app-divider); font-size: var(--fs-mono-l); }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__card-review { background: var(--app-surface-muted); font-size: var(--fs-mono-l); }
 
 /* ---------- segmented controls: the chart's assistant filter and the table's view ---------- */
-[data-app="dashboard"] .segmented { gap: 2px; padding: 3px; background: var(--app-surface); border: 1px solid var(--app-border); border-radius: var(--radius-pill); }
-[data-app="dashboard"] .segmented__button { min-height: 2.75rem; padding: .4rem 1rem; color: var(--app-fg); font-size: var(--fs-mono-l); font-weight: 500; border-radius: var(--radius-pill); }
-[data-app="dashboard"] .segmented__button:hover { background: var(--app-surface-muted); color: var(--app-fg); }
-[data-app="dashboard"] .segmented__button[aria-pressed="true"] { color: var(--app-on-accent); background: var(--app-accent-fill); font-weight: 600; }
-[data-app="dashboard"] .segmented__button[aria-pressed="true"]::before { content: "✓"; margin-right: .35em; }
+:is([data-app="dashboard"], [data-app="owner"]) .segmented { gap: 2px; padding: 3px; background: var(--app-surface); border: 1px solid var(--app-border); border-radius: var(--radius-pill); }
+:is([data-app="dashboard"], [data-app="owner"]) .segmented__button { min-height: 2.75rem; padding: .4rem 1rem; color: var(--app-fg); font-size: var(--fs-mono-l); font-weight: 500; border-radius: var(--radius-pill); }
+:is([data-app="dashboard"], [data-app="owner"]) .segmented__button:hover { background: var(--app-surface-muted); color: var(--app-fg); }
+:is([data-app="dashboard"], [data-app="owner"]) .segmented__button[aria-pressed="true"] { color: var(--app-on-accent); background: var(--app-accent-fill); font-weight: 600; }
+:is([data-app="dashboard"], [data-app="owner"]) .segmented__button[aria-pressed="true"]::before { content: "✓"; margin-right: .35em; }
 /* the focus ring sits inside the segment (the segments are 2px apart): blue on a white segment, white on the pressed one */
-[data-app="dashboard"] .segmented__button:focus-visible { outline: 2px solid var(--app-focus); outline-offset: -4px; }
-[data-app="dashboard"] .segmented__button[aria-pressed="true"]:focus-visible { outline-color: var(--app-on-accent); }
-@media (max-width: 29.99em) { [data-app="dashboard"] .segmented { border-radius: 14px; } [data-app="dashboard"] .segmented__button { border-radius: 11px; } }
+:is([data-app="dashboard"], [data-app="owner"]) .segmented__button:focus-visible { outline: 2px solid var(--app-focus); outline-offset: -4px; }
+:is([data-app="dashboard"], [data-app="owner"]) .segmented__button[aria-pressed="true"]:focus-visible { outline-color: var(--app-on-accent); }
+@media (max-width: 29.99em) { :is([data-app="dashboard"], [data-app="owner"]) .segmented { border-radius: 14px; } :is([data-app="dashboard"], [data-app="owner"]) .segmented__button { border-radius: 11px; } }
 
 /* ---------- tables: a muted header row in small caps, 3:1 row dividers, a 3:1 frame; the first column sticks on phones ---------- */
-[data-app="dashboard"] .table-scroll { border: 1px solid var(--app-border); border-radius: 12px; background: var(--app-surface); }
-[data-app="dashboard"] .data-table { min-width: 30rem; font-size: var(--fs-small); }
-[data-app="dashboard"] .data-table :is(th, td) { padding: .7rem .85rem; border-bottom: 1px solid var(--app-border); }
-[data-app="dashboard"] .data-table tbody tr:last-child > * { border-bottom: 0; }
-[data-app="dashboard"] .data-table thead th {
+:is([data-app="dashboard"], [data-app="owner"]) .table-scroll { border: 1px solid var(--app-border); border-radius: 12px; background: var(--app-surface); }
+:is([data-app="dashboard"], [data-app="owner"]) .data-table { min-width: 30rem; font-size: var(--fs-small); }
+:is([data-app="dashboard"], [data-app="owner"]) .data-table :is(th, td) { padding: .7rem .85rem; border-bottom: 1px solid var(--app-border); }
+:is([data-app="dashboard"], [data-app="owner"]) .data-table tbody tr:last-child > * { border-bottom: 0; }
+:is([data-app="dashboard"], [data-app="owner"]) .data-table thead th {
   color: var(--app-fg-muted); background: var(--app-surface-muted); font-size: var(--fs-mono-l); font-weight: 600;
   letter-spacing: .05em; text-transform: uppercase; white-space: nowrap;
 }
-[data-app="dashboard"] .data-table tbody th { font-weight: 500; }
-[data-app="dashboard"] .data-table .dash__num { text-align: right; }
+:is([data-app="dashboard"], [data-app="owner"]) .data-table tbody th { font-weight: 500; }
+:is([data-app="dashboard"], [data-app="owner"]) .data-table .dash__num { text-align: right; }
 @media (max-width: 44.99em) {
-  [data-app="dashboard"] .dash__grid :is(thead th:first-child, tbody th[scope="row"]) { position: sticky; left: 0; z-index: 1; background: var(--app-surface); box-shadow: 1px 0 0 var(--app-border); }
-  [data-app="dashboard"] .dash__grid thead th:first-child { background: var(--app-surface-muted); }
-  [data-app="dashboard"] .dash__grid th[scope="row"] { min-width: 9.5rem; max-width: 11rem; }
-  [data-app="dashboard"] .dash__grid td { min-width: 8rem; }
+  :is([data-app="dashboard"], [data-app="owner"]) .dash__grid :is(thead th:first-child, tbody th[scope="row"]) { position: sticky; left: 0; z-index: 1; background: var(--app-surface); box-shadow: 1px 0 0 var(--app-border); }
+  :is([data-app="dashboard"], [data-app="owner"]) .dash__grid thead th:first-child { background: var(--app-surface-muted); }
+  :is([data-app="dashboard"], [data-app="owner"]) .dash__grid th[scope="row"] { min-width: 9.5rem; max-width: 11rem; }
+  :is([data-app="dashboard"], [data-app="owner"]) .dash__grid td { min-width: 8rem; }
 }
-[data-app="dashboard"] .dash__prompt-text { color: var(--app-fg); }
-[data-app="dashboard"] .dash__cell-days { color: var(--app-fg-muted); font-size: var(--fs-mono-l); }
-[data-app="dashboard"] .data-table .dash__cell-button:hover { border-color: var(--app-border); background: var(--app-surface-muted); }
-[data-app="dashboard"] .data-table .dash__cell-button:focus-visible { outline: 2px solid var(--app-focus); outline-offset: 1px; }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__prompt-text { color: var(--app-fg); }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__cell-days { color: var(--app-fg-muted); font-size: var(--fs-mono-l); }
+:is([data-app="dashboard"], [data-app="owner"]) .data-table .dash__cell-button:hover { border-color: var(--app-border); background: var(--app-surface-muted); }
+:is([data-app="dashboard"], [data-app="owner"]) .data-table .dash__cell-button:focus-visible { outline: 2px solid var(--app-focus); outline-offset: 1px; }
 /* status: an icon and a word, never colour alone */
-[data-app="dashboard"] .dash__cell-result { color: var(--app-fg); font-weight: 500; }
-[data-app="dashboard"] :is(.dash__cell--positive, .dash__cell--negative, .dash__cell--problem, .dash__cell--cited) .dash__cell-result::before {
+:is([data-app="dashboard"], [data-app="owner"]) .dash__cell-result { color: var(--app-fg); font-weight: 500; }
+:is([data-app="dashboard"], [data-app="owner"]) :is(.dash__cell--positive, .dash__cell--negative, .dash__cell--problem, .dash__cell--cited) .dash__cell-result::before {
   content: ""; display: inline-grid; place-items: center; width: 1.15em; height: 1.15em; margin-right: .4em; border: 0; border-radius: 50%;
   font-size: .8em; font-weight: 700; line-height: 1; vertical-align: .05em;
 }
-[data-app="dashboard"] :is(.dash__cell--positive, .dash__cell--cited) .dash__cell-result::before { content: "✓"; color: var(--white); background: var(--app-status-ok); }
-[data-app="dashboard"] .dash__cell--negative .dash__cell-result::before { content: "–"; color: var(--app-fg-muted); background: none; box-shadow: inset 0 0 0 1.5px var(--app-border); }
-[data-app="dashboard"] .dash__cell--problem .dash__cell-result::before { content: "!"; color: var(--white); background: var(--app-status-warn); }
-[data-app="dashboard"] :is(.dash__cell--none, .dash__cell--problem) { color: var(--app-fg-muted); }
-[data-app="dashboard"] .dash__cell--none .dash__cell-result { color: var(--app-fg-muted); font-weight: 400; }
-[data-app="dashboard"] .dash__cell-cited { color: var(--app-accent-text); }
+:is([data-app="dashboard"], [data-app="owner"]) :is(.dash__cell--positive, .dash__cell--cited) .dash__cell-result::before { content: "✓"; color: var(--white); background: var(--app-status-ok); }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__cell--negative .dash__cell-result::before { content: "–"; color: var(--app-fg-muted); background: none; box-shadow: inset 0 0 0 1.5px var(--app-border); }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__cell--problem .dash__cell-result::before { content: "!"; color: var(--white); background: var(--app-status-warn); }
+:is([data-app="dashboard"], [data-app="owner"]) :is(.dash__cell--none, .dash__cell--problem) { color: var(--app-fg-muted); }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__cell--none .dash__cell-result { color: var(--app-fg-muted); font-weight: 400; }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__cell-cited { color: var(--app-accent-text); }
 
 /* ---------- other names, competitors, your questions ---------- */
-[data-app="dashboard"] .dash__names-heading { font-size: var(--fs-mono-l); font-weight: 600; color: var(--app-fg); }
-[data-app="dashboard"] .dash__names { border-top: 1px solid var(--app-border); }
-[data-app="dashboard"] .dash__names li { padding-block: .55rem; border-bottom: 1px solid var(--app-divider); }
-[data-app="dashboard"] .dash__names-count { color: var(--app-fg-muted); font-size: var(--fs-mono-l); }
-[data-app="dashboard"] .dash__chip { padding: .3rem .8rem; color: var(--app-fg); background: var(--app-surface); border: 1px solid var(--app-border); font-size: var(--fs-mono-l); font-weight: 500; }
-[data-app="dashboard"] .dash__brand { padding: var(--space-s); background: var(--app-surface); border: 1px solid var(--app-border); border-radius: 12px; }
-[data-app="dashboard"] .dash__brand-name { font-size: 1.125rem; font-weight: 600; }
-[data-app="dashboard"] .dash__brand-domain { color: var(--app-fg-muted); }
-[data-app="dashboard"] .dash__brand-label { color: var(--app-fg-muted); font-size: var(--fs-mono-l); font-weight: 600; }
-[data-app="dashboard"] .dash__prompt-list { border-top: 1px solid var(--app-border); }
-[data-app="dashboard"] .dash__prompt-list li { border-bottom: 1px solid var(--app-divider); }
-[data-app="dashboard"] .dash__tag { color: var(--app-fg-muted); border-color: var(--app-border); font-size: var(--fs-mono-l); }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__names-heading { font-size: var(--fs-mono-l); font-weight: 600; color: var(--app-fg); }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__names { border-top: 1px solid var(--app-border); }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__names li { padding-block: .55rem; border-bottom: 1px solid var(--app-divider); }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__names-count { color: var(--app-fg-muted); font-size: var(--fs-mono-l); }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__chip { padding: .3rem .8rem; color: var(--app-fg); background: var(--app-surface); border: 1px solid var(--app-border); font-size: var(--fs-mono-l); font-weight: 500; }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__brand { padding: var(--space-s); background: var(--app-surface); border: 1px solid var(--app-border); border-radius: 12px; }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__brand-name { font-size: 1.125rem; font-weight: 600; }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__brand-domain { color: var(--app-fg-muted); }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__brand-label { color: var(--app-fg-muted); font-size: var(--fs-mono-l); font-weight: 600; }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__prompt-list { border-top: 1px solid var(--app-border); }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__prompt-list li { border-bottom: 1px solid var(--app-divider); }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__tag { color: var(--app-fg-muted); border-color: var(--app-border); font-size: var(--fs-mono-l); }
 
 /* ---------- findings and reports ---------- */
-[data-app="dashboard"] .dash__subsection + .dash__subsection { border-top-color: var(--app-divider); }
-[data-app="dashboard"] .dash__report { border-top-color: var(--app-divider); }
-[data-app="dashboard"] .dash__report:last-child { border-bottom-color: var(--app-divider); }
-[data-app="dashboard"] .dash__report > summary { font-weight: 500; }
-[data-app="dashboard"] .dash__report > .dash__answer-text { background: var(--app-surface-muted); }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__subsection + .dash__subsection { border-top-color: var(--app-divider); }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__report { border-top-color: var(--app-divider); }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__report:last-child { border-bottom-color: var(--app-divider); }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__report > summary { font-weight: 500; }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__report > .dash__answer-text { background: var(--app-surface-muted); }
 
 /* ---------- account: facts and actions ---------- */
 .facts { display: grid; gap: var(--space-s) var(--space-m); grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr)); }
@@ -999,32 +1002,32 @@ html:has(.drawer[open]) { overflow: hidden; }
 .btn:disabled { opacity: .6; cursor: progress; }
 
 /* ---------- the answers sheet ---------- */
-[data-app="dashboard"] .sheet { color: var(--app-fg); background: var(--app-surface); border-left: 1px solid var(--app-border); box-shadow: var(--app-shadow-pop); }
-[data-app="dashboard"] .sheet::backdrop { background: var(--charcoal); opacity: .5; }
-[data-app="dashboard"] .sheet__title { font-size: 1.125rem; font-weight: 600; }
-[data-app="dashboard"] .sheet__close, .drawer .sheet__close { color: var(--app-fg); border-color: var(--app-border); }
-[data-app="dashboard"] .sheet__close:hover, .drawer .sheet__close:hover { background: var(--app-surface-muted); }
+:is([data-app="dashboard"], [data-app="owner"]) .sheet { color: var(--app-fg); background: var(--app-surface); border-left: 1px solid var(--app-border); box-shadow: var(--app-shadow-pop); }
+:is([data-app="dashboard"], [data-app="owner"]) .sheet::backdrop { background: var(--charcoal); opacity: .5; }
+:is([data-app="dashboard"], [data-app="owner"]) .sheet__title { font-size: 1.125rem; font-weight: 600; }
+:is([data-app="dashboard"], [data-app="owner"]) .sheet__close, .drawer .sheet__close { color: var(--app-fg); border-color: var(--app-border); }
+:is([data-app="dashboard"], [data-app="owner"]) .sheet__close:hover, .drawer .sheet__close:hover { background: var(--app-surface-muted); }
 .drawer .sheet__close:focus-visible { outline: 2px solid var(--app-focus); outline-offset: 2px; }
-[data-app="dashboard"] .dash__answer { background: var(--app-surface); border: 1px solid var(--app-border); border-radius: 12px; }
-[data-app="dashboard"] .dash__answer-title { font-size: var(--fs-small); font-weight: 600; }
-[data-app="dashboard"] .dash__answer-text { background: var(--app-surface-muted); border: 1px solid var(--app-divider); }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__answer { background: var(--app-surface); border: 1px solid var(--app-border); border-radius: 12px; }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__answer-title { font-size: var(--fs-small); font-weight: 600; }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__answer-text { background: var(--app-surface-muted); border: 1px solid var(--app-divider); }
 
 /* ---------- the chart (js/app/chart.js) ---------- */
-[data-app="dashboard"] .chart__named, [data-app="dashboard"] .chart__swatch--named { fill: var(--app-chart-named); background: var(--app-chart-named); }
-[data-app="dashboard"] .chart__not-named, [data-app="dashboard"] .chart__swatch--not-named { fill: var(--app-chart-not-named); background: var(--app-chart-not-named); }
-[data-app="dashboard"] .chart__axis { stroke: var(--app-chart-axis); stroke-width: 1.5; }
-[data-app="dashboard"] .chart__grid { stroke: var(--app-chart-grid); stroke-width: 1; stroke-dasharray: 4 4; }
-[data-app="dashboard"] .chart__label { fill: var(--app-fg-muted); font-family: var(--font-sans); }
-[data-app="dashboard"] .chart__search, [data-app="dashboard"] .chart__search-key { fill: var(--app-fg); color: var(--app-fg); }
-[data-app="dashboard"] .chart__key { color: var(--app-fg-muted); font-size: var(--fs-mono-l); }
-[data-app="dashboard"] .chart__swatch { border-radius: 3px; }
-[data-app="dashboard"] .dash__table-toggle > summary { color: var(--app-accent-text); font-size: var(--fs-mono-l); font-weight: 600; }
-[data-app="dashboard"] .dash__table-toggle > summary:hover { color: var(--app-accent-text); text-decoration: underline; }
-[data-app="dashboard"] .dash__table-toggle[open] > summary { margin-bottom: var(--space-2xs); }
+:is([data-app="dashboard"], [data-app="owner"]) .chart__named, :is([data-app="dashboard"], [data-app="owner"]) .chart__swatch--named { fill: var(--app-chart-named); background: var(--app-chart-named); }
+:is([data-app="dashboard"], [data-app="owner"]) .chart__not-named, :is([data-app="dashboard"], [data-app="owner"]) .chart__swatch--not-named { fill: var(--app-chart-not-named); background: var(--app-chart-not-named); }
+:is([data-app="dashboard"], [data-app="owner"]) .chart__axis { stroke: var(--app-chart-axis); stroke-width: 1.5; }
+:is([data-app="dashboard"], [data-app="owner"]) .chart__grid { stroke: var(--app-chart-grid); stroke-width: 1; stroke-dasharray: 4 4; }
+:is([data-app="dashboard"], [data-app="owner"]) .chart__label { fill: var(--app-fg-muted); font-family: var(--font-sans); }
+:is([data-app="dashboard"], [data-app="owner"]) .chart__search, :is([data-app="dashboard"], [data-app="owner"]) .chart__search-key { fill: var(--app-fg); color: var(--app-fg); }
+:is([data-app="dashboard"], [data-app="owner"]) .chart__key { color: var(--app-fg-muted); font-size: var(--fs-mono-l); }
+:is([data-app="dashboard"], [data-app="owner"]) .chart__swatch { border-radius: 3px; }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__table-toggle > summary { color: var(--app-accent-text); font-size: var(--fs-mono-l); font-weight: 600; }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__table-toggle > summary:hover { color: var(--app-accent-text); text-decoration: underline; }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__table-toggle[open] > summary { margin-bottom: var(--space-2xs); }
 
 /* ---------- the note at the foot, and the site footer below the shell ---------- */
-[data-app="dashboard"] .dash__foot { padding-top: var(--space-m); border-top: 1px solid var(--app-divider); color: var(--app-fg-muted); font-size: var(--fs-mono-l); line-height: 1.55; }
-body:has(main[data-app="dashboard"]) .site-footer { padding-block: var(--space-l); background: var(--app-surface); border-top-color: var(--app-divider); }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__foot { padding-top: var(--space-m); border-top: 1px solid var(--app-divider); color: var(--app-fg-muted); font-size: var(--fs-mono-l); line-height: 1.55; }
+body:has(main:is([data-app="dashboard"], [data-app="owner"])) .site-footer { padding-block: var(--space-l); background: var(--app-surface); border-top-color: var(--app-divider); }
 /* the shared site footer stays in the markup (byte-identical on every page) but is not part of the app: with
    JavaScript on, the app's own link row (.app-links) stands in for it (Phase 11A-2). Without JavaScript the footer
    shows as on every page. */
@@ -1042,13 +1045,13 @@ html:not(.js) .app-links { display: none; }
 @media (forced-colors: active) {
   .nav__link[aria-current="page"], .tabbar__link[aria-current="page"] { outline: 2px solid Highlight; }
   :is(.nav__link, .tabbar__link, .tabbar__more)[aria-current="page"]::before, .tabbar__more.is-current::before { forced-color-adjust: none; background: Highlight; }
-  .kpi, [data-app="dashboard"] .card { border-color: CanvasText; }
+  .kpi, :is([data-app="dashboard"], [data-app="owner"]) .card { border-color: CanvasText; }
 }
 @media print {
   .shell__nav, .tabbar, .drawer { display: none !important; }
   .shell { display: block; }
-  [data-app="dashboard"] .view[hidden] { display: grid; }
-  .kpi, [data-app="dashboard"] .card { box-shadow: none; }
+  :is([data-app="dashboard"], [data-app="owner"]) .view[hidden] { display: grid; }
+  .kpi, :is([data-app="dashboard"], [data-app="owner"]) .card { box-shadow: none; }
 }
 
 
@@ -1156,8 +1159,8 @@ select.field__input { padding-right: 2rem; cursor: pointer; }
   .steps__label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
   .steps__item { justify-content: center; }
 }
-[data-app="dashboard"] .wizard__card { gap: var(--space-m); padding: var(--space-l); }
-@media (max-width: 44.99em) { [data-app="dashboard"] .wizard__card { padding: var(--space-m) var(--space-s); } }
+:is([data-app="dashboard"], [data-app="owner"]) .wizard__card { gap: var(--space-m); padding: var(--space-l); }
+@media (max-width: 44.99em) { :is([data-app="dashboard"], [data-app="owner"]) .wizard__card { padding: var(--space-m) var(--space-s); } }
 .wizard__title { display: grid; gap: var(--space-3xs); color: var(--app-fg); font-size: 1.125rem; font-weight: 650; line-height: 1.25; letter-spacing: -.01em; }
 .wizard__title:focus { outline: none; }
 .wizard__title:focus-visible { outline: 2px solid var(--app-focus); outline-offset: 4px; border-radius: 4px; }
@@ -1222,7 +1225,7 @@ select.field__input { padding-right: 2rem; cursor: pointer; }
 .editor__brands { display: grid; gap: var(--space-m); }
 .editor__more { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2xs) var(--space-m); }
 .editor__more .dash__note { flex: 1 1 18rem; }
-[data-app="dashboard"] .brand-panel { gap: var(--space-m); }
+:is([data-app="dashboard"], [data-app="owner"]) .brand-panel { gap: var(--space-m); }
 .brand-panel__head { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-3xs) var(--space-s); }
 .brand-panel__site { color: var(--app-fg-muted); font-family: var(--font-mono); font-size: var(--fs-mono-l); overflow-wrap: anywhere; }
 .brand-panel__part { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-xs); padding-top: var(--space-s); border-top: 1px solid var(--app-divider); }
@@ -1277,15 +1280,15 @@ select.field__input { padding-right: 2rem; cursor: pointer; }
 .form-alert#help-error { padding: var(--space-xs) var(--space-s); }
 
 /* ---------- Results by question: removed questions under their own heading row; a question opened from the editor ---------- */
-[data-app="dashboard"] .data-table .dash__group-row th {
+:is([data-app="dashboard"], [data-app="owner"]) .data-table .dash__group-row th {
   padding-top: var(--space-s); color: var(--app-fg); background: var(--app-surface-muted); font-size: var(--fs-mono-l); font-weight: 650;
   letter-spacing: .05em; text-transform: uppercase; text-align: left;
 }
-[data-app="dashboard"] .data-table .dash__group-row .dash__cell-days { display: block; margin-top: .15rem; letter-spacing: 0; text-transform: none; font-weight: 400; }
-@media (max-width: 44.99em) { [data-app="dashboard"] .dash__grid .dash__group-row th { position: sticky; left: 0; } }
-[data-app="dashboard"] .data-table tr.is-target > th { box-shadow: inset 4px 0 0 var(--app-accent-fill); }
-[data-app="dashboard"] .data-table tr.is-target > th:focus { outline: none; }
-[data-app="dashboard"] .data-table tr.is-target > th:focus-visible { outline: 2px solid var(--app-focus); outline-offset: -2px; }
+:is([data-app="dashboard"], [data-app="owner"]) .data-table .dash__group-row .dash__cell-days { display: block; margin-top: .15rem; letter-spacing: 0; text-transform: none; font-weight: 400; }
+@media (max-width: 44.99em) { :is([data-app="dashboard"], [data-app="owner"]) .dash__grid .dash__group-row th { position: sticky; left: 0; } }
+:is([data-app="dashboard"], [data-app="owner"]) .data-table tr.is-target > th { box-shadow: inset 4px 0 0 var(--app-accent-fill); }
+:is([data-app="dashboard"], [data-app="owner"]) .data-table tr.is-target > th:focus { outline: none; }
+:is([data-app="dashboard"], [data-app="owner"]) .data-table tr.is-target > th:focus-visible { outline: 2px solid var(--app-focus); outline-offset: -2px; }
 
 @media (forced-colors: active) {
   .steps__item[aria-current="step"] .steps__num, .steps__item.is-done .steps__num { forced-color-adjust: none; background: Highlight; color: HighlightText; }
@@ -1293,3 +1296,98 @@ select.field__input { padding-right: 2rem; cursor: pointer; }
   .locked__icon, .locked__icon::before { forced-color-adjust: none; background: CanvasText; border-color: CanvasText; }
 }
 @media print { .savebar, .wizard__nav, .wizard__foot, .app-links { display: none; } }
+
+
+/* ==========================================================================
+   The owner area on the app shell (Phase 11C, D23): the dashboard's sidebar,
+   rail, phone tab bar, top row, cards and tables (the 11B rules above, scoped
+   to both pages), plus what only the owner area has: the sections hidden
+   until the owner is signed in, the open help requests' count in the nav, the
+   Help requests list and the owner's own fields in the light theme.
+   ========================================================================== */
+/* signed out: no sidebar or tab bar, the sign-in alone in one column */
+.shell:has(> .shell__nav[hidden]) { grid-template-columns: minmax(0, 1fr); }
+[data-app="owner"] .shell:has(> .shell__nav[hidden]) .shell__main { max-width: 44rem; margin-inline: auto; }
+.js [data-app="owner"] .tabbar[hidden] { display: none; }
+.js body:has(main[data-app="owner"] .tabbar[hidden]) { padding-bottom: 0; }
+/* the shared site footer is not part of the app here either (the .app-links row stands in for it) */
+.js body:has(main[data-app="owner"]) .site-footer { display: none; }
+
+/* the sidebar's small heading: which app this is */
+.nav__title { padding: 0 var(--space-xs); color: var(--app-fg-muted); font-size: var(--fs-mono-l); font-weight: 600; letter-spacing: .05em; text-transform: uppercase; }
+@media (min-width: 45em) and (max-width: 67.49em) {
+  .shell__nav .nav__title { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+}
+
+/* the open help requests' count: a brand pill at the end of the nav item, on the icon in the rail and the tab bar
+   (the brackets are there for screen readers: "Help requests (2)") */
+.nav__count, .tabbar__count {
+  display: inline-block; min-width: 1.5rem; padding: 0 .4rem; color: var(--app-on-accent); background: var(--app-accent-fill);
+  border-radius: var(--radius-pill); font-size: var(--fs-mono-l); font-weight: 650; line-height: 1.5rem; text-align: center; font-variant-numeric: tabular-nums;
+}
+.nav__count { margin-left: auto; }
+@media (min-width: 45em) and (max-width: 67.49em) {
+  .shell__nav .nav__count { position: absolute; top: -.25rem; right: -.35rem; min-width: 1.35rem; padding: 0 .3rem; line-height: 1.35rem; box-shadow: 0 0 0 2px var(--app-nav-bg); }
+}
+.tabbar__count { position: absolute; top: .5rem; left: calc(50% + .3rem); min-width: 1.35rem; padding: 0 .3rem; line-height: 1.35rem; box-shadow: 0 0 0 2px var(--app-surface); }
+.tabbar--four .tabbar__list { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+@media (forced-colors: active) { .nav__count, .tabbar__count { border: 1px solid CanvasText; } }
+
+/* a heading that takes focus when its content changes under it */
+[data-app="owner"] .card__title[tabindex="-1"]:focus { outline: none; }
+[data-app="owner"] .card__title[tabindex="-1"]:focus-visible { outline: 2px solid var(--app-focus); outline-offset: 2px; border-radius: 4px; }
+
+/* the sign-in card, the filter box and Back to accounts in the light theme */
+[data-app="owner"] .owner-signin { max-width: 40rem; }
+[data-app="owner"] .audit-form__field label, [data-app="owner"] .owner__field > label { color: var(--app-fg); font-size: var(--fs-small); font-weight: 600; }
+[data-app="owner"] .audit-form__field input:hover, .owner__filter input:hover, .owner__field :is(input, select, textarea):hover { border-color: var(--app-fg-muted); }
+[data-app="owner"] .login__spinner { border-color: var(--app-border); border-top-color: var(--app-accent-fill); }
+.owner__filter input { border-radius: var(--radius-pill); padding-inline: 1rem; box-shadow: var(--app-shadow); }
+.owner__back { min-height: 2.75rem; font-weight: 600; text-decoration: none; background: var(--app-surface); border-color: var(--app-border); }
+.owner__back:hover { background: var(--app-surface-muted); border-color: var(--app-fg-muted); }
+:is(.owner__back, .owner__link-button, .owner__add, .owner__remove) { color: var(--app-fg); border-color: var(--app-border); }
+:is(.owner__link-button, .owner__add, .owner__remove):hover { background: var(--app-surface-muted); border-color: var(--app-fg-muted); }
+.owner__add::before { color: var(--app-fg-muted); }
+.owner__hint, .owner__open-id { color: var(--app-fg-muted); }
+.owner__flag { color: var(--app-status-warn); font-weight: 600; }
+.owner__fact { border-top-color: var(--app-divider); }
+.owner__fact dt { color: var(--app-fg-muted); }
+.owner__list-item { border-bottom-color: var(--app-divider); }
+.owner__list-item:first-child { border-top-color: var(--app-divider); }
+.owner__digest { border-top-color: var(--app-border); }
+.owner__digest-row { border-bottom-color: var(--app-divider); }
+.owner__digest-row dt, .owner__digest-row--note dd { color: var(--app-fg-muted); }
+[data-app="owner"] .audit-form__status { color: var(--app-accent-text); font-size: var(--fs-small); }
+[data-app="owner"] .owner__report-status--failed { color: var(--app-status-bad); }
+
+/* Help requests: one card per open request, the customer's message as text in a quiet box */
+.owner__help-list { display: grid; gap: var(--space-s); }
+.owner__help {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-xs); padding: var(--space-s) var(--space-m);
+  background: var(--app-surface); border: 1px solid var(--app-border); border-radius: 12px;
+}
+.owner__help > * { min-width: 0; }
+.owner__help-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--space-3xs) var(--space-s); }
+.owner__help-who { color: var(--app-fg); font-size: var(--fs-small); font-weight: 600; overflow-wrap: anywhere; }
+.owner__help-email { overflow-wrap: anywhere; }
+.owner__help-meta { color: var(--app-fg-muted); font-size: var(--fs-mono-l); }
+.owner__help-message {
+  padding: var(--space-xs) var(--space-s); color: var(--app-fg); background: var(--app-surface-muted); border-radius: 10px;
+  font-size: var(--fs-small); white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.owner__help-message--none { color: var(--app-fg-muted); font-style: italic; }
+.owner__help-actions { display: flex; flex-wrap: wrap; gap: var(--space-2xs); }
+@media print { .owner__help-actions { display: none; } }
+
+/* the top row holds only the section's name here: it stays at the start on phones too */
+[data-app="owner"] .app__head { align-items: stretch; }
+/* the owner's tables: sortable headings read as the other column heads; the address column sticks on phones */
+.owner__sort { text-transform: inherit; letter-spacing: inherit; font-weight: inherit; }
+[data-app="owner"] .owner__table td { white-space: normal; }
+[data-app="owner"] .owner__table td.owner__nowrap, [data-app="owner"] .owner__table td.dash__num { white-space: nowrap; }
+[data-app="owner"] .owner__table tbody th { min-width: 13rem; }
+@media (max-width: 44.99em) {
+  [data-app="owner"] .owner__table :is(thead th:first-child, tbody th[scope="row"]) { position: sticky; left: 0; z-index: 1; background: var(--app-surface); box-shadow: 1px 0 0 var(--app-border); }
+  [data-app="owner"] .owner__table thead th:first-child { background: var(--app-surface-muted); }
+  [data-app="owner"] .owner__table tbody th { min-width: 10rem; max-width: 12rem; }
+}

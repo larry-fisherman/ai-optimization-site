@@ -83,8 +83,8 @@ export function initReports(root, { signedOut }) {
     th.scope = 'row';
     const b = el('button', 'owner__open');
     b.type = 'button';
-    b.append(el('span', 'owner__open-email', monthName(r.month)), el('span', 'owner__open-id', 'Preview'));
-    b.ariaLabel = `Preview the ${monthName(r.month)} report for ${r.brand.name}`;
+    // its name starts with the words on it (WCAG 2.5.3), then says which report: "October 2026 Preview, the report for …"
+    b.append(el('span', 'owner__open-email', monthName(r.month)), ' ', el('span', 'owner__open-id', 'Preview'), el('span', 'visually-hidden', `, the report for ${r.brand.name}`));
     b.addEventListener('click', () => open(r.id, b));
     th.append(b);
     const status = el('td');

@@ -14,27 +14,35 @@
 //    percentile (so another control's 1px edge touching the band does not count as the surface; the worst single
 //    pixel is printed beside it). 3:1.
 // Prints the worst case for each check and every failure, and exits non-zero on any failure.
-// Usage: NODE_MODULES=… node tools/browser/app-contrast.mjs [--quick] [--11a2]   (--quick: 1440 and 375 only, no
-// focus; --11a2: the Phase 11A-2 self-serve screens of app-shots-11a2.mjs instead of the 11B set)
+// Usage: NODE_MODULES=… node tools/browser/app-contrast.mjs [--quick] [--11a2] [--11c]   (--quick: 1440 and 375
+// only, no focus; --11a2: the Phase 11A-2 self-serve screens of app-shots-11a2.mjs instead of the 11B set; --11c: the
+// Phase 11C owner area of owner-shots.mjs)
 import { launch, check, done } from './_lib.mjs';
-import { openApp, addToolStyle, SECTIONS, WIDTHS } from './app-fixtures.mjs';
+import { openApp, openOwner, addToolStyle, SECTIONS, WIDTHS } from './app-fixtures.mjs';
 import { SHOTS_11A2 } from './app-shots-11a2.mjs';
+import { SHOTS_11C } from './owner-shots.mjs';
 
 const quick = process.argv.includes('--quick');
-const selfServe = process.argv.includes('--11a2');
+const owner = process.argv.includes('--11c');
+const selfServe = process.argv.includes('--11a2') || owner;
 const HIDE_TEXT = `*, *::before, *::after { color: transparent !important; text-decoration-color: transparent !important; text-shadow: none !important; caret-color: transparent !important; }
   svg text { fill: transparent !important; } .chart__search-key { color: transparent !important; }`;
 const BOUNDARY = ['.card', '.kpi', '.dash__card', '.table-scroll', '.dash__control select', '.segmented', '.segmented__button[aria-pressed="true"]',
   '.btn', '.account__button', '.account__menu', '.dash__banner', '.dash__alert', '.facts__item', '.dash__brand', '.dash__answer', '.dash__chip',
   '.sheet__close', '.tabbar', '.nav__help-button', '.dash__state--empty', '.dash__empty',
   // Phase 11A-2: fields, the alert summary, the step check, the save bar, the suggestions, the locked fields, the sent state
-  '.field__input', '.form-alert', '.review__group', '.savebar', '.suggest', '.help-sent', '.field--locked .locked', '.own', '.tag--ai', '.meter--over'];
+  '.field__input', '.form-alert', '.review__group', '.savebar', '.suggest', '.help-sent', '.field--locked .locked', '.own', '.tag--ai', '.meter--over',
+  // Phase 11C: the owner area's fields, buttons, groups, help requests, report text and count badges
+  '.audit-form__field input', '.owner__filter input', '.owner__field input', '.owner__field select', '.owner__field textarea', '.owner__back',
+  '.owner__link-button', '.owner__add', '.owner__remove', '.owner__brand', '.owner__fieldset', '.owner__help', '.owner__pre', '.owner__problems',
+  '.owner__limits', '.nav__count', '.tabbar__count'];
 const FOCUSABLE = 'a[href], button:not([disabled]), select, summary, input, textarea, [tabindex="0"]';
 
 const pages = [];
 // (the shots that only scroll the page to show behaviour, `contrast: false`, are left out: what they show is measured
 // in the full-page shots)
-if (selfServe) pages.push(...SHOTS_11A2.filter(s => s.contrast !== false).map(s => ({ section: 'overview', ...s })));
+if (owner) pages.push(...SHOTS_11C.filter(s => s.contrast !== false).map(s => ({ owner: true, ...s })));
+else if (selfServe) pages.push(...SHOTS_11A2.filter(s => s.contrast !== false).map(s => ({ section: 'overview', ...s })));
 else for (const section of SECTIONS) pages.push({ state: 'growth', section });
 if (!selfServe) {
   for (const state of ['loading', 'empty', 'setup', 'readonly', 'capped', 'error', 'owner', 'starter', 'pro']) pages.push({ state, section: 'overview' });
@@ -107,7 +115,7 @@ async function measure(p, label, { focus }) {
       // each line box, cut to what its scrolling ancestors show (a wide table's hidden columns are not on screen),
       // and kept only where nothing covers it (an open menu or dialog over the page)
       const clips = [];
-      for (let a = el.parentElement; a; a = a.parentElement) { const o = getComputedStyle(a); if (/(auto|scroll|hidden|clip)/.test(o.overflowX + o.overflowY) && a !== document.documentElement && a !== document.body) { const c = a.getBoundingClientRect(); clips.push({ left: c.left + a.clientLeft, top: c.top + a.clientTop, right: c.left + a.clientLeft + a.clientWidth, bottom: c.top + a.clientTop + a.clientHeight }); } }
+      for (let a = el; a; a = a.parentElement) { const o = getComputedStyle(a); if (/(auto|scroll|hidden|clip)/.test(o.overflowX + o.overflowY) && a !== document.documentElement && a !== document.body) { const c = a.getBoundingClientRect(); clips.push({ left: c.left + a.clientLeft, top: c.top + a.clientTop, right: c.left + a.clientLeft + a.clientWidth, bottom: c.top + a.clientTop + a.clientHeight }); } }
       const rects = [...range.getClientRects()].map(r => {
         let [l, t, rr, bb] = [r.left, r.top, r.right, r.bottom];
         for (const c of clips) { l = Math.max(l, c.left); t = Math.max(t, c.top); rr = Math.min(rr, c.right); bb = Math.min(bb, c.bottom); }
@@ -198,7 +206,9 @@ async function measure(p, label, { focus }) {
   await p.keyboard.press('Shift'); // keyboard modality for :focus-visible
   const count = await p.evaluate((FOCUSABLE, visibleSrc) => {
     const visible = eval(visibleSrc);
-    const scope = [...document.querySelectorAll('.shell__nav, .tabbar, .app__head, .view:not([hidden]), [data-wizard]:not([hidden]), .app-links, .site-header, dialog[open]')];
+    // with a modal dialog open, only its controls can take focus (the page under it is inert)
+    const open = document.querySelector('dialog[open]');
+    const scope = open ? [open] : [...document.querySelectorAll('.shell__nav, .tabbar, .app__head, .view:not([hidden]), [data-wizard]:not([hidden]), [data-owner-signin]:not([hidden]), .app-links, .site-header, dialog[open]')];
     const list = [];
     const seenCls = new Map();
     for (const root of scope) for (const e of root.querySelectorAll(FOCUSABLE)) {
@@ -252,7 +262,9 @@ const b = await launch();
 const widths = quick ? WIDTHS.filter(([w]) => w !== 768) : WIDTHS;
 for (const pg of pages) for (const [w, h] of widths) {
   if (pg.widths && !pg.widths.includes(w)) continue;
-  const p = await openApp(b, { state: pg.state, section: pg.section, width: w, height: h, toolStyles: { 'hide-text.css': HIDE_TEXT } });
+  const p = pg.owner
+    ? await openOwner(b, { state: pg.state, width: w, height: h, toolStyles: { 'hide-text.css': HIDE_TEXT } })
+    : await openApp(b, { state: pg.state, section: pg.section, width: w, height: h, toolStyles: { 'hide-text.css': HIDE_TEXT } });
   if (typeof pg.act === 'function') {
     try { await pg.act(p); } catch (err) { note('tool ran', 0, 1, `${pg.name}@${w}: act failed: ${err.message}`); }
     // the resting look is measured here: the focus ring left on the last field typed into is measured in the focus pass
@@ -269,7 +281,9 @@ for (const pg of pages) for (const [w, h] of widths) {
   if (!pg.act || (typeof pg.act === 'function' && !pg.viewport)) {
     await p.evaluate(() => window.scrollTo(0, 0)); await p.setViewport({ width: w, height: Math.max(h, fullH), deviceScaleFactor: 1, isMobile: w < 500, hasTouch: w < 500 }); await new Promise(r => setTimeout(r, 150)); }
   const label = pg.name ? `${pg.name}@${w}` : `${pg.state}/${pg.section}${pg.act ? '+' + pg.act : ''}@${w}`;
-  const focus = !quick && (selfServe
+  const focus = !quick && (owner
+    ? ['owner-signin', 'owner-accounts', 'owner-account', 'owner-account-change-website', 'owner-help', 'owner-reports', 'owner-report-confirm', 'owner-today'].includes(pg.name)
+    : selfServe
     ? ['setup-step1', 'setup-step2', 'setup-step3', 'setup-step4', 'editor', 'editor-suggest', 'editor-errors'].includes(pg.name)
     : !pg.act && (pg.state === 'growth' || ['setup', 'error', 'owner'].includes(pg.state)));
   try {

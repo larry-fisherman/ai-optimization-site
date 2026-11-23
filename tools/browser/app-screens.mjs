@@ -8,21 +8,29 @@
 // website, unsaved changes, "Suggest more", errors, the plan's limit, the day's save limit, a stale version), "Add a
 // brand", the help request (open, prefilled, sent, refused), read-only and owner views, removed questions in Results,
 // and the full-height sidebar with no site footer. Each is driven by `act` (a function of the page).
-// Usage: NODE_MODULES=… [SET=11a2] node tools/browser/app-screens.mjs [only-this-substring]
+// With SET=11c (Phase 11C), the owner area on the same shell instead, to .agent/owner-previews/11c/: signing in,
+// Accounts (sorted and filtered, help requested only), one account (its setup form with problems, "Change website"
+// asking first, not set up yet, the "View as customer" notice), Help requests (open, one resolved), Reports (the
+// preview, the send confirmation, sent, a failed report), Today, the empty, loading and error states, the account
+// menu and the rail's label tip (tools/browser/owner-shots.mjs).
+// Usage: NODE_MODULES=… [SET=11a2|11c] node tools/browser/app-screens.mjs [only-this-substring]
 import fs from 'fs';
 import path from 'path';
 import { launch, check, done } from './_lib.mjs';
-import { openApp, SECTIONS, WIDTHS } from './app-fixtures.mjs';
+import { openApp, openOwner, SECTIONS, WIDTHS } from './app-fixtures.mjs';
 import { SHOTS_11A2 } from './app-shots-11a2.mjs';
+import { SHOTS_11C } from './owner-shots.mjs';
 
 const SET = process.env.SET || '11b';
-const OUT = process.env.OUT || path.join(process.cwd(), '.agent', 'dashboard-previews', SET);
+const OUT = process.env.OUT || path.join(process.cwd(), '.agent', SET === '11c' ? 'owner-previews' : 'dashboard-previews', SET);
 fs.mkdirSync(OUT, { recursive: true });
 const only = process.argv[2] || '';
 
 const shots = [];
 if (SET === '11a2') {
   shots.push(...SHOTS_11A2.map(s => ({ section: 'overview', ...s })));
+} else if (SET === '11c') {
+  shots.push(...SHOTS_11C.map(s => ({ owner: true, ...s })));
 } else {
   for (const section of SECTIONS) shots.push({ name: `growth-${section}`, state: 'growth', section });
   for (const state of ['loading', 'empty', 'setup', 'readonly', 'capped', 'error', 'owner', 'starter', 'pro']) shots.push({ name: `${state}-overview`, state, section: 'overview' });
@@ -40,7 +48,7 @@ for (const s of shots) {
   if (only && !s.name.includes(only)) continue;
   for (const [w, h] of WIDTHS) {
     if (s.widths && !s.widths.includes(w)) continue;
-    const p = await openApp(b, { state: s.state, section: s.section, width: w, height: h });
+    const p = s.owner ? await openOwner(b, { state: s.state, width: w, height: h }) : await openApp(b, { state: s.state, section: s.section, width: w, height: h });
     if (typeof s.act === 'function') {
       try {
         await s.act(p);

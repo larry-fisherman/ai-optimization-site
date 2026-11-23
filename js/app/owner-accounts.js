@@ -4,11 +4,13 @@
 // and GET /api/owner/account; the setup saves through POST /api/owner/account/setup, which applies the token API's
 // rules, and the notes through POST /api/owner/notes. Values travel only in api()'s `query` or a JSON body.
 // Every element is built with DOM methods and its text set with textContent.
-// Phase 11A-1 adds the open help requests above the table (GET /api/owner/help) with "Mark resolved" (POST
-// /api/owner/help/resolve), the "Help requested" flag and filter, who set the account up, the account's own help
-// requests, "Change website (keeps history)" with a confirm step (POST /api/owner/brand/domain), and each brand's
-// category and location in the setup form. A customer's help message is shown as text only.
+// Phase 11A-1 adds the "Help requested" flag and filter, who set the account up, the account's own help requests
+// with "Mark resolved" (POST /api/owner/help/resolve), "Change website (keeps history)" with a confirm step (POST
+// /api/owner/brand/domain), and each brand's category and location in the setup form. A customer's help message is
+// shown as text only. Phase 11C: this is the Accounts section of the app shell; the open requests across accounts
+// moved to their own section (owner-help.js), and "Back to accounts" returns from one account to the table.
 import { api } from './api.js';
+import { isPlainClick } from './shell.js';
 import {
   el, planName, statusLabel, isRunning, formatUsd, formatWhen, latestReportText, usedOf, monthName, reportStatusLabel,
   SORT_KEYS, sortAccounts, nextSort, filterAccounts,
@@ -21,7 +23,7 @@ import {
 let uidCount = 0;
 const uid = () => `owner-f${++uidCount}`;
 
-export function initAccounts(root, { signedOut, openReport, onReportsChanged }) {
+export function initAccounts(root, { signedOut, openReport, onReportsChanged, onHelpChanged }) {
   const $ = sel => root.querySelector(sel);
   const listCard = $('[data-owner-list]');
   const listState = $('[data-owner-list-state]');
@@ -34,9 +36,6 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged }) 
   const accountBody = $('[data-oa-body]');
   const sortButtons = [...root.querySelectorAll('[data-owner-sort]')];
   const helpOnly = $('[data-owner-help-only]');
-  const helpCard = $('[data-owner-help]');
-  const helpListState = $('[data-owner-help-state]');
-  const helpList = $('[data-owner-help-list]');
 
   let accounts = [];
   let sort = null;
@@ -69,8 +68,7 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged }) 
   }
 
   async function load() {
-    loadHelp();
-    say(listState, 'Loading accounts…');
+    if (!accounts.length) say(listState, 'Loading accounts…');
     try {
       const res = await api('/api/owner/accounts', { stayOn401: true });
       if (res.status === 401) { signedOut(); return; }
@@ -127,18 +125,26 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged }) 
 
   // --- One account ---
 
-  $('[data-owner-back]').addEventListener('click', () => {
+  // Back to accounts: a link to /owner (so a new tab opens the owner area); a plain click shows the table again and
+  // puts focus back on the address that opened the account, or on the page's heading when it was opened elsewhere.
+  $('[data-owner-back]').addEventListener('click', e => {
+    if (!isPlainClick(e)) return;
+    e.preventDefault();
+    showList();
+    if (opener && opener.isConnected) opener.focus();
+    else root.querySelector('[data-app-title]')?.focus();
+  });
+
+  // The table in place of the open account (also when "Accounts" is chosen in the nav while an account is open).
+  function showList() {
     accountBox.hidden = true;
     listCard.hidden = false;
-    helpCard.hidden = false;
     current = null;
-    if (opener && opener.isConnected) opener.focus();
-  });
+  }
 
   async function openAccount(id, button) {
     opener = button || null;
     listCard.hidden = true;
-    helpCard.hidden = true;
     accountBox.hidden = false;
     accountBody.hidden = true;
     say(accountState, 'Loading the account…');
@@ -462,38 +468,17 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged }) 
     }
   });
 
-  // --- Help requests (Phase 11A-1) ---
+  // --- The account's help requests (Phase 11A-1) ---
 
-  // The open requests across accounts, above the table.
-  async function loadHelp() {
-    say(helpListState, 'Loading help requests…');
-    try {
-      const res = await api('/api/owner/help', { stayOn401: true });
-      if (res.status === 401) { signedOut(); return; }
-      if (!res.ok) throw new Error(`help ${res.status}`);
-      const requests = res.data.requests || [];
-      helpList.replaceChildren(...requests.map(r => helpItem(r, true)));
-      const more = res.data.truncated ? ' The newest 100 are shown.' : '';
-      say(helpListState, requests.length ? `${requests.length} open.${more}` : 'No open help requests.');
-    } catch (err) {
-      console.error(err);
-      fail(helpListState, 'Sorry, the help requests didn’t load. Refresh the page to try again.');
-    }
-  }
-
-  // One request: who (across accounts) or when, the topic, the customer's message as text, and its buttons.
-  function helpItem(r, acrossAccounts) {
+  // One request: when and the topic, the customer's message as text, open or resolved, and "Mark resolved".
+  function helpItem(r) {
     const li = el('li', 'owner__list-item');
     const main = el('div', 'owner__list-main');
-    main.append(el('p', null, helpLine(r, acrossAccounts)), el('p', 'dash__note', r.message || 'No message.'));
-    if (!acrossAccounts) main.append(el('p', r.resolvedAt ? 'dash__note' : 'dash__note owner__flag', helpState(r)));
+    main.append(el('p', null, helpLine(r)), el('p', 'dash__note', r.message || 'No message.'));
+    main.append(el('p', r.resolvedAt ? 'dash__note' : 'dash__note owner__flag', helpState(r)));
     li.append(main);
-    if (acrossAccounts) {
-      const openIt = smallButton('Open account', `Open account #${r.accountId}`, () => openAccount(r.accountId, null), 'owner__link-button');
-      li.append(openIt);
-    }
     if (!r.resolvedAt) {
-      const resolve = smallButton('Mark resolved', `Mark the ${helpLine(r)} request resolved`, () => resolveHelp(r, resolve, acrossAccounts ? helpListState : $('[data-oa-help-state]')), 'owner__link-button');
+      const resolve = smallButton('Mark resolved', `Mark resolved: ${helpLine(r)}`, () => resolveHelp(r, resolve, $('[data-oa-help-state]')), 'owner__link-button');
       li.append(resolve);
     }
     return li;
@@ -518,6 +503,7 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged }) 
         renderAccountHelp();
       }
       load();
+      onHelpChanged();
     } catch (err) {
       console.error(err);
       fail(state, 'Not saved: the request failed. Please try again.');
@@ -532,7 +518,7 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged }) 
     $('[data-oa-help-note]').textContent = list.length
       ? `${open} open. The latest ${list.length === 1 ? 'request' : `${list.length} requests`}, newest first.`
       : 'This customer has not asked for help.';
-    $('[data-oa-help]').replaceChildren(...list.map(h => helpItem(h, false)));
+    $('[data-oa-help]').replaceChildren(...list.map(helpItem));
   }
 
   // --- Change website and Rename brand (keep history) ---
@@ -551,7 +537,7 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged }) 
   const BRAND_ACTIONS = [
     {
       start: 'Change website (keeps history)',
-      startLabel: b => `Change the website of ${b.name}`,
+      startLabel: b => `Change website (keeps history): ${b.name}`,
       label: b => `New website for ${b.name}`,
       max: 300,
       placeholder: 'newsite.com',
@@ -568,7 +554,7 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged }) 
     },
     {
       start: 'Rename brand',
-      startLabel: b => `Rename ${b.name}`,
+      startLabel: b => `Rename brand: ${b.name}`,
       label: b => `New name for ${b.name}`,
       max: MAX_NAME * 2,
       placeholder: 'Brand name',
@@ -647,7 +633,7 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged }) 
         reset();
         change.disabled = false;
       }
-    }, 'button button--pill button--sm');
+    }, 'btn btn--primary');
     const cancel = smallButton('Cancel', null, () => {
       reset();
       input.value = '';
@@ -806,6 +792,10 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged }) 
 
   return {
     load,
+    // One account, opened from elsewhere (the Help requests section): focus goes to its address once it has loaded.
+    open: id => openAccount(id, null),
+    showList,
+    isOpen: () => !accountBox.hidden,
     // After a report is sent: the table's latest report, and the open account's list.
     async refresh() {
       load();

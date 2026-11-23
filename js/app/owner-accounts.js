@@ -94,6 +94,16 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged, on
     else say(listState, filter.value.trim() || helpOnly.checked ? `${shown.length} of ${accounts.length} shown.` : '');
   }
 
+  // "22 Nov 2026, 06:41 UTC" as two unbreakable parts, so a narrow column wraps between the date and the time only.
+  function whenCell(iso) {
+    const td = el('td', 'owner__when');
+    const text = formatWhen(iso);
+    const cut = text.indexOf(', ');
+    if (cut < 0) td.append(el('span', null, text));
+    else td.append(el('span', null, text.slice(0, cut + 1)), ' ', el('span', null, text.slice(cut + 2)));
+    return td;
+  }
+
   function accountRow(a) {
     const tr = el('tr');
     const th = el('th');
@@ -116,7 +126,7 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged, on
       setup,
       el('td', 'dash__num', String(a.brands)),
       el('td', 'dash__num', usedOf(a.promptsUsed, a.promptsAllowed)),
-      el('td', 'owner__nowrap', formatWhen(a.lastCheckAt)),
+      whenCell(a.lastCheckAt),
       el('td', 'dash__num', formatUsd(a.spendUsd)),
       el('td', null, latestReportText(a.latestReport)),
     );
@@ -179,9 +189,9 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged, on
       fact('Plan', planName(a.tier)),
       fact('Status', statusLabel(a.status)),
       fact('Set up', setupByText(a.setupBy, a.setupAt)),
-      fact('Prompts', usedOf(a.promptsUsed, a.limits ? a.limits.prompts : null)),
+      fact('Questions', usedOf(a.promptsUsed, a.limits ? a.limits.prompts : null)),
       fact('Brands', usedOf(current.brands.length, a.limits ? a.limits.brands : null)),
-      fact('Engines', engines.length ? engines.join(', ') : 'None'),
+      fact('AI assistants', engines.length ? engines.join(', ') : 'None'),
       fact('Spend this month', formatUsd(a.spendUsd)),
       fact('Last check', formatWhen(a.lastCheckAt)),
       fact('Stripe customer', a.customerId || 'None (set up by hand)'),
@@ -233,12 +243,12 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged, on
 
   function renderChecks() {
     const c = current.checks;
-    $('[data-oa-checks-note]').textContent = `Checks stored from ${c.from} to ${c.to} (UTC), by engine: ok, failed and skipped.`;
+    $('[data-oa-checks-note]').textContent = `Checks stored from ${c.from} to ${c.to} (UTC), by AI assistant: ok, failed and skipped.`;
     const rows = checkTable(c.rows, current.account.engines, current.engineLabels);
     const body = $('[data-oa-checks]');
     if (!rows.length) {
       const tr = el('tr');
-      const td = el('td', 'owner__empty-cell', 'No engines on this plan.');
+      const td = el('td', 'owner__empty-cell', 'No AI assistants on this plan.');
       td.colSpan = 3;
       tr.append(td);
       body.replaceChildren(tr);
@@ -280,7 +290,7 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged, on
   function updateLimits() {
     const l = limits();
     const prompts = promptCount(model);
-    const parts = [`Prompts ${usedOf(prompts, l ? l.prompts : null)}`, `Brands ${usedOf(model.length, l ? l.brands : null)}`];
+    const parts = [`Questions ${usedOf(prompts, l ? l.prompts : null)}`, `Brands ${usedOf(model.length, l ? l.brands : null)}`];
     if (l) parts.push(`up to ${l.competitors} competitors a brand`);
     limitsLine.textContent = parts.join(' · ');
     limitsLine.classList.toggle('owner__limits--over', !!l && (prompts > l.prompts || model.length > l.brands));
@@ -345,13 +355,13 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged, on
 
     // Prompts: kind and text per row.
     const pHead = el('div', 'owner__sub-head');
-    pHead.append(el('h3', 'owner__sub-title', `Prompts (${b.prompts.length})`));
+    pHead.append(el('h3', 'owner__sub-title', `Questions (${b.prompts.length})`));
     fs.append(pHead);
     const pList = el('ol', 'owner__rows');
     b.prompts.forEach((p, j) => {
       const li = el('li', 'owner__row owner__row--prompt');
       const kindId = uid();
-      const kindLabel = el('label', 'visually-hidden', `Prompt ${j + 1}: what it asks about`);
+      const kindLabel = el('label', 'visually-hidden', `Question ${j + 1}: what it asks about`);
       kindLabel.htmlFor = kindId;
       const kind = el('select');
       kind.id = kindId;
@@ -364,15 +374,15 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged, on
       kind.addEventListener('change', () => { p.kind = kind.value; changed(); });
       const kindBox = el('div', 'owner__field owner__field--kind');
       kindBox.append(kindLabel, kind);
-      const text = textInput(`Prompt ${j + 1}`, p.text, v => { p.text = v; }, { hidden: true, max: MAX_PROMPT, cls: 'owner__field owner__field--grow', placeholder: 'The question asked, word for word' });
-      li.append(kindBox, text.box, smallButton('Remove', `Remove prompt ${j + 1}`, () => {
+      const text = textInput(`Question ${j + 1}`, p.text, v => { p.text = v; }, { hidden: true, max: MAX_PROMPT, cls: 'owner__field owner__field--grow', placeholder: 'The question asked, word for word' });
+      li.append(kindBox, text.box, smallButton('Remove', `Remove question ${j + 1}`, () => {
         b.prompts.splice(j, 1);
         rerender(box => box.querySelectorAll('fieldset')[i]?.querySelector('.owner__add--prompt'));
       }));
       pList.append(li);
     });
     fs.append(pList);
-    const addPrompt = smallButton('Add a prompt', null, () => {
+    const addPrompt = smallButton('Add a question', null, () => {
       b.prompts.push(emptyPrompt());
       rerender(box => [...box.querySelectorAll('fieldset')[i].querySelectorAll('.owner__row--prompt input')].pop());
     }, 'owner__add');
@@ -458,7 +468,7 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged, on
       renderSetup();
       renderNotesForm();
       const n = res.data.account.promptsUsed;
-      say(saveState, `Saved: ${n} ${n === 1 ? 'prompt' : 'prompts'} across ${res.data.brands.length} ${res.data.brands.length === 1 ? 'brand' : 'brands'}.`);
+      say(saveState, `Saved: ${n} ${n === 1 ? 'question' : 'questions'} across ${res.data.brands.length} ${res.data.brands.length === 1 ? 'brand' : 'brands'}.`);
       load(); // the table's figures
     } catch (err) {
       console.error(err);
@@ -708,7 +718,7 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged, on
       text.type = 'text';
       text.id = tid;
       text.maxLength = MAX_NOTE;
-      text.placeholder = 'What the engine says, and what is wrong or right about it';
+      text.placeholder = 'What the AI assistant says, and what is wrong or right about it';
       const statusBox = el('div', 'owner__field owner__field--kind');
       statusBox.append(slab, status);
       const textBox = el('div', 'owner__field owner__field--grow');
@@ -718,7 +728,7 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged, on
       return { engine, status, text, row };
     });
     reviewsBox.replaceChildren(...reviews.map(r => r.row));
-    if (!reviews.length) reviewsBox.append(el('p', 'dash__note', 'No engines on this plan.'));
+    if (!reviews.length) reviewsBox.append(el('p', 'dash__note', 'No AI assistants on this plan.'));
     if (disabled) say(notesState, 'Add a brand to the setup first.');
     else loadNotes();
   }

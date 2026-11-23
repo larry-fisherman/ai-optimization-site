@@ -59,11 +59,11 @@ test('chart: summary is counts only, for each kind of check apart, and names the
   const points = [{ day: '2026-11-15', named: 4, notNamed: 4, checks: 8 }, { day: '2026-11-16', named: 1, notNamed: 1, checks: 2 }];
   const kinds = { search: { named: 1, checks: 2, days: 1 }, plain: { named: 4, checks: 8, days: 1 } };
   const s = chartSummary(points, ['Claude', 'ChatGPT (via API)', 'Gemini'], kinds);
-  assert.match(s, /15 Nov 2026 to 16 Nov 2026, Claude, ChatGPT \(via API\) and Gemini\. With live web search: named in 1 of 2 category checks on 1 day, each marked with a triangle under its bar\. From built-in knowledge: named in 4 of 8 category checks on 1 day\./);
+  assert.match(s, /15 Nov 2026 to 16 Nov 2026, Claude, ChatGPT \(via API\) and Gemini\. With live web search: named in 1 of 2 checks on 1 day, each marked with a triangle under its bar\. From built-in knowledge: named in 4 of 8 checks on 1 day\./);
   assert.doesNotMatch(s, /named in 5 of 10/, 'never the two kinds added together');
   assert.doesNotMatch(s, /\d\s?(%|percent)/);
   const none = chartSummary([{ day: '2026-11-15', named: 0, notNamed: 0, checks: 0 }], ['Claude']);
-  assert.match(none, /With live web search: no category checks in this period\. From built-in knowledge: no category checks in this period\./);
+  assert.match(none, /With live web search: no checks in this period\. From built-in knowledge: no checks in this period\./);
   assert.equal(joinList(['A']), 'A');
   assert.equal(joinList(['A', 'B']), 'A and B');
 });
@@ -288,7 +288,7 @@ test('chart: searchDayList marks the days with answered search checks, for the c
   // the summary says how many search days are marked, as a count
   const points = chartPoints(daily, window);
   const kinds = { search: { named: 2, checks: 4, days: 2 }, plain: { named: 0, checks: 0, days: 0 } };
-  assert.match(chartSummary(points, ['Claude'], kinds), /named in 2 of 4 category checks on 2 days, each marked with a triangle under its bar\./);
+  assert.match(chartSummary(points, ['Claude'], kinds), /named in 2 of 4 checks on 2 days, each marked with a triangle under its bar\./);
   assert.doesNotMatch(chartSummary(points, ['Claude']), /triangle/);
 });
 

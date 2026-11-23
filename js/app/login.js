@@ -14,7 +14,7 @@ import { linkArrived, takeLinkToken, showRequestForm } from './token.js';
 const BAD_LINK = 'This sign-in link has expired or is no longer valid. Ask for a new one below.';
 const FAILED = 'Sorry, that didn’t work. Please try again, or email contact@legibletechnologies.com.';
 const NO_COOKIE = 'Your browser did not keep the sign-in, so we could not open your dashboard. This usually means cookies are blocked for this site. Allow cookies for this site and ask for a new link below, or email contact@legibletechnologies.com.';
-const SENT = 'If that address has a Legible account, a sign-in link is on its way. The link expires in 15 minutes, so use the newest email.';
+const SENT = 'If that address has a Legible account, a sign-in link is on its way. It expires in 15 minutes.';
 
 export function initLogin(root) {
   const form = root.querySelector('[data-login-form]');

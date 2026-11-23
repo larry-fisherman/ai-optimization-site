@@ -41,9 +41,9 @@ export const SETUP_DONE_SUBJECT = id => `Customer set up: account ${id}`;
 export const HELP_SUBJECT = id => `Help requested: account ${id}`;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-// Draft wording for the page (11D reviews it with the rest of the customer copy).
+// Wording approved by the owner (11D, O29, 2026-11-23).
 const MSG = {
-  read_only: 'Your plan is not active at the moment, so your questions cannot be changed. Your past results stay readable.',
+  read_only: 'Your subscription is not active at the moment, so your questions cannot be changed. Your past results stay readable.',
   setup_changed: 'This setup was changed in another window or by Legible. Reload to see the latest version.',
   setup_incomplete: 'Add your business and at least one question before you start your checks.',
   edit_limit: `You have saved changes ${SAVES_PER_DAY} times today, the most allowed in one day. You can save again after midnight UTC.`,
@@ -268,7 +268,7 @@ export async function handleSuggest(request, env, ctx, account, deps = {}) {
 
 // --- POST /api/dashboard/help ---
 
-const TOPIC_WORDS = Object.freeze({ setup: 'Setting up', questions: 'Questions', website: 'Website change', other: 'Something else' });
+const TOPIC_WORDS = Object.freeze({ setup: 'Setting up', questions: 'Questions', website: 'Name or website change', other: 'Something else' });
 
 // The owner's email for a help request: who, their plan and whether they are set up, the topic and the message.
 // Every line is escaped in the HTML part (notifyOwner).

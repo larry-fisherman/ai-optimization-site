@@ -230,7 +230,7 @@ test('checkout.session.completed: the account is created, the customer gets a we
   assert.deepEqual({ ...account, id: undefined }, { id: undefined, customer_id: 'cus_A', email: 'Buyer@Legible.test', normalised_email: 'buyer@legible.test', tier: 'growth', status: 'active', setup_at: null, inactive_since: null });
 
   const [welcome] = customer(w.net, 'Buyer@Legible.test');
-  assert.equal(welcome.subject, 'Welcome to Legible: your dashboard sign-in');
+  assert.equal(welcome.subject, 'Welcome to Legible: sign in and set up your checks');
   assert.equal(welcome.subject, WELCOME_SUBJECT);
   const token = welcome.text.match(/^https:\/\/staging\.site\.test\/login#t=([A-Za-z0-9_-]{43})$/m)[1];
   assert.deepEqual(welcome.text.split('\n'), [
@@ -242,15 +242,16 @@ test('checkout.session.completed: the account is created, the customer gets a we
     '',
     `https://staging.site.test/login#t=${token}`,
     '',
-    'This link is valid for 24 hours.',
+    'This link is valid for 24 hours, and it works until then, so don’t forward this email: anyone with the link can sign in.',
     '',
     'There’s no password to remember. If you’re signed out later, or use another device, enter your email on the sign-in page and we’ll send you a fresh link:',
     'https://staging.site.test/login',
     '',
-    'When you open your dashboard, a short setup asks about your business and suggests questions to check. Your daily checks start after you finish it. If you’d like help, choose Get help from Legible.',
+    'When you open your dashboard, a short setup asks about your business and suggests questions to check. It takes a few minutes. Your daily checks start at the next daily run (06:00 UTC) after you finish. If you’d like help at any step, choose Get help from Legible in the dashboard.',
     '',
     '--',
     'Legible Technologies',
+    '7920 Minnetonka Blvd, St. Louis Park, MN 55426, United States',
     'Your dashboard: https://legibletechnologies.com/dashboard', // no SITE_URL in this env: the production site
     'Questions: contact@legibletechnologies.com',
     'You’re receiving this because you subscribed to a Legible plan.',
@@ -271,10 +272,10 @@ test('checkout.session.completed: the account is created, the customer gets a we
   assert.ok(link.created_at >= before && link.used_at === null);
 
   const [notice] = owner(w.net);
-  assert.equal(notice.subject, 'New customer');
+  assert.equal(notice.subject, `New customer: account ${account.id}`);
   assert.deepEqual(notice.text.split('\n'), [
     'Event: checkout.session.completed', 'Customer: cus_A', 'Tier: growth', 'Status: active', 'Email: Buyer@Legible.test',
-    'New customer', `Account id: ${account.id}`, 'Email: Buyer@Legible.test', 'Tier: growth', 'Welcome email: sent',
+    `New customer: account ${account.id}`, `Account id: ${account.id}`, 'Email: Buyer@Legible.test', 'Plan: Growth', 'Welcome email: sent',
     'The customer sets up their own business, competitors and questions from the dashboard. You will get a "Customer set up" email when they finish, and a "Help requested" email if they ask for help.',
     'Review or edit their setup in the owner area: https://staging.site.test/owner',
     `For Enterprise or a manual setup: node tools/admin.mjs setup <file.json>, with "accountId": ${account.id} in the file.`,
@@ -465,7 +466,7 @@ test('out of order: a newer subscription update stored first, then the older che
   assert.equal(accounts.length, 1);
   assert.deepEqual([accounts[0].status, accounts[0].tier, accounts[0].normalised_email, accounts[0].inactive_since], ['past_due', 'pro', 'late@legible.test', null]);
   assert.equal(customer(w.net, 'late@legible.test').length, 1, 'one welcome');
-  assert.equal(owner(w.net).at(-1).subject, 'New customer');
+  assert.equal(owner(w.net).at(-1).subject, `New customer: account ${accounts[0].id}`);
   // A replay sends nothing; a later email never replaces the stored one.
   const before = w.net.mail.length;
   assert.equal((await (await w.send('checkout.session.completed', checkout('cus_late', 'late@legible.test', 'pro'), { created: 1700000000, id: 'evt_late_checkout' })).json()).duplicate, true);

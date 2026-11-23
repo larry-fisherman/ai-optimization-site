@@ -238,9 +238,9 @@ export async function buildReport(env, brandId, month, context) {
 // built before web search days), or a month with no answered search check, renders exactly as before, with the
 // disclaimer of that time (showsModes).
 
-export const MONTHLY_DISCLAIMER = 'How these results are made: on Mondays and Fridays (UTC) each assistant is asked with live web search, so its answers reflect what it finds online; on the other days it answers from its built-in knowledge. Either way, its answers may differ from what its own app shows a person. “Named” and “recognised” are simple text checks on each answer. These are observations of what the assistants answered this month, not a guarantee of what they will answer.';
+export const MONTHLY_DISCLAIMER = 'How these results are made: each assistant is asked through its API. On Mondays and Fridays (UTC) it is asked with live web search, so its answers reflect what it finds online; on the other days it answers from its built-in knowledge. Either way, its answers may differ from what its own app shows a person. “Named” and “recognised” are simple text checks on each answer. These are observations of what the assistants answered this month, not a guarantee of what they will answer.';
 // The disclaimer of the reports built before web search days, kept for their stored drafts.
-export const MONTHLY_DISCLAIMER_PLAIN = 'How these results are made: each engine is asked through its API, without live web search, so its answers may differ from what the engine’s own app shows. “Named” and “recognised” are simple text checks on each answer. These are observations of what the assistants answered this month, not a guarantee of what they will answer.';
+export const MONTHLY_DISCLAIMER_PLAIN = 'How these results are made: each AI assistant is asked through its API, without live web search, so its answers may differ from what the assistant’s own app shows. “Named” and “recognised” are simple text checks on each answer. These are observations of what the assistants answered this month, not a guarantee of what they will answer.';
 export const SEARCH_LABEL = 'With live web search';
 export const PLAIN_LABEL = 'From built-in knowledge';
 export const CITED_TITLE = 'Where your site was cited';
@@ -750,9 +750,9 @@ export async function handleReportDeadLetter(env, body, deps = {}) {
   return res.meta.changes ? 'failed' : 'duplicate';
 }
 
-// The owner's "drafts ready" email for a month: the drafts and failed reports, with what to run. DRAFT wording
-// for the owner to approve (O17). Returns { subject, lines }.
-export function noticeLines(month, reports, mode) {
+// The owner's "drafts ready" email for a month: the drafts and failed reports, with what to do. `owner` is the
+// owner area's address on this environment's site. Wording approved in 11D (O29). Returns { subject, lines }.
+export function noticeLines(month, reports, mode, owner = `${siteUrl()}/owner`) {
   const label = monthLabel(month);
   const drafts = reports.filter(r => r.status === 'draft');
   const failed = reports.filter(r => r.status === 'failed');
@@ -764,10 +764,7 @@ export function noticeLines(month, reports, mode) {
   if (failed.length) lines.push('', 'Could not be built:', ...failed.map(item));
   lines.push(
     '',
-    'For each draft:',
-    '1. Add the team’s findings, recommendations and description review for that brand and month: node tools/admin.mjs notes <file.json> (see tools/notes.example.json; brandId is the brand number above)',
-    '2. Read the report as the customer will get it: node tools/admin.mjs report-preview <id>',
-    '3. Send it to the customer: node tools/admin.mjs report-send <id>',
+    `For each draft: add the team’s notes, preview it and send it in the owner area (Reports): ${owner}. The command-line steps still work: node tools/admin.mjs notes, report-preview and report-send.`,
     'Sending uses the notes as they are at that moment, and sends each report once.',
     `All of the month’s reports: node tools/admin.mjs report-list ${month}`,
   );
@@ -790,7 +787,7 @@ export async function handleReportNotice(env, body, deps = {}) {
     WHERE r.month = ? AND r.status IN ('draft', 'failed') ORDER BY r.id LIMIT ${LIST_MAX}`).bind(month).all()).results;
   if (!reports.length) return 'none';
   if (!env.OWNER_NOTIFY_EMAIL) return 'off';
-  const { subject, lines } = noticeLines(month, reports, sendMode(env));
+  const { subject, lines } = noticeLines(month, reports, sendMode(env), `${siteUrl(env)}/owner`);
   await sendEmail(env, { to: env.OWNER_NOTIFY_EMAIL, subject, html: `<p>${lines.map(escapeHtml).join('<br>')}</p>`, text: lines.join('\n') }, deps.fetch || fetch);
   return 'sent';
 }

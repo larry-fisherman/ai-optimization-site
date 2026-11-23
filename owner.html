@@ -118,7 +118,7 @@
                       <th scope="col" aria-sort="none"><button class="owner__sort" type="button" data-owner-sort="status">Status</button></th>
                       <th scope="col">Set up</th>
                       <th scope="col" class="dash__num">Brands</th>
-                      <th scope="col" class="dash__num">Prompts</th>
+                      <th scope="col" class="dash__num">Questions</th>
                       <th scope="col" aria-sort="none"><button class="owner__sort" type="button" data-owner-sort="lastCheck">Last check</button></th>
                       <th scope="col" class="dash__num" aria-sort="none"><button class="owner__sort" type="button" data-owner-sort="spend">Spend this month</button></th>
                       <th scope="col">Latest report</th>
@@ -163,10 +163,10 @@
                       <p class="dash__note" data-oa-checks-note></p>
                     </div>
                   </div>
-                  <div class="table-scroll" role="region" aria-label="Recent checks by engine, scrollable table" tabindex="0">
+                  <div class="table-scroll" role="region" aria-label="Recent checks by AI assistant, scrollable table" tabindex="0">
                     <table class="data-table">
-                      <caption class="visually-hidden">Checks stored in the last 7 days, by engine and kind of check</caption>
-                      <thead><tr><th scope="col">Engine</th><th scope="col">With live web search</th><th scope="col">From built-in knowledge</th></tr></thead>
+                      <caption class="visually-hidden">Checks stored in the last 7 days, by AI assistant and kind of check</caption>
+                      <thead><tr><th scope="col">AI assistant</th><th scope="col">With live web search</th><th scope="col">From built-in knowledge</th></tr></thead>
                       <tbody data-oa-checks></tbody>
                     </table>
                   </div>
@@ -183,7 +183,7 @@
                   <div class="card__head">
                     <div>
                       <h2 class="card__title" id="oa-setup-title">Setup</h2>
-                      <p class="dash__note">The brands, prompts and competitors checked every day. Saving replaces the whole setup, as the token API does: a prompt kept word for word keeps its history; one removed is switched off, not deleted.</p>
+                      <p class="dash__note">The brands, questions and competitors checked every day. Saving replaces the whole setup, as the token API does: a question kept word for word, with the same type, keeps its history; one removed is switched off, not deleted.</p>
                     </div>
                     <p class="owner__limits" aria-live="polite" data-oa-limits></p>
                   </div>
@@ -232,7 +232,7 @@
                       <textarea id="oa-recommendations" rows="4" data-oa-recommendations></textarea>
                     </div>
                     <fieldset class="owner__fieldset">
-                      <legend>How each engine describes the brand</legend>
+                      <legend>How each AI assistant describes the brand</legend>
                       <div class="owner__reviews" data-oa-reviews></div>
                     </fieldset>
                     <div class="owner__save">

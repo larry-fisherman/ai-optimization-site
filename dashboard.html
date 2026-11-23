@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Your dashboard — Legible</title>
-  <meta name="description" content="The Legible customer dashboard: your account, your plan and the results of your daily checks. Sign-in required.">
+  <meta name="description" content="The Legible customer dashboard: the results of your daily checks, your questions and your account. Sign-in required.">
   <!-- Customer dashboard: noindex, no canonical, not in the sitemap (NOINDEX_PAGES in tests/test_site.py). Filled in by js/app/ after sign-in; holds no account data itself. -->
   <meta name="robots" content="noindex">
   <meta name="theme-color" content="#071A2E">
@@ -99,7 +99,7 @@
 
         <div class="dash" data-app-dash>
           <div class="dash__banners">
-            <p class="dash__banner" data-app-readonly hidden>Daily checks are paused because your subscription is not active. The results collected so far are shown below and no new ones will be added. To restart the checks, use Manage subscription in the account menu or email <a href="mailto:contact@legibletechnologies.com">contact@legibletechnologies.com</a>.</p>
+            <p class="dash__banner" data-app-readonly hidden>Daily checks are paused because your subscription is not active. The results collected so far stay readable here, and no new ones will be added. To restart the checks, open Manage subscription in the account menu; if your subscription has ended, choose Get help from Legible and we will help you start again. Your account and its results are deleted 30 days after the subscription stopped.</p>
             <p class="dash__banner" data-app-capped hidden>Some checks in this period were paused by a spending limit on our side. Your results for those checks are missing; Legible has been notified and will be in touch.</p>
             <p class="dash__banner" data-app-no-brands hidden></p>
           </div>
@@ -175,7 +175,7 @@
                   <legend class="visually-hidden">Answers shown in the table</legend>
                 </fieldset>
                 <p class="dash__note" data-app-grid-view-note></p>
-                <p class="dash__note">Each cell shows the latest result and on how many of the days checked the result was positive. Choose a cell to read that day’s answers and the sources they listed. <span data-app-grid-window></span></p>
+                <p class="dash__note">Each cell shows the latest result, and on how many of the days checked the answer named or recognised you. Choose a cell to read that day’s answers and the sources they listed. <span data-app-grid-window></span></p>
                 <div class="table-scroll" role="region" aria-label="Results by question and AI assistant, scrollable table" tabindex="0">
                   <table class="data-table dash__grid">
                     <caption class="visually-hidden">Latest result per question and AI assistant</caption>
@@ -264,7 +264,7 @@
                     <li class="meter" data-editor-saves></li>
                   </ul>
                 </div>
-                <p class="editor__rule">Changes apply from the next daily check. A question you remove stops being checked straight away; its past results stay visible here until they are 90 days old.</p>
+                <p class="editor__rule">Changes apply from the next daily check (06:00 UTC). A question you remove stops being checked straight away; its past results stay in Results by question until they are 90 days old.</p>
               </div>
               <p class="dash__state" role="status" aria-live="polite" data-editor-state></p>
               <div class="skel" aria-hidden="true" data-editor-skeleton>
@@ -278,7 +278,7 @@
               </div>
               <div class="card" data-editor-removed-card hidden>
                 <h2 class="card__title">Removed questions</h2>
-                <p class="dash__note">These questions are no longer checked. Their past results stay in Results by question until they are 90 days old. To check one again, add it back with the same words, and its history comes back with it.</p>
+                <p class="dash__note">These questions are no longer checked. Their past results stay in Results by question until they are 90 days old. To check one again, add it back with the same words and the same type (about your field or about your business), and its history comes back with it.</p>
                 <ul class="removed" data-editor-removed></ul>
               </div>
               <div class="savebar" data-editor-savebar>
@@ -329,7 +329,7 @@
             <div class="dash__stack view__part">
               <div class="card">
                 <h2 class="card__title">How the checks work</h2>
-                <p class="dash__note dash__note--body">Every day, each question on your plan is put to each AI assistant on your plan through its API. On live web search days the assistants look things up online and list their sources; on the other days they answer from built-in knowledge. Each answer is checked for your brand’s name, so the dashboard counts how many answers named or recognised you. The two kinds of answer are always counted apart.</p>
+                <p class="dash__note dash__note--body">Every day, each question on your plan is put to each AI assistant on your plan through its API. On live web search days the assistants look things up online and list their sources; on the other days they answer from built-in knowledge. Each answer is checked for your business name, the other names you gave and your website address, so the dashboard counts how many answers named or recognised you. The two kinds of answer are always counted apart.</p>
                 <p><a class="link-arrow" href="/methodology#plans">How the checks work, in full</a></p>
               </div>
               <div class="card">
@@ -365,7 +365,7 @@
                   <div class="field">
                     <label class="field__label" for="wz-domain">Website</label>
                     <input class="field__input" id="wz-domain" type="text" inputmode="url" maxlength="253" autocomplete="url" autocapitalize="none" spellcheck="false" placeholder="yourbusiness.com" aria-describedby="wz-domain-hint wz-domain-error" data-wizard-field="domain">
-                    <p class="field__hint" id="wz-domain-hint">On web search days we count the answers that cite a page of this site.</p>
+                    <p class="field__hint" id="wz-domain-hint">On live web search days, we count the answers that list a page of this site as a source.</p>
                     <p class="field__error" id="wz-domain-error" data-wizard-error="domain"></p>
                   </div>
                   <div class="field">
@@ -383,11 +383,11 @@
                   <div class="field field--wide">
                     <label class="field__label" for="wz-aliases">Other names people use <span class="field__optional">(optional)</span></label>
                     <input class="field__input" id="wz-aliases" type="text" aria-describedby="wz-aliases-hint wz-aliases-error" data-wizard-field="aliases">
-                    <p class="field__hint" id="wz-aliases-hint">Separate them with commas, for example a short name or a former name. An answer that uses one counts as naming you.</p>
+                    <p class="field__hint" id="wz-aliases-hint">Separate them with commas, for example a short name or a former name, each at least 3 characters. An answer that uses one counts as naming you.</p>
                     <p class="field__error" id="wz-aliases-error" data-wizard-error="aliases"></p>
                   </div>
                 </div>
-                <p class="wizard__note" data-wizard-lock-note>Once your checks start, the business name and website can only be changed by Legible, so that your results stay with the right business. Ask us at any time.</p>
+                <p class="wizard__note" data-wizard-lock-note>When you finish setup, the business name and website are locked, so that your results stay with the right business. After that, only Legible can change them: ask us at any time.</p>
               </div>
 
               <div class="wizard__step" data-wizard-step="2" hidden>
@@ -397,7 +397,7 @@
                 <div class="skel" aria-hidden="true" data-wizard-skeleton>
                   <div class="skel__row"></div><div class="skel__row"></div><div class="skel__row"></div>
                 </div>
-                <p class="wizard__ai-note" data-wizard-ai-note hidden>Suggested automatically: check each one before you keep it.</p>
+                <p class="wizard__ai-note" data-wizard-ai-note hidden>Suggested automatically by Claude (Anthropic) from your business name, website, what you do and where your customers are. Check each one before you keep it.</p>
                 <fieldset class="choices" data-wizard-group="category">
                   <legend class="choices__title">About your field</legend>
                   <p class="dash__note">Questions someone might ask when looking for a business like yours.</p>
@@ -430,7 +430,7 @@
               </div>
 
               <div class="wizard__step" data-wizard-step="3" hidden>
-                <p class="wizard__text">Optional. List up to <span data-wizard-competitor-max>10</span> businesses you compete with, so they are marked in your results. The assistants’ answers are checked for every other name they give anyway.</p>
+                <p class="wizard__text">Optional. List up to <span data-wizard-competitor-max>10</span> businesses you compete with, so they are marked in your results. The other names the assistants give in answers to questions about your field are listed either way.</p>
                 <ul class="rows" data-wizard-competitors></ul>
                 <p class="field__error" data-wizard-error="competitors"></p>
                 <p><button class="btn" type="button" data-wizard-competitor-add><span aria-hidden="true">+</span> Add a competitor</button></p>
@@ -487,7 +487,8 @@
                 </div>
                 <div class="field">
                   <label class="field__label" for="help-message">Your message <span class="field__optional">(optional)</span></label>
-                  <textarea class="field__input field__input--area" id="help-message" rows="6" maxlength="1000" aria-describedby="help-count help-error" data-help-message></textarea>
+                  <p class="field__hint" id="help-message-hint">Please don’t include passwords or other people’s personal details.</p>
+                  <textarea class="field__input field__input--area" id="help-message" rows="6" maxlength="1000" aria-describedby="help-message-hint help-count help-error" data-help-message></textarea>
                   <p class="field__hint" id="help-count" data-help-count>0 of 1,000 characters</p>
                 </div>
                 <p class="form-alert" id="help-error" role="alert" data-help-error></p>
@@ -506,7 +507,7 @@
         </div>
 
         <div class="dash__foot">
-          <p>How these results are made: each engine is asked through its API. Results marked “With live web search” come from the checks on Mondays and Fridays (UTC), and more often on Pro, when each assistant looks things up online, so they reflect what it finds there. Results marked “From built-in knowledge” come from the other days, when it answers without looking anything up. Either way, the answers can differ from what the engines’ own apps show a person. “Named” and “recognised” are simple text checks on each answer, not a judgement of what the answer says. “Your site cited as a source” counts the search answers that listed a page of your website among their sources. <a href="/methodology#plans">How the checks work</a>.</p>
+          <p>How these results are made: each AI assistant is asked through its API. Results marked “With live web search” come from the checks on Mondays and Fridays (UTC), and more often on Pro and Enterprise, when each assistant looks things up online, so they reflect what it finds there. Results marked “From built-in knowledge” come from the other days, when it answers without looking anything up. Either way, the answers can differ from what the assistants’ own apps show a person. “Named” and “recognised” are simple text checks on each answer, not a judgement of what the answer says. “Your site cited as a source” counts the search answers that listed a page of your website among their sources. <a href="/methodology#plans">How the checks work</a>.</p>
         </div>
         <p class="audit-form__fallback">The dashboard needs JavaScript. If you cannot turn it on, email <a href="mailto:contact@legibletechnologies.com">contact@legibletechnologies.com</a> and we will send your results.</p>
         <!-- The app's own quiet link row: the shared site footer below stays in the markup (byte-identical on every

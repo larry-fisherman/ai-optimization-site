@@ -123,18 +123,18 @@ export function chartKindTotals(rows) {
 // The chart's accessible name: what it shows, for which engines and dates, and the totals for each kind of check
 // apart (chartKindTotals), as counts, with how many days are marked as live web search days.
 export function chartSummary(points, engineLabels, kinds = chartKindTotals([])) {
-  const who = engineLabels.length ? joinList(engineLabels) : 'no engines';
+  const who = engineLabels.length ? joinList(engineLabels) : 'no AI assistants';
   const span = points.length ? `${formatDay(points[0].day)} to ${formatDay(points[points.length - 1].day)}` : 'no dates';
   const days = n => (n === 1 ? '1 day' : `${n} days`);
   const s = kinds.search;
   const p = kinds.plain;
   const search = s.checks
-    ? `With live web search: named in ${s.named} of ${s.checks} category checks on ${days(s.days)}, each marked with a triangle under its bar.`
-    : 'With live web search: no category checks in this period.';
+    ? `With live web search: named in ${s.named} of ${s.checks} checks on ${days(s.days)}, each marked with a triangle under its bar.`
+    : 'With live web search: no checks in this period.';
   const plain = p.checks
-    ? `From built-in knowledge: named in ${p.named} of ${p.checks} category checks on ${days(p.days)}.`
-    : 'From built-in knowledge: no category checks in this period.';
-  return `Bar chart of category checks per day, named and not named, ${span}, ${who}. ${search} ${plain} The same numbers are in the table below the chart.`;
+    ? `From built-in knowledge: named in ${p.named} of ${p.checks} checks on ${days(p.days)}.`
+    : 'From built-in knowledge: no checks in this period.';
+  return `Bar chart of checks of questions about your field per day, named and not named, ${span}, ${who}. ${search} ${plain} The same numbers are in the table below the chart.`;
 }
 
 // "A", "A and B", "A, B and C".

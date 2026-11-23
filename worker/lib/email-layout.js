@@ -8,6 +8,9 @@
 import { escapeHtml } from './report.js';
 
 export const CONTACT_EMAIL = 'contact@legibletechnologies.com';
+// The postal address in every footer (owner decision O29, Q10, 2026-11-23; the same address as terms.html and
+// privacy.html, which must change with it).
+export const POSTAL_ADDRESS = '7920 Minnetonka Blvd, St. Louis Park, MN 55426, United States';
 export const DEFAULT_SITE_URL = 'https://legibletechnologies.com';
 
 // The site's address for this environment: SITE_URL (one per block in wrangler.jsonc), the production site when unset.
@@ -137,6 +140,7 @@ function footer({ why, dashboard }) {
   const line = (inner, last) => `<p class="em-muted" style="margin:0 0 ${last ? 0 : 6}px;font-family:${FONT};font-size:13px;line-height:20px;color:${C.muted}">${inner}</p>`;
   return `<tr><td class="em-pad" style="padding:22px 36px 8px">
 ${line(`<strong>Legible Technologies</strong> &middot; ${link(`mailto:${CONTACT_EMAIL}`, CONTACT_EMAIL)}`)}
+${line(esc(POSTAL_ADDRESS))}
 ${line(`Your dashboard: ${link(dashboard, dashboard)}`)}
 ${line(esc(why), true)}
 </td></tr>`;
@@ -187,4 +191,4 @@ ${footer({ why, dashboard })}
 }
 
 // The plain-text footer, matching the HTML one.
-export const textFooter = ({ why, dashboard }) => ['--', 'Legible Technologies', `Your dashboard: ${dashboard}`, `Questions: ${CONTACT_EMAIL}`, why];
+export const textFooter = ({ why, dashboard }) => ['--', 'Legible Technologies', POSTAL_ADDRESS, `Your dashboard: ${dashboard}`, `Questions: ${CONTACT_EMAIL}`, why];

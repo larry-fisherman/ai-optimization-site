@@ -153,10 +153,10 @@ const ERROR_WORDS = Object.freeze({
   help_not_found: 'that request is already resolved',
   setup_changed: 'the setup was changed after this page loaded it (by the customer, or in another window or tab); reload the account to see the latest version, then make your change again',
   duplicate_brand_name: 'another brand of this account already has that name',
-  invalid_prompt_kind: 'a prompt has no kind',
-  invalid_prompt_text: 'a prompt is empty or longer than 200 characters',
-  invalid_prompt: 'a prompt is not valid',
-  duplicate_prompt: 'a prompt is listed twice',
+  invalid_prompt_kind: 'a question has no type (about the field or about the business)',
+  invalid_prompt_text: 'a question is empty or longer than 200 characters',
+  invalid_prompt: 'a question is not valid',
+  duplicate_prompt: 'a question is listed twice',
   invalid_competitor_name: 'a competitor name is missing or too long',
   invalid_competitor_aliases: 'a competitor’s other spellings are not valid',
   invalid_competitor: 'a competitor is not valid',
@@ -170,7 +170,7 @@ const ERROR_WORDS = Object.freeze({
   invalid_readability: 'a site readability finding is empty or longer than 500 characters',
   invalid_recommendations: 'a recommendation is empty or longer than 500 characters',
   invalid_description_text: 'a description review is empty or longer than 500 characters',
-  duplicate_engine: 'an engine has two description reviews',
+  duplicate_engine: 'an AI assistant has two description reviews',
   invalid_status: 'a description review has no verdict',
   too_large: 'the form is too large to save',
   setup_failed: 'the database refused the change; nothing was saved',
@@ -178,10 +178,10 @@ const ERROR_WORDS = Object.freeze({
 });
 export function saveErrorText(body) {
   const b = body || {};
-  if (b.error === 'over_limit') return `Not saved: ${b.got} ${b.limit} is over the plan’s ${b.allowed}.`;
+  if (b.error === 'over_limit') return `Not saved: ${b.got} ${b.limit === 'prompts' ? 'questions' : b.limit} is over the plan’s ${b.allowed}.`;
   const where = [];
   if (Number.isInteger(b.brand)) where.push(`brand ${b.brand + 1}`);
-  if (Number.isInteger(b.prompt)) where.push(`prompt ${b.prompt + 1}`);
+  if (Number.isInteger(b.prompt)) where.push(`question ${b.prompt + 1}`);
   if (Number.isInteger(b.competitor)) where.push(`competitor ${b.competitor + 1}`);
   if (Number.isInteger(b.index)) where.push(`item ${b.index + 1}`);
   const words = ERROR_WORDS[b.error] || (b.error ? `the Worker said “${b.error}”` : 'the Worker did not answer');
@@ -200,9 +200,9 @@ export function setupByText(setupBy, setupAt) {
   return who ? `Set up by ${who}, on ${when}` : `Set up on ${when}`;
 }
 
-export const HELP_TOPIC_LABELS = Object.freeze({ setup: 'Setting up', questions: 'Questions', website: 'Website change', other: 'Something else' });
+export const HELP_TOPIC_LABELS = Object.freeze({ setup: 'Setting up', questions: 'Questions', website: 'Name or website change', other: 'Something else' });
 export const helpTopicLabel = t => HELP_TOPIC_LABELS[t] || String(t ?? '');
-// One help request's heading line: "Website change · 20 Nov 2026, 09:30 UTC", with the address when given.
+// One help request's heading line: "Name or website change · 20 Nov 2026, 09:30 UTC", with the address when given.
 export function helpLine(r, withEmail = false) {
   const parts = [helpTopicLabel(r.topic), formatWhen(r.createdAt)];
   if (withEmail) parts.unshift(`${r.email} (#${r.accountId})`);

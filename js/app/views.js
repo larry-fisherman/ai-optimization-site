@@ -66,7 +66,6 @@ const WEEKDAYS = Object.freeze(['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thu
 const RANGE_DAYS = Object.freeze({ '7d': 7, '30d': 30, '90d': 90 });
 const BRAND_ID = /^[1-9][0-9]{0,15}$/;
 const DAY_MS = 86400000;
-const CONTACT = 'contact@legibletechnologies.com';
 const SECTION_FAILED = 'Sorry, this part of the dashboard didn’t load. Refresh the page to try again.';
 const GRID_FAILED = 'Sorry, the results table didn’t load. Refresh the page to try again.';
 const DRILL_FAILED = 'Sorry, the answers didn’t load. Try again, or refresh the page.';
@@ -384,7 +383,7 @@ export function viewCell(row, kind, view) {
 // The note above the table for the chosen view.
 export function viewNote(view) {
   if (view === 'plain') return `${PLAIN_LABEL}: the answers from the other days, when each assistant answered without looking anything up. These change slowly, mainly when a new model version is released.`;
-  return `${SEARCH_LABEL}: the answers from the days each assistant looked things up online. Closest to what the apps show people today, and where changes to your website show up.`;
+  return `${SEARCH_LABEL}: the answers from the days each assistant looked things up online. Closest to what the apps show people today, and where changes to your website can show up.`;
 }
 
 // The chart table's label for a row's kind of check.
@@ -430,9 +429,9 @@ export function sourceItems(citations, brandDomain) {
 
 // The result line for one engine's answer on one day.
 export function answerResult(answer, kind) {
-  if (!answer || answer.status === null || answer.status === undefined) return 'No check was recorded for this engine on this day.';
+  if (!answer || answer.status === null || answer.status === undefined) return 'No check was recorded for this AI assistant on this day.';
   if (answer.status === 'failed') return 'The check failed on this day, so there is no answer.';
-  if (answer.status === 'skipped') return 'This engine was not checked on this day.';
+  if (answer.status === 'skipped') return 'This AI assistant was not checked on this day.';
   if (kind === 'brand') return answer.recognised ? 'Recognised' : 'Not recognised';
   return answer.named ? 'Named' : 'Not named';
 }
@@ -912,13 +911,19 @@ export function initDashboard(root) {
       const none = $('[data-app-no-brands]');
       none.textContent = outcome === 'setup'
         ? 'This account is not set up yet. Owner view: to change this account, use the owner area.'
-        : `No brands are set up on your account yet. Email ${CONTACT} if you expected to see one.`;
+        : 'No brands are set up on your account. If you expected to see one, choose Get help from Legible.';
       none.hidden = outcome === 'setup' && !ownerView;
-      const waiting = outcome === 'setup'
-        ? 'Nothing to show yet: your results appear here after your account is set up and the first daily checks have run.'
-        : 'Nothing to show yet: no brands are set up on your account.';
+      // A customer reaches the setup branch only when the account is read-only (an active one gets the wizard):
+      // nobody is setting it up, and the customer can once the subscription is active again (11D, DJ-12).
+      const pausedNotSetUp = outcome === 'setup' && data.readOnly === true && !ownerView;
+      const waiting = pausedNotSetUp
+        ? 'Nothing to show yet: this account was not set up before the subscription stopped. Once your subscription is active again, you can set it up here.'
+        : outcome === 'setup'
+          ? 'Nothing to show yet: your results appear here after your account is set up and the first daily checks have run.'
+          : 'Nothing to show yet: no brands are set up on your account.';
       for (const sec of Object.values(parts)) section(sec, waiting, false, 'empty');
-      status.textContent = outcome === 'setup' ? 'Your account is being set up.' : 'No brands are set up on your account yet.';
+      status.textContent = pausedNotSetUp ? 'This account is not set up yet.'
+        : outcome === 'setup' ? 'Your account is being set up.' : 'No brands are set up on your account yet.';
       show(false);
       return;
     }
@@ -961,7 +966,7 @@ export function initDashboard(root) {
 
   const readOnlyNote = data => (data.readOnly ? 'Checks are paused while your subscription is not active: these are the results collected before.' : '');
   const isEmpty = data => !data.daily.length && data.totals.every(t => !t.categoryChecks && !t.brandChecks && !t.failed && !t.skipped);
-  const EMPTY_PERIOD = 'No checks in this period yet. Results appear the day after the first daily checks run; try a longer period if you expected some.';
+  const EMPTY_PERIOD = 'No checks in this period yet. Results appear after the first daily checks have run; try a longer period if you expected some.';
 
   // A figure card: a title, the kind of answer as a label, the value with its "of M" beside it, a supporting line
   // and, when some checks were not counted, a line saying so. Counts only.

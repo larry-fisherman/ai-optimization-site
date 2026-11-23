@@ -557,9 +557,9 @@ test('Stripe to dashboard: checkout creates the account, the welcome link signs 
   const mails = net.mail.slice(mailsBefore);
   assert.equal(mails.length, 2);
   const welcome = mails.find(m => m.to[0] === NEW_EMAIL);
-  assert.equal(welcome.subject, 'Welcome to Legible: your dashboard sign-in');
+  assert.equal(welcome.subject, 'Welcome to Legible: sign in and set up your checks');
   const notice = mails.find(m => m.to[0] === 'owner@legible.test');
-  assert.equal(notice.subject, 'New customer');
+  assert.equal(notice.subject, `New customer: account ${account.id}`);
   assert.ok(notice.text.includes(`Account id: ${account.id}`));
   assert.ok(notice.text.includes('The customer sets up their own business, competitors and questions from the dashboard.'));
   assert.ok(notice.text.includes(`For Enterprise or a manual setup: node tools/admin.mjs setup <file.json>, with "accountId": ${account.id} in the file.`));
@@ -686,7 +686,8 @@ test('monthly: a month of checks, the 03:00 cron on the 2nd, a draft, the teamâ€
   assert.equal(owner.length, 1);
   assert.deepEqual(owner[0].to, ['owner@legible.test']);
   assert.ok(owner[0].text.includes(`- Report ${draft.id}: Sample Ledger Co. (brand 1), ${SEED.email}, January 2027`));
-  assert.ok(owner[0].text.includes('node tools/admin.mjs report-send <id>'));
+  assert.ok(owner[0].text.includes('send it in the owner area (Reports): '));
+  assert.ok(owner[0].text.includes('node tools/admin.mjs notes, report-preview and report-send'));
   assert.equal(net.mail.slice(mailsBefore).filter(m => m.to[0] === SEED.email).length, 0);
 
   // The team enters its notes for January from the example file. The customer does not see them until the
@@ -1033,7 +1034,7 @@ test('self-serve: a new customer sets up alone with suggestions, the run checks 
     assert.equal(res.status, 200);
     const accountId = await n('SELECT id AS n FROM accounts WHERE customer_id = ?', 'cus_self');
     const notice = net.mail.slice(mailsBefore).find(m => m.to[0] === 'owner@legible.test');
-    assert.equal(notice.subject, 'New customer');
+    assert.equal(notice.subject, `New customer: account ${accountId}`);
     assert.ok(notice.text.includes('Review or edit their setup in the owner area: https://site.test/owner'));
     res = await visit('/api/auth/verify', { method: 'POST', body: { token: linkToken(net.mail.slice(mailsBefore).find(m => m.to[0] === EMAIL)) } });
     const cookie = res.headers.get('Set-Cookie').split(';')[0];

@@ -101,10 +101,10 @@ export const UPSERT_SQL = 'INSERT INTO subscriptions (customer_id, tier, status,
 
 // --- Customer accounts from Stripe ---
 
-export const WELCOME_SUBJECT = 'Welcome to Legible: your dashboard sign-in';
+export const WELCOME_SUBJECT = 'Welcome to Legible: sign in and set up your checks';
 export const WELCOME_LINK_MINUTES = 24 * 60;
-// Draft (Phase 11A-1): customers now set themselves up; final wording in 11D (O29).
-export const NEW_CUSTOMER_SUBJECT = 'New customer';
+// Wording approved by the owner (11D, O29, 2026-11-23).
+export const newCustomerSubject = id => `New customer: account ${id}`;
 const errorCode = e => String((e && e.message) || 'error').split(':')[0].slice(0, 60);
 const planName = tier => (Object.hasOwn(TIERS, tier) ? TIERS[tier].name : String(tier || ''));
 const marks = list => list.map(() => '?').join(', ');
@@ -113,7 +113,7 @@ const RUN_MARKS = marks(RUN_STATUSES);
 const TIER_LIST = Object.keys(TIERS);
 const TIER_MARKS = marks(TIER_LIST);
 
-// The welcome email, in the shared layout (email-layout.js). Draft wording for the owner to approve. Every
+// The welcome email, in the shared layout (email-layout.js). Wording approved by the owner (11D, O29). Every
 // value is escaped in the HTML part. `days` is SESSION_TTL_DAYS as in force; the link lives WELCOME_LINK_MINUTES.
 export const WELCOME_WHY = 'You’re receiving this because you subscribed to a Legible plan.';
 export function renderWelcomeEmail(link, loginPage, tier, { days = DEFAULT_SESSION_TTL_DAYS, dashboard = dashboardUrl() } = {}) {
@@ -122,9 +122,8 @@ export function renderWelcomeEmail(link, loginPage, tier, { days = DEFAULT_SESSI
   const thanks = `Thank you for subscribing to the Legible ${planName(tier)} plan.`;
   const open = `Use the button below to open your dashboard. This link signs you in on this device, and you’ll stay signed in for ${stayFor}.`;
   const noPassword = 'There’s no password to remember. If you’re signed out later, or use another device, enter your email on the sign-in page and we’ll send you a fresh link:';
-  const once = `This link is valid for ${hours === 1 ? '1 hour' : `${hours} hours`}.`;
-  // Draft (Phase 11A-1, self-serve setup); its final text comes from 11D (O29).
-  const setup = 'When you open your dashboard, a short setup asks about your business and suggests questions to check. Your daily checks start after you finish it. If you’d like help, choose Get help from Legible.';
+  const once = `This link is valid for ${hours === 1 ? '1 hour' : `${hours} hours`}, and it works until then, so don’t forward this email: anyone with the link can sign in.`;
+  const setup = 'When you open your dashboard, a short setup asks about your business and suggests questions to check. It takes a few minutes. Your daily checks start at the next daily run (06:00 UTC) after you finish. If you’d like help at any step, choose Get help from Legible in the dashboard.';
   const text = ['Welcome to Legible', '', thanks, '', open.replace('the button below', 'the link below'), '', link, '', once, '', noPassword, loginPage, '', setup, '', ...textFooter({ why: WELCOME_WHY, dashboard })].join('\n');
   const body = [
     h1('Welcome to Legible'),
@@ -156,13 +155,13 @@ export async function sendWelcome(env, account, origin, now, fetchFn) {
 }
 
 // The owner's lines for a new account. Customers set up their own questions (Phase 11A); `origin` is the site the
-// webhook came in on, for the owner area's address. Draft wording; final in 11D (O29).
+// webhook came in on, for the owner area's address. Wording approved in 11D (O29).
 export function newCustomerLines(account, welcome, origin) {
   return [
-    NEW_CUSTOMER_SUBJECT,
+    newCustomerSubject(account.id),
     `Account id: ${account.id}`,
     `Email: ${clip(account.email, 254)}`,
-    `Tier: ${account.tier}`,
+    `Plan: ${planName(account.tier)}`,
     `Welcome email: ${welcome}`,
     'The customer sets up their own business, competitors and questions from the dashboard. You will get a "Customer set up" email when they finish, and a "Help requested" email if they ask for help.',
     `Review or edit their setup in the owner area: ${origin}${OWNER_PATH}`,
@@ -279,7 +278,7 @@ export async function handleStripeWebhook(request, env, ctx, deps = {}) {
             : 'not sent (the stored status cannot run checks)';
           extra.push(...newCustomerLines(account.account, welcome, origin));
         }
-        await notifyOwner(env, fetchFn, account.created ? NEW_CUSTOMER_SUBJECT : `Stripe: ${event.type}`, [
+        await notifyOwner(env, fetchFn, account.created ? newCustomerSubject(account.account.id) : `Stripe: ${event.type}`, [
           `Event: ${event.type}`, `Customer: ${clip(row.customer, 80)}`, `Tier: ${row.tier || '(unchanged)'}`,
           `Status: ${row.status}`, `Email: ${clip(row.email, 254) || '(not in event)'}`, ...extra,
         ]);

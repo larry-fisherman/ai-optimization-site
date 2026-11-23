@@ -553,9 +553,9 @@ test('a Pro brand: the days of each kind follow SEARCH_DAYS_PRO, and the key and
   const preview = (await reports(env, { action: 'preview', id: 1 })).body;
   for (const mail of [draft, preview]) {
     assert.ok(mail.text.includes('checks ran on 30 days, from 1 Nov 2026 to 30 Nov 2026 (UTC): 13 days with live web search and 17 days from built-in knowledge.'));
-    assert.ok(mail.text.includes('HOW THESE RESULTS ARE MADE\nHow these results are made: on Mondays, Wednesdays and Fridays (UTC) each assistant is asked with live web search'));
+    assert.ok(mail.text.includes('HOW THESE RESULTS ARE MADE\nHow these results are made: each assistant is asked through its API. On Mondays, Wednesdays and Fridays (UTC) it is asked with live web search'));
     assert.ok(mail.text.includes('with live web search (Mondays, Wednesdays and Fridays); the line beneath it'));
-    assert.ok(visible(mail.html).includes('On Mondays, Wednesdays and Fridays (UTC) each assistant is asked with live web search'));
+    assert.ok(visible(mail.html).includes('On Mondays, Wednesdays and Fridays (UTC) it is asked with live web search'));
     assert.ok(!mail.text.includes('Mondays and Fridays'), 'never the other plans\' days');
   }
   // The same month for a Starter account keeps the default wording (SEARCH_DAYS).
@@ -676,10 +676,7 @@ test('owner_first: the consumer stores one draft with its snapshot and emails no
     'Drafts:',
     '- Report 1: Sample Ledger Co. (brand 1), owner@brand.test, November 2026',
     '',
-    'For each draft:',
-    '1. Add the team’s findings, recommendations and description review for that brand and month: node tools/admin.mjs notes <file.json> (see tools/notes.example.json; brandId is the brand number above)',
-    '2. Read the report as the customer will get it: node tools/admin.mjs report-preview <id>',
-    '3. Send it to the customer: node tools/admin.mjs report-send <id>',
+    'For each draft: add the team’s notes, preview it and send it in the owner area (Reports): https://legibletechnologies.com/owner. The command-line steps still work: node tools/admin.mjs notes, report-preview and report-send.',
     'Sending uses the notes as they are at that moment, and sends each report once.',
     'All of the month’s reports: node tools/admin.mjs report-list 2026-11',
   ]);

@@ -116,7 +116,7 @@ export function setupProblems(model, limits) {
   const list = model || [];
   if (limits && list.length > limits.brands) add('Brands', `${list.length} brands; the plan allows ${limits.brands}.`);
   const total = promptCount(list);
-  if (limits && total > limits.prompts) add('Prompts', `${total} prompts; the plan allows ${limits.prompts} across all brands.`);
+  if (limits && total > limits.prompts) add('Questions', `${total} questions; the plan allows ${limits.prompts} across all brands.`);
   const domains = new Set();
   list.forEach((b, i) => {
     const where = `Brand ${i + 1}${clean(b.name) ? ` (${clean(b.name)})` : ''}`;
@@ -133,9 +133,9 @@ export function setupProblems(model, limits) {
     const seen = new Set();
     b.prompts.forEach((p, j) => {
       const text = clean(p.text);
-      if (!PROMPT_KINDS.includes(p.kind)) add(`${where}, prompt ${j + 1}`, 'Choose what the prompt is about.');
-      if (text.length < 1 || text.length > MAX_PROMPT) add(`${where}, prompt ${j + 1}`, `The prompt must be 1 to ${MAX_PROMPT} characters.`);
-      else if (seen.has(`${p.kind}\n${text}`)) add(`${where}, prompt ${j + 1}`, 'The same prompt is listed twice.');
+      if (!PROMPT_KINDS.includes(p.kind)) add(`${where}, question ${j + 1}`, 'Choose what the question is about.');
+      if (text.length < 1 || text.length > MAX_PROMPT) add(`${where}, question ${j + 1}`, `The question must be 1 to ${MAX_PROMPT} characters.`);
+      else if (seen.has(`${p.kind}\n${text}`)) add(`${where}, question ${j + 1}`, 'The same question is listed twice.');
       seen.add(`${p.kind}\n${text}`);
     });
     if (limits && b.competitors.length > limits.competitors) add(where, `${b.competitors.length} competitors; the plan allows ${limits.competitors} per brand.`);
@@ -321,7 +321,7 @@ const CUSTOMER_ERRORS = Object.freeze({
   invalid_brand_aliases: 'some other names are not valid (each needs 3 to 80 characters, and up to 10 are allowed)',
   invalid_brand_category: 'what the business does is longer than 80 characters',
   invalid_brand_location: 'where its customers are is longer than 80 characters',
-  invalid_prompt_kind: 'a question has no kind',
+  invalid_prompt_kind: 'a question has no type (about your field or about your business)',
   invalid_prompt_text: 'a question is empty or longer than 200 characters',
   invalid_prompt: 'a question is not valid',
   duplicate_prompt: 'a question is listed twice',
@@ -344,7 +344,7 @@ export function saveErrorText(body, model) {
     case 'edit_limit':
       return b.message || 'You have saved changes the most times allowed today. You can save again after midnight UTC.';
     case 'read_only':
-      return b.message || 'Your plan is not active at the moment, so your questions cannot be changed. Your past results stay readable.';
+      return b.message || 'Your subscription is not active at the moment, so your questions cannot be changed. Your past results stay readable.';
     case 'setup_incomplete':
       return 'Add your business and at least one question before you start your checks.';
     case 'owner_view_read_only':

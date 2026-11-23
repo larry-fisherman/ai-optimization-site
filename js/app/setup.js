@@ -358,7 +358,7 @@ export function initSetup(root, hooks) {
     renderChoices();
     const picked = wz.draft.choices.filter(c => c.selected).length;
     state.textContent = `${merged.length} suggested ${merged.length === 1 ? 'question' : 'questions'}; ${picked} ticked to start with.`
-      + (res.data.limited ? ' You have asked for suggestions many times today, so only the standard ones are shown.' : '');
+      + (res.data.limited ? ' You have asked for suggestions 10 times today, the most in one day, so only the standard suggestions are shown.' : '');
   }
 
   $('[data-wizard-own-add]').addEventListener('click', () => {
@@ -506,7 +506,7 @@ export function initSetup(root, hooks) {
   function competitorRow(c, i, onRemove, register, onChange) {
     const li = make('li', 'row row--competitor');
     const name = textField(`Competitor ${i + 1}, name`, c.name, { onInput: v => { c.name = v; setError(name.input, name.error, ''); if (onChange) onChange(); } });
-    const aliases = textField(`Competitor ${i + 1}, other spellings (optional)`, c.aliases, { max: 400, onInput: v => { c.aliases = v; setError(aliases.input, aliases.error, ''); if (onChange) onChange(); } });
+    const aliases = textField(`Competitor ${i + 1}, other names (optional)`, c.aliases, { max: 400, onInput: v => { c.aliases = v; setError(aliases.input, aliases.error, ''); if (onChange) onChange(); } });
     const remove = make('button', 'btn btn--quiet row__remove', 'Remove');
     remove.type = 'button';
     remove.appendChild(make('span', 'visually-hidden', ` competitor ${i + 1}`));
@@ -630,7 +630,7 @@ export function initSetup(root, hooks) {
       register('name', f);
       fields.appendChild(f.box);
     }
-    if (b.domainLocked) fields.appendChild(locked('Website', b.domain, 'domain', 'To change your website, ask Legible.'));
+    if (b.domainLocked) fields.appendChild(locked('Website', b.domain, 'domain', 'Only Legible can change the website.'));
     else {
       const f = textField('Website', b.domain, { max: 253, onInput: v => { b.domain = v; changed(); } });
       register('domain', f);
@@ -784,7 +784,7 @@ export function initSetup(root, hooks) {
       return;
     }
     state.textContent = `${items.length} suggested ${items.length === 1 ? 'question' : 'questions'} not in your list yet.${res.data.limited ? ' Only the standard ones are shown today.' : ''}`;
-    if (items.some(x => x.source === 'ai')) box.appendChild(make('p', 'wizard__ai-note', 'Suggested automatically: check each one before you keep it.'));
+    if (items.some(x => x.source === 'ai')) box.appendChild(make('p', 'wizard__ai-note', 'Suggested automatically by Claude (Anthropic) from your business name, website, what you do and where your customers are. Check each one before you keep it.'));
     const list = make('ul', 'suggest__list');
     for (const item of items) {
       const li = make('li', 'suggest__item');

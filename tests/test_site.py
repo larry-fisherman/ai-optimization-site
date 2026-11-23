@@ -329,7 +329,7 @@ class Terms(unittest.TestCase):
         src = read('terms.html')
         self.assertIn('cancel at any time in the Stripe customer portal', src)
         self.assertIn('Manage or cancel your subscription', src)
-        self.assertIn('prorated by usage', src)
+        self.assertIn('prorated for the unused part of the billing period', src)
         self.assertIn('not legal advice', src.lower())
 
     def test_linked_from_pricing_and_privacy(self):
@@ -840,7 +840,7 @@ class Dashboard(unittest.TestCase):
         # Phase 11A-2: changes are made by the customer in Your questions (the editor's fixed rule line) or asked of
         # Legible through the help dialog; no "email Legible at" line for changes.
         self.assertNotIn('email Legible at', src)
-        self.assertIn('<p class="editor__rule">Changes apply from the next daily check. A question you remove stops being checked straight away; its past results stay visible here until they are 90 days old.</p>', src)
+        self.assertIn('<p class="editor__rule">Changes apply from the next daily check (06:00 UTC). A question you remove stops being checked straight away; its past results stay in Results by question until they are 90 days old.</p>', src)
         self.assertIn('Your first checks run at the next daily run (06:00 UTC), and results appear here after it.', src)
         self.assertIn('lost.', re.search(r'<div class="wizard__foot">(.*?)</div>', src, re.S).group(1))  # unsaved input is lost if the page is left
         help_dialog = re.search(r'<dialog class="sheet sheet--help" aria-labelledby="help-title" data-help>(.*?)</dialog>', src, re.S).group(1)

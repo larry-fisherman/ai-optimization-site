@@ -106,9 +106,9 @@ test('owner: the setup form’s checks mirror the token API’s rules and the pl
   const problems = setupProblems(model, LIMITS).map(p => `${p.where}: ${p.message}`);
   assert.deepEqual(problems, [
     'Brands: 2 brands; the plan allows 1.',
-    'Prompts: 4 prompts; the plan allows 3 across all brands.',
-    'Brand 1 (Sample Ledger Co.), prompt 3: The same prompt is listed twice.',
-    'Brand 1 (Sample Ledger Co.), prompt 4: The prompt must be 1 to 200 characters.',
+    'Questions: 4 questions; the plan allows 3 across all brands.',
+    'Brand 1 (Sample Ledger Co.), question 3: The same question is listed twice.',
+    'Brand 1 (Sample Ledger Co.), question 4: The question must be 1 to 200 characters.',
     'Brand 1 (Sample Ledger Co.): 2 competitors; the plan allows 1 per brand.',
     'Brand 1 (Sample Ledger Co.), competitor 2: The same competitor is listed twice.',
     'Brand 1 (Sample Ledger Co.), competitor 2: Other spellings: “ab” must be 3 to 80 characters.',
@@ -116,13 +116,13 @@ test('owner: the setup form’s checks mirror the token API’s rules and the pl
   ]);
   const bad = [{ ...emptyBrand(), domain: 'not a domain', prompts: [{ kind: 'other', text: 'x' }] }];
   assert.deepEqual(setupProblems(bad, null).map(p => p.message), [
-    'The name must be 1 to 80 characters.', 'The domain must be a site address such as brand.com.', 'Choose what the prompt is about.',
+    'The name must be 1 to 80 characters.', 'The domain must be a site address such as brand.com.', 'Choose what the question is about.',
   ]);
 });
 
 test('owner: the Worker’s refusals in words, with where they are', () => {
-  assert.equal(saveErrorText({ error: 'over_limit', limit: 'prompts', allowed: 50, got: 51 }), 'Not saved: 51 prompts is over the plan’s 50.');
-  assert.equal(saveErrorText({ error: 'invalid_prompt_text', brand: 0, prompt: 2 }), 'Not saved: a prompt is empty or longer than 200 characters (brand 1, prompt 3).');
+  assert.equal(saveErrorText({ error: 'over_limit', limit: 'prompts', allowed: 50, got: 51 }), 'Not saved: 51 questions is over the plan’s 50.');
+  assert.equal(saveErrorText({ error: 'invalid_prompt_text', brand: 0, prompt: 2 }), 'Not saved: a question is empty or longer than 200 characters (brand 1, question 3).');
   assert.equal(saveErrorText({ error: 'invalid_month' }), 'Not saved: the month must be this month or an earlier one.');
   assert.equal(saveErrorText({ error: 'something_new' }), 'Not saved: the Worker said “something_new”.');
   assert.equal(saveErrorText(null), 'Not saved: the Worker did not answer.');
@@ -208,10 +208,10 @@ test('owner: the help flag and filter, and a request’s lines', () => {
   assert.deepEqual(withOpenHelp(accounts).map(a => a.id), [2, 3]);
   assert.deepEqual(withOpenHelp(null), []);
   assert.deepEqual([helpFlag(0), helpFlag(1), helpFlag(3), helpFlag(undefined)], ['', 'Help requested', 'Help requested (3)', '']);
-  assert.deepEqual(['setup', 'questions', 'website', 'other', 'new'].map(helpTopicLabel), ['Setting up', 'Questions', 'Website change', 'Something else', 'new']);
+  assert.deepEqual(['setup', 'questions', 'website', 'other', 'new'].map(helpTopicLabel), ['Setting up', 'Questions', 'Name or website change', 'Something else', 'new']);
   const r = { id: 5, accountId: 2, email: 'a@brand.test', topic: 'website', message: 'Hi', createdAt: '2026-11-20T09:30:00.000Z', resolvedAt: null };
-  assert.equal(helpLine(r), 'Website change · 20 Nov 2026, 09:30 UTC');
-  assert.equal(helpLine(r, true), 'a@brand.test (#2) · Website change · 20 Nov 2026, 09:30 UTC');
+  assert.equal(helpLine(r), 'Name or website change · 20 Nov 2026, 09:30 UTC');
+  assert.equal(helpLine(r, true), 'a@brand.test (#2) · Name or website change · 20 Nov 2026, 09:30 UTC');
   assert.deepEqual([helpState(r), helpState({ ...r, resolvedAt: '2026-11-21T08:00:00.000Z' })], ['Open', 'Resolved on 21 Nov 2026, 08:00 UTC']);
 });
 

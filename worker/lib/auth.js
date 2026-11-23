@@ -46,7 +46,7 @@ const MSG = {
   auth_unconfigured: 'Sign-in isn’t available right now. Please try again later.',
   invalid_json: 'Something went wrong with that request. Please try again.',
   invalid_email: 'Please enter a valid email address.',
-  turnstile_failed: 'We could not confirm you are human. Please try again.',
+  turnstile_failed: 'We couldn’t complete the security check. Please try again.',
   rate_limited: 'Too many sign-in requests. Please try again in an hour.',
   invalid_link: 'This sign-in link has expired or is no longer valid. Ask for a new one below.',
   owner_unconfigured: 'Owner sign-in is not switched on.',
@@ -180,7 +180,8 @@ export function renderLoginEmail(link, minutes, { days = DEFAULT_SESSION_TTL_DAY
   const intro = 'Use the button below to sign in to your Legible dashboard on this device.';
   const stay = `You’ll stay signed in there for ${count(days, 'day', 'days')}, so you won’t need a new link each time you visit.`;
   const once = `The link expires in ${life}.`;
-  const text = ['Sign in to Legible', '', intro.replace('the button below', 'the link below'), stay, '', link, '', once, LOGIN_IGNORE, '', ...textFooter({ why: LOGIN_WHY, dashboard })].join('\n');
+  const forward = 'It works until then, so don’t forward this email: anyone with the link can sign in.';
+  const text = ['Sign in to Legible', '', intro.replace('the button below', 'the link below'), stay, '', link, '', once, forward, LOGIN_IGNORE, '', ...textFooter({ why: LOGIN_WHY, dashboard })].join('\n');
   const body = [
     h1('Sign in to Legible'),
     p(intro, { margin: '12px 0 8px' }),
@@ -188,6 +189,7 @@ export function renderLoginEmail(link, minutes, { days = DEFAULT_SESSION_TTL_DAY
     button(link, 'Sign in to your dashboard'),
     fallbackLink(link),
     p(once, { muted: true, small: true, margin: '0 0 4px' }),
+    p(forward, { muted: true, small: true, margin: '0 0 4px' }),
     p(LOGIN_IGNORE, { muted: true, small: true, margin: '0' }),
   ].join('\n');
   const html = emailHtml({ title: LOGIN_SUBJECT, preheader: `Your sign-in link. It expires in ${life}.`, body, why: LOGIN_WHY, dashboard });

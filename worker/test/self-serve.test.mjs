@@ -456,7 +456,7 @@ test('help: stored, the owner emailed with the text escaped, 3 a day; topic and 
   assert.equal(mail.length, 1);
   assert.deepEqual([mail[0].to, mail[0].subject], [['notify@legible.test'], `Help requested: account ${id}`]);
   assert.deepEqual(mail[0].text.split('\n'), [
-    `Help requested: account ${id}`, `Account id: ${id}`, 'Email: buyer@brand.test', 'Plan: Pro', 'Set up: not yet', 'Topic: Website change',
+    `Help requested: account ${id}`, `Account id: ${id}`, 'Email: buyer@brand.test', 'Plan: Pro', 'Set up: not yet', 'Topic: Name or website change',
     `Message: ${stored[0].message}`, `Request: 1. Mark it resolved in the owner area: ${ORIGIN}/owner`,
   ]);
   assert.ok(mail[0].html.includes('Message: &lt;b&gt;Please&lt;/b&gt; change my website to &quot;new.example&quot; &amp; keep my history Thanks'));

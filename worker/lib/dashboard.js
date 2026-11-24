@@ -22,7 +22,7 @@
 // million); on D1 Free (5 million rows read a day, shared with the checks) a few Pro loads could use the day's
 // allowance, so Paid is required before Pro customers. Dates are UTC days, YYYY-MM-DD. Nothing is written.
 import { jsonResponse } from './http.js';
-import { canRun, limitsFor, enginesFor, searchDaysFor } from './plans.js';
+import { canRun, limitsFor, enginesFor, searchDaysFor, promptWithinLimit, checkedPromptIds } from './plans.js';
 import { engineById } from './engines/index.js';
 import { dayOf, isDay } from './pipeline.js';
 
@@ -190,6 +190,9 @@ export async function handleOverview(request, env, ctx, account, deps = {}) {
 
     const limits = limitsFor(account);
     const prompts = promptRows.results;
+    // Phase 12A: each question's `checked`, false beyond the plan's question limit (paused), by the fan-out's rule.
+    // promptRows holds every active question of the account's active brands, so this needs no D1 call.
+    const checked = checkedPromptIds(limits ? limits.prompts : 0, prompts.map(p => ({ id: p.id, brandId: p.brand_id })));
     return jsonResponse({
       account: { email: account.email, tier: account.tier, status: account.status },
       setup: account.setup_at != null,
@@ -201,7 +204,7 @@ export async function handleOverview(request, env, ctx, account, deps = {}) {
       brand: brand ? brand.id : null,
       engines,
       // The UTC weekdays this account's checks use live web search, as getUTCDay() numbers (0 Sunday to 6 Saturday):
-      // SEARCH_DAYS_PRO for Pro and Enterprise, SEARCH_DAYS for the other tiers (searchDaysFor).
+      // SEARCH_DAYS_GROWTH for Growth, SEARCH_DAYS_PRO for Pro and Enterprise, SEARCH_DAYS for Starter (searchDaysFor).
       searchDays: searchDaysFor(env, account.tier),
       limits: {
         promptsUsed: prompts.length,
@@ -213,7 +216,7 @@ export async function handleOverview(request, env, ctx, account, deps = {}) {
         id: b.id,
         name: b.name,
         domain: b.domain,
-        prompts: prompts.filter(p => p.brand_id === b.id).map(p => ({ id: p.id, kind: p.kind, text: p.text })),
+        prompts: prompts.filter(p => p.brand_id === b.id).map(p => ({ id: p.id, kind: p.kind, text: p.text, checked: checked.has(p.id) })),
         competitors: competitorRows.results.filter(c => c.brand_id === b.id).map(c => c.name),
       })),
       daily,
@@ -235,7 +238,9 @@ export async function handleOverview(request, env, ctx, account, deps = {}) {
 // rows come from the same grouped count, which is not filtered by `active`. D1 calls: the session lookup, the
 // account's brands, one batch for the brand's prompts and the counts. 3 at most. Each row has the all-mode counts and, beside them,
 // `search` { checked, positive, cited, failed, skipped, latest } and `plain` { checked, positive, failed, skipped,
-// latest }. The page shows only the two kinds apart; the all-mode counts stay for other readers.
+// latest }. The page shows only the two kinds apart; the all-mode counts stay for other readers. Each of `prompts`
+// has `checked` (Phase 12A): false for an active question beyond the account-wide question limit (paused), counted
+// brand by brand then by id as the daily fan-out counts them (plans.js), and for a removed one.
 // With `prompt=<id>&day=<YYYY-MM-DD>`: that day's answers and other names, one entry per engine of the plan, each
 // with its `mode` ('search', 'plain', or null for a row from before 0008 or no row) and `citations`. The prompt may
 // be a removed one (inactive) of an active brand of the account, so its past answers stay readable.
@@ -261,7 +266,7 @@ export async function handlePrompts(request, env, ctx, account, deps = {}) {
     // latest: the latest day with an ok answer and its result, as 'YYYY-MM-DD' plus '1' or '0', so one MAX finds both.
     // The same per mode: search (mode 'search') and plain (mode 'plain', or NULL on rows from before 0008).
     const inEngines = engineIds.length ? marks(engineIds) : "''";
-    const [p, c] = await db.batch([
+    const [p, c, ahead] = await db.batch([
       // The active prompts, then the removed ones with a check in the raw window (on checks' (prompt_id, engine,
       // run_date) unique index).
       db.prepare(`SELECT p.id, p.kind, p.text, p.active FROM prompts p WHERE p.brand_id = ? AND p.account_id = ?
@@ -287,7 +292,17 @@ export async function handlePrompts(request, env, ctx, account, deps = {}) {
         FROM checks WHERE brand_id = ? AND account_id = ? AND run_date >= ? AND run_date <= ?
           AND engine IN (${inEngines})
         GROUP BY prompt_id, engine`).bind(brand.id, account.id, w.from, w.to, ...engineIds),
+      // The account's active questions of earlier active brands, which come ahead of this brand's against the
+      // account-wide limit (the fan-out's rule, plans.js promptWithinLimit). Same batch, so no extra D1 call.
+      db.prepare(`SELECT COUNT(*) AS n FROM prompts q JOIN brands qb ON qb.id = q.brand_id
+        WHERE q.account_id = ? AND qb.account_id = ? AND q.active = 1 AND qb.active = 1 AND q.brand_id < ?`).bind(account.id, account.id, brand.id),
     ]);
+    // checked: false on an active question beyond the plan's question limit (paused: not checked until the account
+    // is back within it), and on a removed one; true otherwise.
+    const allowed = (limitsFor(account) || { prompts: 0 }).prompts;
+    const before = (ahead.results[0] && ahead.results[0].n) || 0;
+    const activeIds = p.results.filter(x => x.active === 1).map(x => x.id);
+    const checked = new Set(activeIds.filter((_, i) => promptWithinLimit(allowed, before, i)));
     const counted = new Map(c.results.map(r => [`${r.prompt_id}:${r.engine}`, r]));
     const rows = [];
     for (const prompt of p.results) {
@@ -308,7 +323,7 @@ export async function handlePrompts(request, env, ctx, account, deps = {}) {
         });
       }
     }
-    return jsonResponse({ ...base, prompts: p.results.map(x => ({ id: x.id, kind: x.kind, text: x.text, active: x.active === 1 })), rows }, 200);
+    return jsonResponse({ ...base, prompts: p.results.map(x => ({ id: x.id, kind: x.kind, text: x.text, active: x.active === 1, checked: checked.has(x.id) })), rows }, 200);
   } catch (e) {
     console.error('dashboard_prompts_failed', errorCode(e));
     return fail('server_error', 500);

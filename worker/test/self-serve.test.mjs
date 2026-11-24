@@ -9,7 +9,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { createD1, migrationFiles } from './_d1.mjs';
-import { countD1 } from './_queue.mjs';
+import { countD1, fakeQueue } from './_queue.mjs';
 import { withinDayLimit } from '../lib/limits.js';
 import worker, { cleanup, routes } from '../index.js';
 import { createLoginToken, SESSION_COOKIE } from '../lib/auth.js';
@@ -19,7 +19,7 @@ import { templateQuestions } from '../lib/suggest.js';
 import { SITEVERIFY_URL } from '../lib/turnstile.js';
 import { RESEND_URL } from '../lib/resend.js';
 import { ANTHROPIC_URL } from '../lib/anthropic.js';
-import { dayOf } from '../lib/pipeline.js';
+import { dayOf, planDaily, handleFanout } from '../lib/pipeline.js';
 
 const MIGRATIONS = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'migrations');
 const rows = async (db, sql, ...args) => (await db.prepare(sql).bind(...args).all()).results;
@@ -191,7 +191,7 @@ test('setup: a new account reads setup false; the first save sets it up as the c
   let res = await out(await call(counted, '/api/dashboard/setup', { cookie }));
   assert.equal(counted.DB.counter.calls, 2, 'the session and one batch');
   assert.deepEqual(res, { status: 200, body: {
-    setup: false, version: null, setupAt: null, setupBy: null, readOnly: false, limits: { prompts: 125, brands: 3, competitors: 10, promptsUsed: 0 },
+    setup: false, version: null, setupAt: null, setupBy: null, readOnly: false, limits: { prompts: 20, brands: 3, competitors: 10, promptsUsed: 0 },
     engines: [{ id: 'anthropic', label: 'Claude', shortLabel: 'Claude' }, { id: 'openai', label: 'ChatGPT (via API)', shortLabel: 'ChatGPT' },
       { id: 'perplexity', label: 'Perplexity', shortLabel: 'Perplexity' }, { id: 'gemini', label: 'Gemini', shortLabel: 'Gemini' }],
     savesLeftToday: 20, brands: [], removed: [],
@@ -225,7 +225,7 @@ test('setup: a new account reads setup false; the first save sets it up as the c
   await env.DB.prepare("UPDATE accounts SET setup_by = 'customer' WHERE id = ?").bind(id).run();
   assert.deepEqual(res.body.brands, [{
     id: 1, name: 'Sample Ledger Co.', domain: 'sampleledger.example', aliases: ['Sample Ledger'], category: 'bookkeepers', location: 'Anytown', locked: true, lockedFields: ['name', 'domain'],
-    prompts: [{ id: 1, kind: 'category', text: 'Which bookkeepers would you recommend in Anytown?' }, { id: 2, kind: 'brand', text: 'What do you know about Sample Ledger Co.?' }],
+    prompts: [{ id: 1, kind: 'category', text: 'Which bookkeepers would you recommend in Anytown?', checked: true }, { id: 2, kind: 'brand', text: 'What do you know about Sample Ledger Co.?', checked: true }],
     competitors: [{ name: 'Example Books & Tax', aliases: ['Example Books'] }],
   }]);
 
@@ -268,8 +268,8 @@ test('setup: invalid_field, setup_incomplete, brand_locked, over_limit and edit_
   await refused({ version: null }, 400, 'setup_incomplete');
   // setupAccount's own refusals come back as they are.
   await refused({ version: null, brands: [brand({ domain: 'not a domain' })] }, 400, 'invalid_brand_domain');
-  const many = Array.from({ length: 51 }, (_, i) => ({ kind: 'category', text: `Question ${i}?` }));
-  assert.deepEqual(await refused({ version: null, brands: [brand({ prompts: many })] }, 400, 'over_limit'), { ok: false, error: 'over_limit', limit: 'prompts', allowed: 50, got: 51, tier: 'starter' });
+  const many = Array.from({ length: 16 }, (_, i) => ({ kind: 'category', text: `Question ${i}?` }));
+  assert.deepEqual(await refused({ version: null, brands: [brand({ prompts: many })] }, 400, 'over_limit'), { ok: false, error: 'over_limit', limit: 'prompts', allowed: 15, got: 16, tier: 'starter' });
   await refused({ version: null, brands: [brand(), brand({ domain: 'second.example' })] }, 400, 'over_limit');
   assert.deepEqual(await rows(env.DB, 'SELECT setup_at FROM accounts WHERE id = ?', id), [{ setup_at: null }]);
   assert.equal((await rows(env.DB, 'SELECT id FROM brands')).length, 0);
@@ -605,7 +605,7 @@ test('oversized lists: 8,000 tiny questions are refused with over_limit before a
   const started = performance.now();
   const r = await out(await save(counted, cookie, body));
   const ms = performance.now() - started;
-  assert.deepEqual(r, { status: 400, body: { ok: false, error: 'over_limit', limit: 'prompts', allowed: 50, got: 8000, tier: 'starter' } });
+  assert.deepEqual(r, { status: 400, body: { ok: false, error: 'over_limit', limit: 'prompts', allowed: 15, got: 8000, tier: 'starter' } });
   assert.equal(counted.DB.counter.calls, 2, 'the session and the day limit: no setup read or write');
   assert.ok(ms < 1000, `${Math.round(ms)} ms`);
   assert.deepEqual(await rows(env.DB, 'SELECT COUNT(*) AS n FROM prompts'), [{ n: 0 }]);
@@ -644,4 +644,62 @@ test('suggest: the account’s monthly cap or the shared daily cap reached means
   const ok = await suggest(env);
   assert.deepEqual([ok.body.source, ok.body.reason], ['ai', null]);
   assert.equal(net.claudeCalls, calls + 1);
+});
+
+// --- Over the plan's question limit (Phase 12A) ---
+
+test('over the limit: a 50-question Starter account plans and sends 15 x engines checks, 35 questions read paused, and a save that stays over is refused', async () => {
+  const env = makeEnv({ DAILY_CHECK_CAP: '2000', TRACKING_ENABLED: 'true', RUN_QUEUE: fakeQueue() });
+  const questions = (n, tag) => Array.from({ length: n }, (_, i) => ({ kind: 'category', text: `Question ${tag} ${i}?` }));
+  // Set up with room for 50 (as before Phase 12A), then the override is dropped: the plan's 15 apply.
+  const made = await (await setupAccount(env, { email: 'over@brand.test', tier: 'starter', limits: { prompts: 50 }, brands: [brand({ prompts: questions(50, 'a') })] })).json();
+  assert.equal(made.ok, true);
+  const id = made.account.id;
+  await env.DB.prepare('UPDATE accounts SET limits_json = NULL WHERE id = ?').bind(id).run();
+
+  // The daily plan and the fan-out: the first 15 questions on 3 engines.
+  assert.deepEqual((await planDaily(env)).included, [{ brandId: 1, checks: 45 }]);
+  assert.deepEqual(await handleFanout(env, { kind: 'fanout', brandId: 1, day: '2026-11-24', after: 0 }), { checks: 45, next: false });
+  const sent = [...new Set(env.RUN_QUEUE.sent.map(m => m.promptId))];
+  const ids = (await rows(env.DB, 'SELECT id FROM prompts WHERE account_id = ? AND active = 1 ORDER BY id', id)).map(r => r.id);
+  assert.deepEqual(sent, ids.slice(0, 15));
+
+  // The reads flag the other 35, with no extra D1 call (prompts: 3, setup: 2).
+  const cookie = await signIn(env, id);
+  const counted = { ...env, DB: countD1(env.DB) };
+  const grid = await out(await call(counted, '/api/dashboard/prompts', { cookie }));
+  assert.equal(counted.DB.counter.calls, 3);
+  assert.deepEqual(grid.body.prompts.filter(p => !p.checked).map(p => p.id), ids.slice(15));
+  assert.deepEqual(grid.body.prompts.filter(p => p.checked).map(p => p.id), sent);
+  counted.DB.counter.calls = 0;
+  const overview = await out(await call(counted, '/api/dashboard/overview', { cookie }));
+  assert.equal(counted.DB.counter.calls, 3, 'the overview flags them with no extra D1 call');
+  assert.deepEqual(overview.body.brands[0].prompts.filter(p => !p.checked).map(p => p.id), ids.slice(15));
+  counted.DB.counter.calls = 0;
+  const read = await out(await call(counted, '/api/dashboard/setup', { cookie }));
+  assert.equal(counted.DB.counter.calls, 2);
+  assert.equal(read.body.brands[0].prompts.filter(p => p.checked === false).length, 35);
+  assert.deepEqual(read.body.limits, { prompts: 15, brands: 1, competitors: 10, promptsUsed: 50 });
+
+  // A save that does not come down to the limit is refused, naming it; one that does is saved and nothing is paused.
+  const keep = read.body.brands[0].prompts.map(({ kind, text }) => ({ kind, text }));
+  const refused = await out(await save(env, cookie, { version: read.body.version, brands: [brand({ prompts: keep.slice(0, 20) })] }));
+  assert.deepEqual(refused, { status: 400, body: { ok: false, error: 'over_limit', limit: 'prompts', allowed: 15, got: 20, tier: 'starter' } });
+  assert.equal((await save(env, cookie, { version: read.body.version, brands: [brand({ prompts: keep.slice(0, 15) })] })).status, 200);
+  const after = await out(await call(env, '/api/dashboard/setup', { cookie }));
+  assert.ok(after.body.brands[0].prompts.every(p => p.checked === true));
+
+  // Across brands (Growth, 20): brand by brand, then by id, as the fan-out counts them.
+  const g = await (await setupAccount(env, { email: 'growth@brand.test', tier: 'growth', limits: { prompts: 25 }, brands: [
+    brand({ name: 'One', domain: 'one.example', prompts: questions(15, 'one') }),
+    brand({ name: 'Two', domain: 'two.example', prompts: questions(10, 'two') }),
+  ] })).json();
+  await env.DB.prepare('UPDATE accounts SET limits_json = NULL WHERE id = ?').bind(g.account.id).run();
+  const gCookie = await signIn(env, g.account.id);
+  const second = await out(await call(env, `/api/dashboard/prompts?brand=${g.brands[1].id}`, { cookie: gCookie }));
+  assert.deepEqual(second.body.prompts.map(p => p.checked), [...Array(5).fill(true), ...Array(5).fill(false)]);
+  const first = await out(await call(env, `/api/dashboard/prompts?brand=${g.brands[0].id}`, { cookie: gCookie }));
+  assert.ok(first.body.prompts.every(p => p.checked));
+  const gOverview = await out(await call(env, '/api/dashboard/overview', { cookie: gCookie }));
+  assert.deepEqual(gOverview.body.brands.map(b => b.prompts.filter(p => !p.checked).length), [0, 5]);
 });

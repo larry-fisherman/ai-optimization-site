@@ -399,19 +399,31 @@ const cellText = (kind, c) => {
 export const LEGEND = '✓ on every day it was checked · ◐ on some days · ✗ on none of them · – no answer this month. Day counts are in brackets.';
 export const LEGEND_MODES = `✓ on every day it was checked · ◐ on some days · ✗ on none of them · – no answer this month. The large mark is the result ${SEARCH_LABEL.toLowerCase()} (Mondays and Fridays); the line beneath it is the result ${PLAIN_LABEL.toLowerCase()} (the other days).`;
 
-// The search days in words, from the account's own schedule (searchDaysFor: SEARCH_DAYS_PRO for Pro and Enterprise,
-// SEARCH_DAYS for the other tiers): [1, 3, 5] is "Mondays, Wednesdays and Fridays". '' when the list is empty or
-// not UTC weekday numbers. MONTHLY_DISCLAIMER and LEGEND_MODES name SEARCH_DAYS_WORDS; onSearchDays swaps in the
-// account's days, and leaves the text as it is when there are none to name.
+// The search days in words, from the account's own schedule (searchDaysFor: SEARCH_DAYS for Starter,
+// SEARCH_DAYS_GROWTH for Growth, SEARCH_DAYS_PRO for Pro and Enterprise): [1, 3, 5] is "Mondays, Wednesdays and
+// Fridays", all seven days are "every day". '' when the list is empty or not UTC weekday numbers.
+// MONTHLY_DISCLAIMER and LEGEND_MODES name SEARCH_DAYS_WORDS; onSearchDays swaps in the account's days, and leaves
+// the text as it is when there are none to name. With every day a search day there are no plain days, so the
+// sentences about "the other days" become ones saying that built-in results are from earlier checks (Phase 12A).
 const WEEKDAY_PLURALS = Object.freeze(['Sundays', 'Mondays', 'Tuesdays', 'Wednesdays', 'Thursdays', 'Fridays', 'Saturdays']);
 const SEARCH_DAYS_WORDS = 'Mondays and Fridays';
+export const EVERY_DAY_WORDS = 'every day';
+const EVERY_DAY_SWAPS = Object.freeze([
+  ['On Mondays and Fridays (UTC) it is asked with live web search, so its answers reflect what it finds online; on the other days it answers from its built-in knowledge.',
+    'Every day it is asked with live web search, so its answers reflect what it finds online; results from its built-in knowledge are from earlier checks without web search.'],
+  [`(Mondays and Fridays); the line beneath it is the result ${PLAIN_LABEL.toLowerCase()} (the other days).`,
+    `(every day); the line beneath it is the result ${PLAIN_LABEL.toLowerCase()} (earlier checks without web search).`],
+]);
 export function searchDaysWords(days) {
   if (!Array.isArray(days) || !days.length || !days.every(d => Number.isInteger(d) && d >= 0 && d <= 6)) return '';
-  const names = [...new Set(days)].sort((a, b) => a - b).map(d => WEEKDAY_PLURALS[d]);
+  const unique = [...new Set(days)].sort((a, b) => a - b);
+  if (unique.length === 7) return EVERY_DAY_WORDS;
+  const names = unique.map(d => WEEKDAY_PLURALS[d]);
   return names.length === 1 ? names[0] : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
 }
 export function onSearchDays(text, days) {
   const words = searchDaysWords(days);
+  if (words === EVERY_DAY_WORDS) return EVERY_DAY_SWAPS.reduce((t, [from, to]) => t.replace(from, to), text);
   return words ? text.replace(SEARCH_DAYS_WORDS, words) : text;
 }
 

@@ -85,9 +85,9 @@ test('the D1 fake: first, all, run and a batch that rolls back as one', async ()
 // --- Plan limits (worker/lib/plans.js) ---
 
 test('plan limits and engines per tier, in the var order', () => {
-  assert.deepEqual(PLAN_LIMITS.starter, { prompts: 50, engines: 3, brands: 1, competitors: 10 });
-  assert.deepEqual(PLAN_LIMITS.growth, { prompts: 125, engines: 4, brands: 3, competitors: 10 });
-  assert.deepEqual(PLAN_LIMITS.pro, { prompts: 300, engines: 4, brands: 10, competitors: 10 });
+  assert.deepEqual(PLAN_LIMITS.starter, { prompts: 15, engines: 3, brands: 1, competitors: 10 });
+  assert.deepEqual(PLAN_LIMITS.growth, { prompts: 20, engines: 4, brands: 3, competitors: 10 });
+  assert.deepEqual(PLAN_LIMITS.pro, { prompts: 45, engines: 4, brands: 10, competitors: 10 });
   assert.deepEqual(enginesFor(ENGINE_VARS, { tier: 'starter' }), ['anthropic', 'openai', 'gemini']);
   assert.deepEqual(enginesFor(ENGINE_VARS, { tier: 'growth' }), ['anthropic', 'openai', 'perplexity', 'gemini']);
   assert.deepEqual(enginesFor(ENGINE_VARS, { tier: 'pro' }), ['anthropic', 'openai', 'perplexity', 'gemini']);
@@ -144,11 +144,11 @@ test('limitsFor honours limits_json and ignores a broken one', () => {
 
 test('the prompt limit counts prompts across all of the account’s brands', () => {
   const prompts = n => Array.from({ length: n }, (_, i) => ({ kind: 'category', text: `q${i}` }));
-  const brands = [{ prompts: prompts(60), competitors: [] }, { prompts: prompts(60), competitors: [] }, { prompts: prompts(5), competitors: [] }];
-  assert.equal(countPrompts(brands), 125);
+  const brands = [{ prompts: prompts(8), competitors: [] }, { prompts: prompts(8), competitors: [] }, { prompts: prompts(4), competitors: [] }];
+  assert.equal(countPrompts(brands), 20);
   assert.equal(overLimit(PLAN_LIMITS.growth, brands), null);
   brands[2].prompts.push({ kind: 'brand', text: 'one more' });
-  assert.deepEqual(overLimit(PLAN_LIMITS.growth, brands), { limit: 'prompts', allowed: 125, got: 126 });
+  assert.deepEqual(overLimit(PLAN_LIMITS.growth, brands), { limit: 'prompts', allowed: 20, got: 21 });
   assert.deepEqual(overLimit(PLAN_LIMITS.starter, brands), { limit: 'brands', allowed: 1, got: 3 });
   const crowded = [{ prompts: prompts(1), competitors: Array.from({ length: 11 }, (_, i) => ({ name: `c${i}` })) }];
   assert.deepEqual(overLimit(PLAN_LIMITS.starter, crowded), { limit: 'competitors', allowed: 10, got: 11 });
@@ -326,7 +326,7 @@ test('admin: setup creates the account through the router without an Origin head
   assert.equal(out.account.tier, 'starter');
   assert.equal(out.account.status, 'active');
   assert.equal(out.account.customerId, null);
-  assert.deepEqual(out.account.limits, { prompts: 50, engines: 3, brands: 1, competitors: 10 });
+  assert.deepEqual(out.account.limits, { prompts: 15, engines: 3, brands: 1, competitors: 10 });
   assert.equal(out.account.limitsOverride, null);
   assert.deepEqual(out.account.engines, ['anthropic', 'openai', 'gemini']);
   assert.equal(out.account.promptsUsed, 5);
@@ -417,10 +417,10 @@ test('admin: a setup over the plan limit is refused with the limit named and not
   const prompts = (n, tag) => Array.from({ length: n }, (_, i) => ({ kind: 'category', text: `Question ${tag} ${i}?` }));
 
   const tooMany = seed();
-  tooMany.brands[0].prompts = prompts(51, 'a');
+  tooMany.brands[0].prompts = prompts(16, 'a');
   let res = await setup(env, tooMany);
   assert.equal(res.status, 400);
-  assert.deepEqual(await res.json(), { ok: false, error: 'over_limit', limit: 'prompts', allowed: 50, got: 51, tier: 'starter' });
+  assert.deepEqual(await res.json(), { ok: false, error: 'over_limit', limit: 'prompts', allowed: 15, got: 16, tier: 'starter' });
 
   const twoBrands = seed();
   twoBrands.brands.push({ name: 'Second Brand', domain: 'second.example' });
@@ -432,20 +432,20 @@ test('admin: a setup over the plan limit is refused with the limit named and not
   res = await setup(env, crowded);
   assert.deepEqual(await res.json(), { ok: false, error: 'over_limit', limit: 'competitors', allowed: 10, got: 11, tier: 'starter' });
 
-  // Growth: 125 prompts in total across its brands, not per brand.
+  // Growth: 20 prompts in total across its brands, not per brand.
   const growth = { email: 'owner@brand.test', tier: 'growth', brands: [
-    { name: 'One', domain: 'one.example', prompts: prompts(60, 'one') },
-    { name: 'Two', domain: 'two.example', prompts: prompts(60, 'two') },
-    { name: 'Three', domain: 'three.example', prompts: prompts(6, 'three') },
+    { name: 'One', domain: 'one.example', prompts: prompts(8, 'one') },
+    { name: 'Two', domain: 'two.example', prompts: prompts(8, 'two') },
+    { name: 'Three', domain: 'three.example', prompts: prompts(5, 'three') },
   ] };
   res = await setup(env, growth);
-  assert.deepEqual(await res.json(), { ok: false, error: 'over_limit', limit: 'prompts', allowed: 125, got: 126, tier: 'growth' });
+  assert.deepEqual(await res.json(), { ok: false, error: 'over_limit', limit: 'prompts', allowed: 20, got: 21, tier: 'growth' });
   assert.equal(await count(db, 'SELECT COUNT(*) AS n FROM accounts'), 0);
   assert.equal(await count(db, 'SELECT COUNT(*) AS n FROM prompts'), 0);
   growth.brands[2].prompts.pop();
   res = await setup(env, growth);
   assert.equal(res.status, 200);
-  assert.equal((await res.json()).account.promptsUsed, 125);
+  assert.equal((await res.json()).account.promptsUsed, 20);
 
   // A limits override raises the ceiling; Enterprise needs all four limits.
   growth.brands[2].prompts = prompts(20, 'three');
@@ -710,11 +710,11 @@ test('admin: tier is needed only to create, and a Stripe-linked tier changes onl
   assert.equal(res.status, 200);
   assert.equal((await res.json()).account.tier, 'pro');
   // The limits that apply are the stored tier's when none is given.
-  const many = { ...noTier, brands: [{ name: 'A', domain: 'a.example', prompts: Array.from({ length: 51 }, (_, i) => ({ kind: 'category', text: `Q ${i}?` })) }] };
+  const many = { ...noTier, brands: [{ name: 'A', domain: 'a.example', prompts: Array.from({ length: 16 }, (_, i) => ({ kind: 'category', text: `Q ${i}?` })) }] };
   assert.equal((await setup(env, { ...many, email: 'paid@brand.test' })).status, 200);
   await setup(env, { ...seed(), email: 'small@brand.test' });
   assert.deepEqual(await (await setup(env, { ...many, email: 'small@brand.test' })).json(),
-    { ok: false, error: 'over_limit', limit: 'prompts', allowed: 50, got: 51, tier: 'starter' });
+    { ok: false, error: 'over_limit', limit: 'prompts', allowed: 15, got: 16, tier: 'starter' });
 });
 
 test('admin: inactive_since is set when the status stops being runnable, kept, and cleared when it runs again', async () => {

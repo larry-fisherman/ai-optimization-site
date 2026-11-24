@@ -12,7 +12,7 @@
 import { api } from './api.js';
 import { isPlainClick } from './shell.js';
 import {
-  el, planName, statusLabel, isRunning, formatUsd, formatWhen, latestReportText, usedOf, monthName, reportStatusLabel,
+  el, planName, statusLabel, isRunning, formatUsd, projectedText, formatWhen, latestReportText, usedOf, monthName, reportStatusLabel,
   SORT_KEYS, sortAccounts, nextSort, filterAccounts,
   setupModel, emptyBrand, emptyPrompt, emptyCompetitor, promptCount, setupBody, setupProblems, saveErrorText,
   PROMPT_KINDS, KIND_LABELS, NOTE_STATUSES, MAX_NAME, MAX_PROMPT, MAX_NOTE,
@@ -104,6 +104,13 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged, on
     return td;
   }
 
+  // This month's spend, with the month's projection and its share of the plan's price beneath (Phase 12A).
+  function spendCell(a) {
+    const td = el('td', 'dash__num');
+    td.append(el('span', 'dash__cell-result', formatUsd(a.spendUsd)), el('span', 'dash__cell-days', projectedText(a.projectedUsd, a.planPriceUsd)));
+    return td;
+  }
+
   function accountRow(a) {
     const tr = el('tr');
     const th = el('th');
@@ -127,7 +134,7 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged, on
       el('td', 'dash__num', String(a.brands)),
       el('td', 'dash__num', usedOf(a.promptsUsed, a.promptsAllowed)),
       whenCell(a.lastCheckAt),
-      el('td', 'dash__num', formatUsd(a.spendUsd)),
+      spendCell(a),
       el('td', null, latestReportText(a.latestReport)),
     );
     return tr;

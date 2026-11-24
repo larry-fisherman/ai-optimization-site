@@ -173,13 +173,13 @@ test('overview: the shape, engines in plan order, counts from daily_rollups, oth
     brand: ids.brandA,
     engines: ENGINE_LIST.starter,
     searchDays: [1, 5],
-    limits: { promptsUsed: 3, promptsAllowed: 50, brandsUsed: 2, brandsAllowed: 1 },
+    limits: { promptsUsed: 3, promptsAllowed: 15, brandsUsed: 2, brandsAllowed: 1 },
     brands: [
       { id: ids.brandA, name: 'Sample Ledger Co', domain: 'sampleledgerco.example', competitors: ['Example Books'], prompts: [
-        { id: ids.p1, kind: 'category', text: 'Which bookkeepers would you recommend in Anytown?' },
-        { id: ids.p2, kind: 'brand', text: 'What do you know about Sample Ledger Co?' },
+        { id: ids.p1, kind: 'category', text: 'Which bookkeepers would you recommend in Anytown?', checked: true },
+        { id: ids.p2, kind: 'brand', text: 'What do you know about Sample Ledger Co?', checked: true },
       ] },
-      { id: ids.brandA2, name: 'Second Ledger', domain: 'secondledger.example', competitors: [], prompts: [{ id: ids.p3, kind: 'category', text: 'Who does payroll in Anytown?' }] },
+      { id: ids.brandA2, name: 'Second Ledger', domain: 'secondledger.example', competitors: [], prompts: [{ id: ids.p3, kind: 'category', text: 'Who does payroll in Anytown?', checked: true }] },
     ],
     daily: [
       { day: '2026-11-10', engine: 'anthropic', ...zero, categoryChecks: 1, named: 1, brandChecks: 1, recognised: 1 },
@@ -247,7 +247,7 @@ test('overview: an account not set up yet, with no brands: setup false, empty li
   assert.equal(body.setup, false);
   assert.equal(body.brand, null);
   assert.deepEqual(body.engines, ENGINE_LIST.growth);
-  assert.deepEqual(body.limits, { promptsUsed: 0, promptsAllowed: 125, brandsUsed: 0, brandsAllowed: 3 });
+  assert.deepEqual(body.limits, { promptsUsed: 0, promptsAllowed: 20, brandsUsed: 0, brandsAllowed: 3 });
   assert.deepEqual([body.brands, body.daily, body.totals, body.otherNames, body.lastCheckAt, body.costCapped], [[], [], [], { search: [], plain: [] }, null, false]);
 });
 
@@ -281,8 +281,8 @@ test('prompts: one row per prompt and engine in plan order, counted in SQL; 3 D1
     brand: ids.brandA,
     engines: ENGINE_LIST.starter,
     prompts: [
-      { id: ids.p1, kind: 'category', text: 'Which bookkeepers would you recommend in Anytown?', active: true },
-      { id: ids.p2, kind: 'brand', text: 'What do you know about Sample Ledger Co?', active: true },
+      { id: ids.p1, kind: 'category', text: 'Which bookkeepers would you recommend in Anytown?', active: true, checked: true },
+      { id: ids.p2, kind: 'brand', text: 'What do you know about Sample Ledger Co?', active: true, checked: true },
     ],
     rows: [
       { promptId: ids.p1, engine: 'anthropic', checked: 2, positive: 1, failed: 0, skipped: 1, latest: { day: '2026-11-12', positive: false } },
@@ -354,9 +354,9 @@ test('removed questions (Phase 11A): listed after the active ones with their cou
   const { calls, body } = await counted(env, `/api/dashboard/prompts?from=${FROM}&to=${TO}`, cookie);
   assert.equal(calls, 3);
   assert.deepEqual(body.prompts, [
-    { id: ids.p1, kind: 'category', text: 'Which bookkeepers would you recommend in Anytown?', active: true },
-    { id: ids.p2, kind: 'brand', text: 'What do you know about Sample Ledger Co?', active: true },
-    { id: ids.off, kind: 'category', text: 'An old question', active: false },
+    { id: ids.p1, kind: 'category', text: 'Which bookkeepers would you recommend in Anytown?', active: true, checked: true },
+    { id: ids.p2, kind: 'brand', text: 'What do you know about Sample Ledger Co?', active: true, checked: true },
+    { id: ids.off, kind: 'category', text: 'An old question', active: false, checked: false },
   ], 'the removed question follows the active ones; the one checked only before the window is left out');
   const offRows = body.rows.filter(r => r.promptId === ids.off);
   assert.deepEqual(offRows.map(r => [r.engine, r.checked, r.positive, r.latest]), [

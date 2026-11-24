@@ -21,7 +21,7 @@ import {
   customerModel, copyModel, sameModel, emptyBrand, emptyCompetitor, promptCount, domainOf, brandNameOf,
   setupRequest, chosenPrompts, wizardStepProblems, editorProblems, mergeSuggestions, keepChoices,
   questionsUsedText, lastChangedText, changeRequestText, saveErrorText,
-  helpRequest, helpProblem, helpCountText, helpErrorText,
+  helpRequest, helpProblem, helpCountText, helpErrorText, PAUSED_TEXT,
 } from './setup-data.js';
 
 const STEP_TITLES = Object.freeze(['Your business', 'Questions to check', 'Competitors (optional)', 'Check and start']);
@@ -671,6 +671,8 @@ export function initSetup(root, hooks) {
         kindBox.append(kindLabel, kind);
         const text = textField(`Question ${j + 1}`, p.text, { max: MAX_PROMPT, hiddenLabel: true, multiline: true, onInput: v => { p.text = v; setError(text.input, text.error, ''); changed(); } });
         text.box.classList.add('field--grow');
+        // Over the plan's question limit when loaded: kept, but not checked (Phase 12A).
+        if (p.paused) text.box.appendChild(make('p', 'field__hint', PAUSED_TEXT));
         editor.refs.set(`${i}|question:${j}`, text);
         const remove = make('button', 'btn btn--quiet row__remove', 'Remove');
         remove.type = 'button';

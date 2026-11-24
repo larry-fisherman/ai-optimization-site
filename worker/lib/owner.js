@@ -15,7 +15,7 @@
 //   Free allows 50.
 // The tables are those of the daily checks; dates are UTC days (YYYY-MM-DD) and months (YYYY-MM).
 import { jsonResponse } from './http.js';
-import { limitsFor } from './plans.js';
+import { limitsFor, PLAN_PRICE_USD } from './plans.js';
 import { ENGINES } from './engines/index.js';
 import { dayOf, isDay, buildDigest } from './pipeline.js';
 import { isMonth, monthOf, listReports, previewReport, sendReport } from './monthly.js';
@@ -36,6 +36,17 @@ const errorCode = e => String((e && e.message) || 'error').split(':')[0].slice(0
 const iso = ms => (ms == null ? null : new Date(ms).toISOString());
 // Micro-dollars to dollars, as a number with 4 decimals (the owner area is not public copy).
 export const usd = micros => Math.round((Number(micros) || 0) / 100) / 10000;
+// This month's spend projected to the whole UTC month (Phase 12A): month-to-date spend divided by the UTC days
+// elapsed (today counts as one) times the days in the month. Dollars with 4 decimals, like usd. null before
+// PROJECTION_FROM_DAY: one or two days (the first partly run) multiplied by 30 would mislead.
+export const PROJECTION_FROM_DAY = 3;
+export function projectedUsd(micros, now) {
+  const d = new Date(now);
+  const elapsed = d.getUTCDate();
+  if (elapsed < PROJECTION_FROM_DAY) return null;
+  const days = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate();
+  return usd(((Number(micros) || 0) / elapsed) * days);
+}
 const sameOrigin = request => {
   const origin = request.headers.get('Origin');
   return !!origin && origin === new URL(request.url).origin;
@@ -72,9 +83,10 @@ export function handleOwnerMe(request, env, ctx, owner) {
 
 // GET /api/owner/accounts: every account, newest first, at most ACCOUNTS_MAX (truncated: true when there are more):
 // { accounts: [{ id, email, customerId, tier, status, setup, setupAt, setupBy, brands, promptsUsed, promptsAllowed,
-//   lastCheckAt, spendUsd, latestReport: { month, status } | null, helpOpen }], month, truncated }. promptsUsed counts
-// the active prompts of active brands (as the plan limit does); spendUsd is the month-to-date API spend (usage_daily,
-// UTC month); setupBy is who saved the setup last ('customer', 'owner', 'token', or null before migration 0011);
+//   lastCheckAt, spendUsd, projectedUsd, planPriceUsd, latestReport: { month, status } | null, helpOpen }], month,
+// truncated }. promptsUsed counts the active prompts of active brands (as the plan limit does); spendUsd is the
+// month-to-date API spend (usage_daily, UTC month); projectedUsd is that spend projected to the whole month
+// (projectedUsd above; null on the 1st and 2nd) and planPriceUsd the plan's monthly price (PLAN_PRICE_USD; null for Enterprise); setupBy is who saved the setup last ('customer', 'owner', 'token', or null before migration 0011);
 // helpOpen counts the account's unresolved help requests. One query: each figure is a subquery on an index (brands,
 // prompts (account_id, active), checks (account_id, run_date), usage_daily's key, reports (account_id, status),
 // help_requests (account_id, resolved_at)). D1 calls: 2.
@@ -108,6 +120,8 @@ export async function handleOwnerAccounts(request, env, ctx, owner, deps = {}) {
         promptsAllowed: limits ? limits.prompts : null,
         lastCheckAt: iso(a.last_check_at),
         spendUsd: usd(a.spend_micros),
+        projectedUsd: projectedUsd(a.spend_micros, now),
+        planPriceUsd: Object.hasOwn(PLAN_PRICE_USD, a.tier) ? PLAN_PRICE_USD[a.tier] : null,
         latestReport: a.report_month ? { month: a.report_month, status: a.report_status } : null,
         helpOpen: a.help_open,
       };

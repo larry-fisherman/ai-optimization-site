@@ -3,12 +3,17 @@
 // prompts: checked daily, a total across all of the account's brands. engines: how many engines the plan asks.
 // brands: brands on the plan. competitors: per brand.
 export const COMPETITORS_PER_BRAND = 10;
+// Phase 12A (owner, 2026-11-23): 15 / 20 / 45 questions, so each plan stays profitable with live web search on
+// more days. Engine counts change in Phase 12D.
 export const PLAN_LIMITS = Object.freeze({
-  starter: Object.freeze({ prompts: 50, engines: 3, brands: 1, competitors: COMPETITORS_PER_BRAND }),
-  growth: Object.freeze({ prompts: 125, engines: 4, brands: 3, competitors: COMPETITORS_PER_BRAND }),
-  pro: Object.freeze({ prompts: 300, engines: 4, brands: 10, competitors: COMPETITORS_PER_BRAND }),
+  starter: Object.freeze({ prompts: 15, engines: 3, brands: 1, competitors: COMPETITORS_PER_BRAND }),
+  growth: Object.freeze({ prompts: 20, engines: 4, brands: 3, competitors: COMPETITORS_PER_BRAND }),
+  pro: Object.freeze({ prompts: 45, engines: 4, brands: 10, competitors: COMPETITORS_PER_BRAND }),
 });
 export const LIMIT_KEYS = Object.freeze(['prompts', 'engines', 'brands', 'competitors']);
+// Each plan's monthly price in US dollars, for the owner area's projected spend against it (Phase 12A). Enterprise
+// is priced per agreement: null. Keep in step with the Stripe Prices and packages.html (prices change in Phase 12F).
+export const PLAN_PRICE_USD = Object.freeze({ starter: 69, growth: 149, pro: 349, enterprise: null });
 // Also allowed in an account's limits_json: its own monthly API spend cap in US dollars (see costCapUsd).
 export const COST_CAP_KEY = 'costCapUsd';
 
@@ -93,7 +98,7 @@ export function enginesFor(env, account) {
   return [...new Set(ids)].slice(0, limits.engines);
 }
 
-// Web search days (Phase 7b, Phase 10A). SEARCH_DAYS: UTC weekdays as getUTCDay() numbers (0 Sunday to 6
+// Web search days (Phase 7b, Phase 10A, Phase 12A). SEARCH_DAYS: UTC weekdays as getUTCDay() numbers (0 Sunday to 6
 // Saturday), comma-separated, e.g. "1,5" for Monday and Friday. Strict: each item is one digit 0 to 6 (spaces
 // around commas allowed); anything else makes the whole value invalid. Returns a sorted list, [] when empty, or
 // null when invalid.
@@ -115,17 +120,23 @@ export function parseSearchDays(value) {
   return days;
 }
 
-// The tiers that search on SEARCH_DAYS_PRO (Pro's "more in-depth AI searches"); every other tier uses SEARCH_DAYS.
-export const PRO_SEARCH_TIERS = Object.freeze(['pro', 'enterprise']);
+// Each tier's search-days var (Phase 12A). Enterprise reads Pro's. A tier not listed (Starter, or an unknown one)
+// reads SEARCH_DAYS directly.
+export const SEARCH_DAYS_VARS = Object.freeze({
+  growth: 'SEARCH_DAYS_GROWTH',
+  pro: 'SEARCH_DAYS_PRO',
+  enterprise: 'SEARCH_DAYS_PRO',
+});
 
-// The UTC weekdays an account of this tier is asked with live web search. Pro and Enterprise read SEARCH_DAYS_PRO,
-// parsed the same strict way; when it is empty or invalid they fall back to SEARCH_DAYS, and the fallback is
-// logged by the var's name (never its value).
+// The UTC weekdays an account of this tier is asked with live web search: its tier's SEARCH_DAYS_<TIER> var
+// (SEARCH_DAYS_VARS), parsed the same strict way. When that var is empty or invalid the tier falls back to
+// SEARCH_DAYS, and the fallback is logged by the var's name (never its value). Starter reads SEARCH_DAYS.
 export function searchDaysFor(env, tier) {
-  if (PRO_SEARCH_TIERS.includes(tier)) {
-    const pro = strictSearchDays(env && env.SEARCH_DAYS_PRO);
-    if (pro && pro.length) return pro;
-    console.error('search_days_fallback', 'SEARCH_DAYS_PRO');
+  const name = Object.hasOwn(SEARCH_DAYS_VARS, tier) ? SEARCH_DAYS_VARS[tier] : null;
+  if (name) {
+    const own = strictSearchDays(env && env[name]);
+    if (own && own.length) return own;
+    console.error('search_days_fallback', name);
   }
   return parseSearchDays(env && env.SEARCH_DAYS);
 }
@@ -133,6 +144,21 @@ export function searchDaysFor(env, tier) {
 // Prompts are counted across every brand on the account.
 export function countPrompts(brands) {
   return (brands || []).reduce((n, b) => n + ((b && Array.isArray(b.prompts)) ? b.prompts.length : 0), 0);
+}
+
+// Which active questions are checked when an account has more than its plan allows (Phase 12A). Questions count
+// against the account-wide limit brand by brand (brand id order), then by question id within a brand, over the
+// active questions of active brands; the first `limit` are checked and the rest are paused. The daily fan-out
+// (pipeline.js handleFanout) and the dashboard reads use this one rule.
+// promptWithinLimit: whether the question at `index` (0-based) of a list that `before` questions come ahead of
+// is within the limit.
+export const promptWithinLimit = (limit, before, index) => before + index + 1 <= limit;
+
+// The ids of the checked questions among `prompts` ([{ id, brandId }], every active question of the account's
+// active brands, in any order), as a Set. `limit` is the account's prompts limit (0 or missing: none checked).
+export function checkedPromptIds(limit, prompts) {
+  const sorted = [...(prompts || [])].sort((a, b) => (a.brandId - b.brandId) || (a.id - b.id));
+  return new Set(sorted.filter((_, i) => promptWithinLimit(Number(limit) || 0, 0, i)).map(p => p.id));
 }
 
 // Returns null when the setup fits, or { limit, allowed, got } naming the first limit it breaks.

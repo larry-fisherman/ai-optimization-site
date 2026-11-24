@@ -41,13 +41,19 @@ export function setupModel(data) {
   }));
 }
 
+// A question beyond the plan's question limit (Phase 12A): kept, but not checked until the account is within it.
+export const PAUSED_TEXT = 'Paused: over your plan’s limit';
+
 // The customer's model: setupModel plus each brand's id (to match its removed questions) and whether its name and
-// website are locked (only Legible changes them once the account is set up, D16 as amended).
+// website are locked (only Legible changes them once the account is set up, D16 as amended). A question the
+// Worker marks `checked: false` (over the plan's limit) carries `paused: true`; the flag is never sent back.
 export function customerModel(data) {
   const list = data && Array.isArray(data.brands) ? data.brands : [];
   return setupModel(data).map((b, i) => {
     const fields = Array.isArray(list[i].lockedFields) ? list[i].lockedFields : [];
-    return { ...b, id: Number.isInteger(list[i].id) ? list[i].id : null, nameLocked: fields.includes('name'), domainLocked: fields.includes('domain') };
+    const given = Array.isArray(list[i].prompts) ? list[i].prompts : [];
+    const prompts = b.prompts.map((p, j) => (given[j] && given[j].checked === false ? { ...p, paused: true } : p));
+    return { ...b, prompts, id: Number.isInteger(list[i].id) ? list[i].id : null, nameLocked: fields.includes('name'), domainLocked: fields.includes('domain') };
   });
 }
 

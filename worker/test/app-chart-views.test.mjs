@@ -19,6 +19,7 @@ import {
   kindOfCheck, namesLists,
   isOwnDomain, sourceItems, cardSummary, tabIndexFor, pageTitle,
   SECTIONS, DEFAULT_SECTION, SECTION_LABELS, controlsFor, documentTitle, kpiCards, citedFigure, citedCell,
+  isPaused, questionGroups, searchesEveryDay,
 } from '../../js/app/views.js';
 import { isPlainClick, drawerNext } from '../../js/app/shell.js';
 import { shortEmail, accountInitial, menuNext, EMAIL_MAX } from '../../js/app/account.js';
@@ -164,8 +165,8 @@ test('views: answer results, dates, notes and labels', () => {
   assert.equal(lastCheckLine('2026-11-17T06:12:44.000Z'), 'Last check run: 17 Nov 2026, 06:12 UTC.');
   assert.equal(planLabel('growth'), 'Growth');
   assert.equal(kindLabel('brand'), 'Question about your brand');
-  assert.deepEqual(usageLines({ promptsUsed: 40, promptsAllowed: 125, brandsUsed: 2, brandsAllowed: 3 }),
-    ['Questions used: 40 of 125 across all brands.', 'Brands: 2 of 3.']); // D19: "questions" in customer copy
+  assert.deepEqual(usageLines({ promptsUsed: 18, promptsAllowed: 20, brandsUsed: 2, brandsAllowed: 3 }),
+    ['Questions used: 18 of 20 across all brands.', 'Brands: 2 of 3.']); // D19: "questions" in customer copy
   assert.equal(mentionCount(1), 'in 1 answer');
   assert.equal(mentionCount(4), 'in 4 answers');
   assert.match(namesNote({ from: '2026-10-18', to: '2026-11-17', clipped: true }, 3), /18 Oct 2026 to 17 Nov 2026.*latest 31 days/);
@@ -196,7 +197,7 @@ const OVERVIEW_NAMES = { search: [], plain: [] };
 const OVERVIEW = {
   account: { email: 'a@b.test', tier: 'starter', status: 'active' }, setup: true, readOnly: false, costCapped: false, lastCheckAt: null,
   window: { from: '2026-11-01', to: '2026-11-17' }, namesWindow: { from: '2026-11-01', to: '2026-11-17', clipped: false }, brand: 1,
-  engines: ENGINES, limits: { promptsUsed: 1, promptsAllowed: 50, brandsUsed: 1, brandsAllowed: 1 },
+  engines: ENGINES, limits: { promptsUsed: 1, promptsAllowed: 15, brandsUsed: 1, brandsAllowed: 1 },
   brands: [{ id: 1, name: 'B', domain: 'b.test', prompts: [], competitors: [] }], daily: [], totals: [], otherNames: OVERVIEW_NAMES,
 };
 
@@ -326,6 +327,15 @@ test('views: engine cards split live web search from built-in knowledge, with th
   assert.match(searchDaysLine([1, 5]), /^With live web search: the checks on Mondays and Fridays \(UTC\)/);
   assert.match(searchDaysLine([1, 5]), /From built-in knowledge: the checks on the other days\.$/);
   assert.match(searchDaysLine(undefined), /no live web search checks are scheduled/);
+  // Every day a search day (Growth, Pro and Enterprise from Phase 12A): "every day", no "other days" line, and a
+  // note that earlier built-in results stay under their label.
+  assert.equal(searchDaysText([0, 1, 2, 3, 4, 5, 6]), 'every day');
+  assert.equal(searchDaysText([6, 5, 4, 3, 2, 1, 0]), 'every day');
+  assert.equal(searchDaysText([0, 1, 3, 5]), 'Sundays, Mondays, Wednesdays and Fridays');
+  const every = searchDaysLine([0, 1, 2, 3, 4, 5, 6]);
+  assert.equal(every, 'With live web search: every day’s checks, when each assistant looks things up online. Results from earlier checks without web search stay under “From built-in knowledge”.');
+  assert.doesNotMatch(every, /the other days|\(UTC\)/);
+  assert.match(searchDaysLine([0, 1, 3, 5]), /^With live web search: the checks on Sundays, Mondays, Wednesdays and Fridays \(UTC\).*From built-in knowledge: the checks on the other days\.$/);
 });
 
 test('views: the table’s view picks one kind’s share of a cell, and the day it opens; never both kinds together', () => {
@@ -362,6 +372,11 @@ test('views: the table’s view picks one kind’s share of a cell, and the day 
   assert.match(viewNote('search'), /^With live web search: /);
   assert.match(viewNote('plain'), /^From built-in knowledge: /);
   assert.equal(viewNote('all'), viewNote('search'));
+  // Every day a search day (Phase 12A): the built-in view's note drops "the other days".
+  assert.match(viewNote('plain', [1, 5]), /the answers from the other days/);
+  assert.equal(viewNote('plain', [0, 1, 2, 3, 4, 5, 6]), 'From built-in knowledge: the answers from earlier checks without web search, when each assistant answered without looking anything up. Every check now uses live web search, so no new answers of this kind are added.');
+  assert.equal(viewNote('search', [0, 1, 2, 3, 4, 5, 6]), viewNote('search'));
+  assert.deepEqual([[0, 1, 2, 3, 4, 5, 6], [0, 1, 3, 5], [], undefined].map(searchesEveryDay), [true, false, false, false]);
 });
 
 test('views: each answer’s mode, and its sources as text with the customer’s own site marked', () => {
@@ -578,6 +593,13 @@ test('views: the overview figures sum the assistants per kind of answer, never t
   const text = JSON.stringify(k);
   assert.doesNotMatch(text, /of 50 checks|"16"/, 'the two kinds are never added together');
   assert.doesNotMatch(text, /%|percent|rate|score/i);
+  // Every day a search day (Phase 12A): the built-in cards hold earlier checks, not "the other days".
+  assert.equal(by['named-plain'].note, 'Questions about your field, on the other days.');
+  assert.equal(kpiCards(totals, [0, 1, 3, 5]).find(c => c.id === 'named-plain').note, 'Questions about your field, on the other days.');
+  const daily = Object.fromEntries(kpiCards(totals, [0, 1, 2, 3, 4, 5, 6]).map(c => [c.id, c]));
+  assert.equal(daily['named-plain'].note, 'Questions about your field, from earlier checks without web search.');
+  assert.equal(daily['recognised-plain'].note, 'Questions about your brand, from earlier checks without web search.');
+  assert.equal(daily['named-plain'].value, '10', 'the counts are unchanged');
   const none = kpiCards([]);
   assert.equal(none[0].value, '0');
   assert.equal(none[0].of, 'no checks in this period');
@@ -599,4 +621,16 @@ test('shell: plain clicks are handled, modified ones left to the browser; the dr
   assert.deepEqual(drawerNext(true, 'close'), { open: false, focus: 'opener' });
   assert.deepEqual(drawerNext(false, 'close'), { open: false, focus: null });
   assert.deepEqual(drawerNext(true, 'chosen'), { open: false, focus: null });
+});
+
+test('views (Phase 12A): a question over the plan\'s limit is paused; a removed one is not; the read-only list splits them', () => {
+  assert.equal(isPaused({ id: 1, checked: false }), true, 'overview questions carry no active field');
+  assert.equal(isPaused({ id: 1, active: true, checked: false }), true);
+  assert.equal(isPaused({ id: 1, active: true, checked: true }), false);
+  assert.equal(isPaused({ id: 1, active: false, checked: false }), false, 'removed, not paused');
+  assert.equal(isPaused({ id: 1 }), false, 'no flag (an older Worker): not paused');
+  assert.equal(isPaused(null), false);
+  const prompts = [{ id: 1, checked: true }, { id: 2, checked: false }, { id: 3 }, { id: 4, checked: false }];
+  assert.deepEqual(questionGroups(prompts), { checked: [{ id: 1, checked: true }, { id: 3 }], paused: [{ id: 2, checked: false }, { id: 4, checked: false }] });
+  assert.deepEqual(questionGroups(undefined), { checked: [], paused: [] });
 });

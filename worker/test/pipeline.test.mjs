@@ -186,7 +186,8 @@ test('enqueueDaily: more than 100 brands go in several sendBatch calls', async (
 
 test('fan-out: 300 prompts on 4 engines make 12 pages and 1,200 check messages, 3 subrequests a page', async () => {
   const env = makeEnv();
-  await setup(env, { email: 'pro@brand.test', tier: 'pro', brands: [brand('pro.example', 300)] });
+  // Pro allows 45 questions (Phase 12A); a limits override of 300 keeps this test about paging.
+  await setup(env, { email: 'pro@brand.test', tier: 'pro', limits: { prompts: 300 }, brands: [brand('pro.example', 300)] });
   await enqueueDaily(env, NOW);
   let pages = 0;
   const checks = [];
@@ -223,8 +224,8 @@ test('fan-out: a Starter brand sends no perplexity messages; engines follow the 
 
 test('fan-out: prompts beyond the account-wide limit are not sent, counted across brands', async () => {
   const env = makeEnv();
-  // Growth allows 125 prompts in total. A lowered limit (as after a downgrade) leaves the later prompts out.
-  await setup(env, { email: 'g@brand.test', tier: 'growth', brands: [brand('one.example', 30), brand('two.example', 30)] });
+  // Set up with a limit of 60 in total (Growth allows 20). A lowered limit (as after a downgrade) leaves the later prompts out.
+  await setup(env, { email: 'g@brand.test', tier: 'growth', limits: { prompts: 60 }, brands: [brand('one.example', 30), brand('two.example', 30)] });
   await env.DB.prepare("UPDATE accounts SET limits_json = '{\"prompts\":40}' WHERE id = 1").run();
   const plan = await planDaily(env);
   assert.deepEqual(plan.included, [{ brandId: 1, checks: 120 }, { brandId: 2, checks: 40 }]);
@@ -745,9 +746,29 @@ test('digest: counts by engine and status, spend, brands left out, rows and the 
   assert.equal((await buildDigest(env, NOW, '2026-11-13')).lines[1], 'Checks: 1 (ok 1, failed 0, skipped 0)');
 });
 
+test('digest (Phase 12A): a warning line when the day\'s spend is above 70% of DAILY_SPEND_CAP_USD, after the spend line; none at 70% or below, or with no cap', async () => {
+  const env = makeEnv();
+  await setup(env, SEED);
+  await env.DB.prepare("INSERT INTO checks (account_id, brand_id, prompt_id, engine, run_date, status, cost_micros, created_at) VALUES (1, 1, 1, 'anthropic', '2026-11-14', 'ok', 71000000, ?)").bind(NOW).run();
+  await env.DB.prepare("INSERT INTO usage_daily (account_id, engine, day, calls, cost_micros) VALUES (1, 'anthropic', '2026-11-14', 1, 71000000)").run();
+  const warning = l => l.startsWith('Spend is ');
+  // $71 of $100: 71%.
+  let lines = (await buildDigest({ ...env, DAILY_SPEND_CAP_USD: '100' }, NOW)).lines;
+  const at = lines.findIndex(warning);
+  assert.equal(lines[at], 'Spend is 71% of the DAILY_SPEND_CAP_USD: above 70%. At the cap, the day\'s remaining checks are skipped (cost_cap).');
+  assert.ok(lines[at - 1].startsWith('Spend: $71.0000'), 'right after the spend line');
+  // Over the cap itself, the share is still given.
+  lines = (await buildDigest({ ...env, DAILY_SPEND_CAP_USD: '50' }, NOW)).lines;
+  assert.ok(lines.includes('Spend is 142% of the DAILY_SPEND_CAP_USD: above 70%. At the cap, the day\'s remaining checks are skipped (cost_cap).'));
+  // Exactly 70%, below it, and an unset or zero cap: no line.
+  for (const cap of [String(71 / 0.7), '1000', '', '0', 'x']) {
+    assert.ok(!(await buildDigest({ ...env, DAILY_SPEND_CAP_USD: cap }, NOW)).lines.some(warning), cap);
+  }
+});
+
 test('digest: database size when D1 reports it, the Workers Paid line above 7,000 operations, and an empty day', async () => {
   const env = makeEnv();
-  await setup(env, { email: 'pro@brand.test', tier: 'pro', brands: [brand('pro.example', 300)] });
+  await setup(env, { email: 'pro@brand.test', tier: 'pro', limits: { prompts: 300 }, brands: [brand('pro.example', 300)] });
   // 600 prompts' worth of checks on 4 engines: 2,400 checks and 12 pages.
   env.DB.sqlite.exec('BEGIN');
   const insert = env.DB.sqlite.prepare("INSERT INTO checks (account_id, brand_id, prompt_id, engine, run_date, status, created_at) VALUES (1, 1, ?, ?, '2026-11-14', 'ok', 0)");
@@ -975,7 +996,7 @@ test('check: costCapUsd in the account limits overrides the tier cap', async () 
   // Lowered below the spend: skipped.
   const lowered = await setup(env, { ...SEED, limits: { costCapUsd: 16 } });
   assert.deepEqual(lowered.account.limitsOverride, { costCapUsd: 16 });
-  assert.deepEqual(lowered.account.limits, { prompts: 50, engines: 3, brands: 1, competitors: 10 });
+  assert.deepEqual(lowered.account.limits, { prompts: 15, engines: 3, brands: 1, competitors: 10 });
   const second = { ...CHECK, promptId: 2 };
   assert.equal(await handleCheck(env, second, fakeMessage(second), never), 'skipped');
   // Setup refuses a cap that is not a number of at least 0.
@@ -1259,20 +1280,32 @@ test('search days: SEARCH_DAYS is parsed strictly; the run date\'s UTC weekday d
   }
 });
 
-test('search days by tier: Pro and Enterprise use SEARCH_DAYS_PRO, every other tier SEARCH_DAYS, on each weekday', () => {
+test('search days by tier: Starter uses SEARCH_DAYS, Growth SEARCH_DAYS_GROWTH, Pro and Enterprise SEARCH_DAYS_PRO, on each weekday', () => {
   const logged = [];
   const realError = console.error;
   console.error = (...args) => logged.push(args.join(' '));
   try {
-    const env = { SEARCH_DAYS: '1,5', SEARCH_DAYS_PRO: '1,3,5' };
+    // The Phase 12A schedule, and a second one where every tier differs, so each tier's var is shown to be its own.
+    const cases = [
+      [{ SEARCH_DAYS: '0,1,3,5', SEARCH_DAYS_GROWTH: '0,1,2,3,4,5,6', SEARCH_DAYS_PRO: '0,1,2,3,4,5,6' }, {
+        starter: ['search', 'search', 'plain', 'search', 'plain', 'search', 'plain'],
+        growth: Array(7).fill('search'),
+        pro: Array(7).fill('search'),
+      }],
+      [{ SEARCH_DAYS: '1,5', SEARCH_DAYS_GROWTH: '2,4', SEARCH_DAYS_PRO: '1,3,5' }, {
+        starter: ['plain', 'search', 'plain', 'plain', 'plain', 'search', 'plain'],
+        growth: ['plain', 'plain', 'search', 'plain', 'search', 'plain', 'plain'],
+        pro: ['plain', 'search', 'plain', 'search', 'plain', 'search', 'plain'],
+      }],
+    ];
     // Sunday 15 to Saturday 21 November 2026.
     const week = ['2026-11-15', MON, TUE, '2026-11-18', '2026-11-19', '2026-11-20', '2026-11-21'];
-    const base = ['plain', 'search', 'plain', 'plain', 'plain', 'search', 'plain'];
-    const pro = ['plain', 'search', 'plain', 'search', 'plain', 'search', 'plain'];
-    const expected = { starter: base, growth: base, pro, enterprise: pro, unknown: base, undefined: base };
-    for (const [tier, modes] of Object.entries(expected)) {
-      for (const engine of ['anthropic', 'openai', 'perplexity', 'gemini']) {
-        assert.deepEqual(week.map(day => checkMode(env, engine, day, tier === 'undefined' ? undefined : tier)), modes, `${tier} ${engine}`);
+    for (const [env, modes] of cases) {
+      const expected = { ...modes, enterprise: modes.pro, unknown: modes.starter, undefined: modes.starter };
+      for (const [tier, want] of Object.entries(expected)) {
+        for (const engine of ['anthropic', 'openai', 'perplexity', 'gemini']) {
+          assert.deepEqual(week.map(day => checkMode(env, engine, day, tier === 'undefined' ? undefined : tier)), want, `${tier} ${engine} ${JSON.stringify(env)}`);
+        }
       }
     }
     assert.deepEqual(logged, [], 'valid vars log nothing');
@@ -1281,27 +1314,34 @@ test('search days by tier: Pro and Enterprise use SEARCH_DAYS_PRO, every other t
   }
 });
 
-test('search days by tier: an empty, missing or invalid SEARCH_DAYS_PRO falls back to SEARCH_DAYS for Pro, logged by name only', () => {
+test('search days by tier: an empty, missing or invalid SEARCH_DAYS_GROWTH or SEARCH_DAYS_PRO falls back to SEARCH_DAYS, logged by name only', () => {
   const logged = [];
   const realError = console.error;
   console.error = (...args) => logged.push(args.join(' '));
   try {
     const week = ['2026-11-15', MON, TUE, '2026-11-18', '2026-11-19', '2026-11-20', '2026-11-21'];
-    const base = ['plain', 'search', 'plain', 'plain', 'plain', 'search', 'plain'];
-    const fallbacks = [{}, { SEARCH_DAYS_PRO: '' }, { SEARCH_DAYS_PRO: '  ' }, { SEARCH_DAYS_PRO: '1;3;5' }, { SEARCH_DAYS_PRO: '1,3,9' }, { SEARCH_DAYS_PRO: 'wed' }];
-    for (const patch of fallbacks) {
-      logged.length = 0;
-      const env = { SEARCH_DAYS: '1,5', ...patch };
-      for (const tier of ['pro', 'enterprise']) assert.deepEqual(week.map(day => checkMode(env, 'anthropic', day, tier)), base, `${tier} ${JSON.stringify(patch)}`);
-      assert.equal(logged.length, 14, JSON.stringify(patch));
-      assert.ok(logged.every(l => l === 'search_days_fallback SEARCH_DAYS_PRO'), 'the var is named, its value is not logged');
-      // Other tiers never read SEARCH_DAYS_PRO.
-      logged.length = 0;
-      assert.deepEqual(week.map(day => checkMode(env, 'anthropic', day, 'growth')), base);
-      assert.deepEqual(logged, []);
+    const base = ['search', 'search', 'plain', 'search', 'plain', 'search', 'plain'];
+    const bad = [undefined, '', '  ', '1;3;5', '1,3,9', 'wed'];
+    for (const [name, tiers, other] of [['SEARCH_DAYS_GROWTH', ['growth'], 'SEARCH_DAYS_PRO'], ['SEARCH_DAYS_PRO', ['pro', 'enterprise'], 'SEARCH_DAYS_GROWTH']]) {
+      for (const v of bad) {
+        logged.length = 0;
+        const env = { SEARCH_DAYS: '0,1,3,5', [other]: '0,1,2,3,4,5,6' };
+        if (v !== undefined) env[name] = v;
+        for (const tier of tiers) assert.deepEqual(week.map(day => checkMode(env, 'anthropic', day, tier)), base, `${tier} ${name}=${JSON.stringify(v)}`);
+        assert.equal(logged.length, 7 * tiers.length, `${name}=${JSON.stringify(v)}`);
+        assert.ok(logged.every(l => l === `search_days_fallback ${name}`), 'the var is named, its value is not logged');
+        // Starter never reads a tier var, and the other tier keeps its own valid var.
+        logged.length = 0;
+        assert.deepEqual(week.map(day => checkMode(env, 'anthropic', day, 'starter')), base);
+        const otherTier = other === 'SEARCH_DAYS_PRO' ? 'pro' : 'growth';
+        assert.deepEqual(week.map(day => checkMode(env, 'anthropic', day, otherTier)), Array(7).fill('search'));
+        assert.deepEqual(logged, []);
+      }
     }
-    // With both empty, Pro has no search days at all.
-    assert.ok(['2026-11-15', MON, '2026-11-18', '2026-11-20'].every(day => checkMode({ SEARCH_DAYS: '', SEARCH_DAYS_PRO: '' }, 'anthropic', day, 'pro') === 'plain'));
+    // With both empty, Growth and Pro have no search days at all.
+    for (const tier of ['growth', 'pro']) {
+      assert.ok(week.every(day => checkMode({ SEARCH_DAYS: '', SEARCH_DAYS_GROWTH: '', SEARCH_DAYS_PRO: '' }, 'anthropic', day, tier) === 'plain'), tier);
+    }
   } finally {
     console.error = realError;
   }

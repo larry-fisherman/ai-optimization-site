@@ -8,7 +8,7 @@ import {
   customerModel, setupModel, setupRequest, sameModel, copyModel, emptyBrand, chosenPrompts,
   businessProblems, questionProblems, competitorProblems, wizardStepProblems, editorProblems,
   mergeSuggestions, keepChoices, MAX_PRESELECTED, questionsUsedText, lastChangedText, changeRequestText,
-  saveErrorText, helpRequest, helpProblem, helpCountText, helpErrorText, MAX_HELP_MESSAGE,
+  saveErrorText, helpRequest, helpProblem, helpCountText, helpErrorText, MAX_HELP_MESSAGE, PAUSED_TEXT,
 } from '../../js/app/setup-data.js';
 import * as owner from '../../js/app/owner-data.js';
 
@@ -115,7 +115,7 @@ test('setup: suggestions are merged without repeats, and the first ones up to th
 });
 
 test('setup: counts, who changed it last and the change request, in words', () => {
-  assert.equal(questionsUsedText(6, 125), '6 of 125 questions used across all your brands');
+  assert.equal(questionsUsedText(6, 20), '6 of 20 questions used across all your brands');
   assert.equal(questionsUsedText(1, null), '1 question used');
   assert.equal(lastChangedText('2026-11-21T10:00:00.000Z', 'customer'), 'Last changed on 21 Nov 2026 by you');
   assert.equal(lastChangedText('2026-11-21T10:00:00.000Z', 'owner'), 'Last changed on 21 Nov 2026 by Legible');
@@ -135,12 +135,12 @@ test('setup: the Worker’s refusals in a customer’s words', () => {
   assert.equal(saveErrorText({ error: 'setup_incomplete' }), 'Add your business and at least one question before you start your checks.');
   assert.match(saveErrorText({ error: 'brand_locked', field: 'name' }), /only Legible can change a brand’s name/);
   assert.match(saveErrorText({ error: 'brand_locked', field: 'domain' }), /website or remove a brand/);
-  assert.equal(saveErrorText({ error: 'over_limit', limit: 'prompts', allowed: 50, got: 51 }), 'Not saved: 51 questions across all your brands is more than your plan allows (50).');
+  assert.equal(saveErrorText({ error: 'over_limit', limit: 'prompts', allowed: 15, got: 16 }), 'Not saved: 16 questions across all your brands is more than your plan allows (15).');
   assert.equal(saveErrorText({ error: 'invalid_prompt_text', brand: 0, prompt: 2 }, model), 'Not saved: a question is empty or longer than 200 characters (Sample Ledger Co., question 3).');
   assert.equal(saveErrorText({ error: 'duplicate_competitor', brand: 3, competitor: 0 }), 'Not saved: a competitor is listed twice (brand 4, competitor 1).');
   assert.match(saveErrorText({ error: 'server_error' }), /^Sorry, your changes were not saved/);
   assert.match(saveErrorText(null), /^Sorry/);
-  for (const text of [saveErrorText({ error: 'over_limit', limit: 'prompts', allowed: 50, got: 51 }), saveErrorText({ error: 'invalid_prompt' })]) {
+  for (const text of [saveErrorText({ error: 'over_limit', limit: 'prompts', allowed: 15, got: 16 }), saveErrorText({ error: 'invalid_prompt' })]) {
     assert.doesNotMatch(text, /prompt|engine/i, 'customer words: questions and AI assistants');
   }
 });
@@ -155,4 +155,25 @@ test('setup: help requests, their checks and their refusals', () => {
   assert.equal(helpErrorText({ error: 'help_limit', message: 'From the Worker.' }), 'From the Worker.');
   assert.match(helpErrorText({ error: 'owner_view_read_only' }), /Owner view/);
   assert.match(helpErrorText({}), /^Sorry, your request was not sent/);
+});
+
+test('setup (Phase 12A): a question the Worker marks checked: false is paused in the model, and the flag is never sent back', () => {
+  const data = { brands: [{ ...SETUP.brands[0], prompts: [
+    { id: 1, kind: 'category', text: 'Checked question?', checked: true },
+    { id: 2, kind: 'brand', text: 'Paused question?', checked: false },
+    { id: 3, kind: 'category', text: 'No flag at all?' },
+  ] }] };
+  const model = customerModel(data);
+  assert.deepEqual(model[0].prompts, [
+    { kind: 'category', text: 'Checked question?' },
+    { kind: 'brand', text: 'Paused question?', paused: true },
+    { kind: 'category', text: 'No flag at all?' },
+  ]);
+  assert.deepEqual(copyModel(model)[0].prompts[1], { kind: 'brand', text: 'Paused question?', paused: true });
+  const body = setupRequest(7, model);
+  assert.deepEqual(body.brands[0].prompts, [
+    { kind: 'category', text: 'Checked question?' }, { kind: 'brand', text: 'Paused question?' }, { kind: 'category', text: 'No flag at all?' },
+  ]);
+  assert.ok(sameModel(model, customerModel({ brands: [{ ...data.brands[0], prompts: data.brands[0].prompts.map(p => ({ ...p, checked: true })) }] })), 'the flag is not a change');
+  assert.equal(PAUSED_TEXT, 'Paused: over your plan’s limit');
 });

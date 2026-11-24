@@ -17,7 +17,7 @@
 import { jsonResponse } from './http.js';
 import { readJson, setupAccount } from './admin.js';
 import { parseBrand, cleanText } from './validate.js';
-import { canRun, limitsFor, costCapUsd, capOf } from './plans.js';
+import { canRun, limitsFor, costCapUsd, capOf, checkedPromptIds } from './plans.js';
 import { planEngines } from './dashboard.js';
 import { withinDayLimit, dayLimitStatement } from './limits.js';
 import { ENGINE_IDS } from './engines/index.js';
@@ -77,7 +77,7 @@ async function postBody(request, allowed) {
 // The account's setup as the editor needs it:
 // { setup, version, setupAt, setupBy, readOnly, limits: { prompts, brands, competitors, promptsUsed }, engines,
 //   savesLeftToday,
-//   brands: [{ id, name, domain, aliases, category, location, locked, lockedFields, prompts: [{ id, kind, text }],
+//   brands: [{ id, name, domain, aliases, category, location, locked, lockedFields, prompts: [{ id, kind, text, checked }],
 //     competitors: [{ name, aliases }] }],
 //   removed: [{ id, brandId, kind, text }] }
 // version is accounts.setup_at (null before the first save), which a save must send back; setupAt is the same time
@@ -86,8 +86,9 @@ async function postBody(request, allowed) {
 // brand's fields only Legible can change, ['name', 'domain'] once the account is set up (the editor shows them
 // read-only with "Ask Legible to change this"); [] before. locked: the brand's
 // website and name cannot be changed or the brand removed here (every brand, once the account is set up). removed: the
-// switched-off questions of active brands, newest first, at most REMOVED_MAX. D1 calls: 2 (the session and one
-// batch).
+// switched-off questions of active brands, newest first, at most REMOVED_MAX. checked (Phase 12A): false for a
+// question beyond the plan's question limit (paused), by the daily fan-out's rule (plans.js checkedPromptIds).
+// D1 calls: 2 (the session and one batch).
 export async function handleSetupRead(request, env, ctx, account, deps = {}) {
   const now = deps.now || Date.now();
   const db = env.DB;
@@ -104,6 +105,8 @@ export async function handleSetupRead(request, env, ctx, account, deps = {}) {
     const limits = limitsFor(account);
     const setup = account.setup_at != null;
     const used = (saves.results[0] && saves.results[0].count) || 0;
+    // Phase 12A: the questions beyond the plan's limit are paused (checked: false), by the fan-out's rule.
+    const checked = checkedPromptIds(limits ? limits.prompts : 0, prompts.results.map(p => ({ id: p.id, brandId: p.brand_id })));
     return jsonResponse({
       setup,
       version: account.setup_at ?? null,
@@ -127,7 +130,7 @@ export async function handleSetupRead(request, env, ctx, account, deps = {}) {
         location: b.location ?? null,
         locked: setup,
         lockedFields: setup ? ['name', 'domain'] : [],
-        prompts: prompts.results.filter(p => p.brand_id === b.id).map(p => ({ id: p.id, kind: p.kind, text: p.text })),
+        prompts: prompts.results.filter(p => p.brand_id === b.id).map(p => ({ id: p.id, kind: p.kind, text: p.text, checked: checked.has(p.id) })),
         competitors: competitors.results.filter(c => c.brand_id === b.id).map(c => ({ name: c.name, aliases: parseList(c.aliases_json) })),
       })),
       removed: removed.results.map(p => ({ id: p.id, brandId: p.brand_id, kind: p.kind, text: p.text })),

@@ -7,7 +7,7 @@ import { fakeQueue, countD1 } from './_queue.mjs';
 import { handleAdminAccounts, handleAdminNotes, handleAdminReports, handleAdminTrigger } from '../lib/admin.js';
 import {
   buildReport, assembleReport, withNotes, rawExpired, loginUrl, renderMonthly, cellResult, MONTHLY_DISCLAIMER, MONTHLY_DISCLAIMER_PLAIN, isMonth, previousMonth, monthOf,
-  hasModes, citedRows,
+  hasModes, citedRows, searchDaysWords, onSearchDays, LEGEND_MODES,
   enqueueMonthly, handleReportMessage, handleReportNotice, NOTICE_DELAY_SECONDS,
 } from '../lib/monthly.js';
 import { handleQueue, CRON_CLEANUP, checkMode } from '../lib/pipeline.js';
@@ -565,6 +565,40 @@ test('a Pro brand: the days of each kind follow SEARCH_DAYS_PRO, and the key and
   const [plainDraft] = await rows(starter, 'SELECT text FROM reports');
   assert.ok(plainDraft.text.includes(`HOW THESE RESULTS ARE MADE\n${MONTHLY_DISCLAIMER}\n`));
   assert.ok(!plainDraft.text.includes('Wednesdays'));
+});
+
+// --- Search every day (Phase 12A) ---
+
+test('every day: all seven days read "every day", and the key and disclaimer drop "the other days" and say built-in results are earlier', async () => {
+  assert.equal(searchDaysWords([0, 1, 2, 3, 4, 5, 6]), 'every day');
+  assert.equal(searchDaysWords([6, 5, 4, 3, 2, 1, 0, 3]), 'every day');
+  assert.equal(searchDaysWords([0, 1, 3, 5]), 'Sundays, Mondays, Wednesdays and Fridays');
+  assert.equal(searchDaysWords([]), '');
+  const all = [0, 1, 2, 3, 4, 5, 6];
+  const disclaimer = onSearchDays(MONTHLY_DISCLAIMER, all);
+  assert.notEqual(disclaimer, MONTHLY_DISCLAIMER, 'the every-day sentence is found in the disclaimer');
+  assert.ok(disclaimer.includes('Every day it is asked with live web search, so its answers reflect what it finds online; results from its built-in knowledge are from earlier checks without web search.'));
+  const legend = onSearchDays(LEGEND_MODES, all);
+  assert.notEqual(legend, LEGEND_MODES, 'the every-day part is found in the key');
+  assert.ok(legend.endsWith('The large mark is the result with live web search (every day); the line beneath it is the result from built-in knowledge (earlier checks without web search).'));
+  for (const t of [disclaimer, legend]) assert.ok(!t.includes('the other days') && !t.includes('Mondays'), t);
+
+  // A Growth brand searching every day (SEARCH_DAYS_GROWTH): the draft names no weekday and no "other days".
+  const env = makeEnv({ SEARCH_DAYS: '0,1,3,5', SEARCH_DAYS_GROWTH: '0,1,2,3,4,5,6' });
+  await setup(env, { ...SEED, tier: 'growth' });
+  for (let d = 1; d <= 30; d++) {
+    const day = `2026-11-${String(d).padStart(2, '0')}`;
+    const mode = checkMode(env, 'anthropic', day, 'growth');
+    assert.equal(mode, 'search', day);
+    await addCheck(env, { prompt: 1, kind: 'category', engine: 'anthropic', day, positive: 1, mode, cited: 1 });
+    await addCheck(env, { prompt: 2, kind: 'brand', engine: 'anthropic', day, positive: 1, mode });
+  }
+  const box = mailbox();
+  assert.equal(await handleReportMessage(env, REPORT, { fetch: box.fetch, now: NOW }), 'draft');
+  const [draft] = await rows(env, 'SELECT text, html FROM reports');
+  assert.ok(draft.text.includes(`HOW THESE RESULTS ARE MADE\n${disclaimer}\n`));
+  assert.ok(draft.text.includes('(every day); the line beneath it is the result from built-in knowledge (earlier checks without web search).'));
+  assert.ok(!draft.text.includes('the other days') && !/Sundays|Mondays|Wednesdays|Fridays/.test(draft.text));
 });
 
 // --- Wiring: the 2nd-of-month enqueue, the consumer, the owner's notice and release ---

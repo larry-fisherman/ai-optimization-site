@@ -5,7 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  brandNameOf, withOpenHelp, helpFlag, setupByText, helpTopicLabel, helpLine, helpState, MAX_NAME,
+  projectedText, brandNameOf, withOpenHelp, helpFlag, setupByText, helpTopicLabel, helpLine, helpState, MAX_NAME,
   formatUsd, formatWhen, monthName, statusLabel, isRunning, latestReportText, usedOf, planName,
   sortAccounts, nextSort, filterAccounts, SORT_KEYS,
   setupModel, setupBody, setupProblems, promptCount, domainOf, splitAliases, emptyBrand, saveErrorText,
@@ -28,7 +28,7 @@ test('owner: money, times, months, statuses and counts as text', () => {
   assert.deepEqual(['active', 'trialing', 'past_due', 'canceled', 'unpaid'].map(isRunning), [true, true, true, false, false]);
   assert.equal(latestReportText({ month: '2026-10', status: 'draft' }), 'Draft, October 2026');
   assert.equal(latestReportText(null), 'None');
-  assert.deepEqual([usedOf(12, 50), usedOf(3, null)], ['12 of 50', '3']);
+  assert.deepEqual([usedOf(12, 15), usedOf(3, null)], ['12 of 15', '3']);
   assert.deepEqual([planName('pro'), planName('enterprise'), planName(undefined)], ['Pro', 'Enterprise', '']);
 });
 
@@ -121,7 +121,7 @@ test('owner: the setup form’s checks mirror the token API’s rules and the pl
 });
 
 test('owner: the Worker’s refusals in words, with where they are', () => {
-  assert.equal(saveErrorText({ error: 'over_limit', limit: 'prompts', allowed: 50, got: 51 }), 'Not saved: 51 questions is over the plan’s 50.');
+  assert.equal(saveErrorText({ error: 'over_limit', limit: 'prompts', allowed: 15, got: 16 }), 'Not saved: 16 questions is over the plan’s 15.');
   assert.equal(saveErrorText({ error: 'invalid_prompt_text', brand: 0, prompt: 2 }), 'Not saved: a question is empty or longer than 200 characters (brand 1, question 3).');
   assert.equal(saveErrorText({ error: 'invalid_month' }), 'Not saved: the month must be this month or an earlier one.');
   assert.equal(saveErrorText({ error: 'something_new' }), 'Not saved: the Worker said “something_new”.');
@@ -225,4 +225,12 @@ test('owner: the setup body carries the version it was loaded with; a stale save
   assert.equal(saveErrorText({ error: 'duplicate_brand_name' }), 'Not saved: another brand of this account already has that name.');
   assert.deepEqual([brandNameOf('  Sample   Ledger Group '), brandNameOf(''), brandNameOf('   '), brandNameOf('x'.repeat(81)), brandNameOf('x'.repeat(80)).length],
     ['Sample Ledger Group', null, null, null, 80]);
+});
+
+test('owner (Phase 12A): the projected spend and its share of the plan price; none before day 3; Enterprise without a share', () => {
+  assert.equal(projectedText(81.1, 149), 'Projected $81.10, 54% of the $149 price');
+  assert.equal(projectedText(0, 69), 'Projected $0.00, 0% of the $69 price');
+  assert.equal(projectedText(400, 349), 'Projected $400.00, 115% of the $349 price');
+  assert.equal(projectedText(81.1, null), 'Projected $81.10');
+  for (const none of [null, undefined]) assert.equal(projectedText(none, 149), 'Projection from day 3');
 });

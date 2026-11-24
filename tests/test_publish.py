@@ -260,13 +260,14 @@ class Guardrails(unittest.TestCase):
         self.assertEqual(staging['SITE_URL'], 'https://ai-optimization-site-staging.kmaehren.workers.dev')
         for env_vars in (prod, staging):
             self.assertEqual(env_vars['NAMES_MODEL'], 'claude-haiku-5-5')
-            # Web search days (Phase 7b): Monday and Friday, UTC weekdays as getUTCDay() numbers.
-            self.assertEqual(env_vars['SEARCH_DAYS'], '1,5')
-            # Pro and Enterprise search on more days (Phase 10A): Monday, Wednesday and Friday.
-            self.assertEqual(env_vars['SEARCH_DAYS_PRO'], '1,3,5')
-            # Spend caps raised for web search days (owner, 2026-11-19): per account per month by plan; Pro raised
-            # again for its third search day (Phase 10A).
-            self.assertEqual([env_vars[k] for k in ('COST_CAP_USD_STARTER', 'COST_CAP_USD_GROWTH', 'COST_CAP_USD_PRO')], ['30', '80', '230'])
+            # Web search days per plan (Phase 12A), UTC weekdays as getUTCDay() numbers: Starter (and the default)
+            # Sunday, Monday, Wednesday and Friday; Growth, Pro and Enterprise every day.
+            self.assertEqual(env_vars['SEARCH_DAYS'], '0,1,3,5')
+            self.assertEqual(env_vars['SEARCH_DAYS_GROWTH'], '0,1,2,3,4,5,6')
+            self.assertEqual(env_vars['SEARCH_DAYS_PRO'], '0,1,2,3,4,5,6')
+            # Spend caps per account per month by plan, reset for the Phase 12A limits and search days (about 1.3
+            # times the estimated spend).
+            self.assertEqual([env_vars[k] for k in ('COST_CAP_USD_STARTER', 'COST_CAP_USD_GROWTH', 'COST_CAP_USD_PRO')], ['42', '105', '240'])
         # The daily spend cap across all accounts: each environment its own.
         self.assertEqual(prod['DAILY_SPEND_CAP_USD'], '100')
         self.assertEqual(staging['DAILY_SPEND_CAP_USD'], '3')

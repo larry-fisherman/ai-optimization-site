@@ -42,6 +42,16 @@ export function formatUsd(n) {
   return '$' + v.toFixed(2);
 }
 
+// The month's projected API spend and its share of the plan's price (Phase 12A): "Projected $81.10, 54% of the
+// $149 price"; without a price (Enterprise) the projection only. The Worker gives no projection (null) on the 1st
+// and 2nd of the month: "Projection from day 3".
+export function projectedText(projected, price) {
+  if (projected === null || projected === undefined) return 'Projection from day 3';
+  const p = Number(projected) || 0;
+  if (!(Number(price) > 0)) return `Projected ${formatUsd(p)}`;
+  return `Projected ${formatUsd(p)}, ${Math.round((p / price) * 100)}% of the $${price} price`;
+}
+
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 // "19 Nov 2026, 06:00 UTC" from an ISO time; "Never" for none.
 export function formatWhen(iso) {

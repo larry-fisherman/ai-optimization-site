@@ -18,6 +18,8 @@ import {
 import { handleAdminAccounts, handleAdminNotes } from '../lib/admin.js';
 import { handleReportMessage, monthOf, previousMonth } from '../lib/monthly.js';
 import { cleanupTracking } from '../lib/retention.js';
+import { projectedUsd } from '../lib/owner.js';
+import { PLAN_PRICE_USD } from '../lib/plans.js';
 import { dayOf } from '../lib/pipeline.js';
 import { SITEVERIFY_URL } from '../lib/turnstile.js';
 import { RESEND_URL } from '../lib/resend.js';
@@ -381,15 +383,35 @@ test('accounts: every account with plan, status, setup, brands, prompts used and
   const [second, first] = out.accounts;
   assert.deepEqual(first, {
     id: 1, email: 'customer@brand.test', customerId: null, tier: 'starter', status: 'active', setup: true, setupAt: new Date(NOW).toISOString(),
-    setupBy: 'token', brands: 1, promptsUsed: 2, promptsAllowed: 50, lastCheckAt: `${today}T06:00:00.000Z`,
-    spendUsd: 0.25,
+    setupBy: 'token', brands: 1, promptsUsed: 2, promptsAllowed: 15, lastCheckAt: `${today}T06:00:00.000Z`,
+    spendUsd: 0.25, projectedUsd: projectedUsd(250004, NOW), planPriceUsd: 69,
     latestReport: { month: LAST_MONTH, status: 'draft' }, helpOpen: 0,
   });
+  // Projected to the whole month: the spend so far over the UTC days elapsed, times the days in the month; none
+  // on the 1st and 2nd.
+  const d = new Date(NOW);
+  const inMonth = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate();
+  assert.equal(first.projectedUsd, d.getUTCDate() < 3 ? null : Math.round((250004 / d.getUTCDate()) * inMonth / 100) / 10000);
   assert.equal(first.spendUsd, 0.25, 'dollars, this month only (last month’s checks are not counted)');
   assert.deepEqual(second, {
     id: 2, email: 'second@brand.test', customerId: null, tier: 'pro', status: 'canceled', setup: false, setupAt: null,
-    setupBy: 'token', brands: 0, promptsUsed: 0, promptsAllowed: 300, lastCheckAt: null, spendUsd: 0, latestReport: null, helpOpen: 0,
+    setupBy: 'token', brands: 0, promptsUsed: 0, promptsAllowed: 45, lastCheckAt: null, spendUsd: 0, projectedUsd: projectedUsd(0, NOW), planPriceUsd: 349,
+    latestReport: null, helpOpen: 0,
   });
+});
+
+test('projected spend (Phase 12A): month-to-date over the UTC days elapsed, times the days in the month, from day 3; the plan prices', () => {
+  // $10 by 10 November (30 days): $30. $14 by 14 February 2027 (28 days): $28.
+  assert.equal(projectedUsd(10000000, Date.UTC(2026, 10, 10, 23, 59)), 30);
+  // None on the 1st and 2nd (a day or two times 30 would mislead); from the 3rd: $3 by 3 November is $30.
+  assert.equal(projectedUsd(10000000, Date.UTC(2026, 10, 1, 0, 0)), null);
+  assert.equal(projectedUsd(10000000, Date.UTC(2026, 10, 2, 23, 59)), null);
+  assert.equal(projectedUsd(3000000, Date.UTC(2026, 10, 3, 0, 0)), 30);
+  assert.equal(projectedUsd(14000000, Date.UTC(2027, 1, 14, 12)), 28);
+  assert.equal(projectedUsd(0, Date.UTC(2026, 10, 23)), 0);
+  // 31 days in December: $1 by the 3rd is $10.3333.
+  assert.equal(projectedUsd(1000000, Date.UTC(2026, 11, 3)), 10.3333);
+  assert.deepEqual(PLAN_PRICE_USD, { starter: 69, growth: 149, pro: 349, enterprise: null });
 });
 
 test('account: setup, spend, last check, the last 7 days of checks by engine, mode and status, and reports; 404 and 400; 4 D1 calls', async () => {
@@ -409,7 +431,7 @@ test('account: setup, spend, last check, the last 7 days of checks by engine, mo
   const out = await res.json();
   assert.equal(out.account.email, 'customer@brand.test');
   assert.deepEqual(out.account.engines, ['anthropic', 'openai', 'gemini']);
-  assert.deepEqual([out.account.promptsUsed, out.account.limits.prompts], [2, 50]);
+  assert.deepEqual([out.account.promptsUsed, out.account.limits.prompts], [2, 15]);
   assert.equal(out.account.lastCheckAt, `${today}T06:00:00.000Z`);
   assert.equal(typeof out.account.spendUsd, 'number');
   assert.deepEqual(out.brands.map(b => [b.name, b.domain, b.aliases, b.prompts.map(p => p.kind), b.competitors.map(c => c.name)]),
@@ -459,7 +481,7 @@ test('setup: the token API’s rules exactly, for an existing account addressed 
     assert.deepEqual(await rows(b, 'SELECT brand_id, kind, text, active FROM prompts ORDER BY id'), await rows(a, 'SELECT brand_id, kind, text, active FROM prompts ORDER BY id'));
     assert.deepEqual(await rows(b, 'SELECT brand_id, name, aliases_json FROM competitors ORDER BY id'), await rows(a, 'SELECT brand_id, name, aliases_json FROM competitors ORDER BY id'));
   }
-  // The first body's answer, for the record: two prompts of 50, two competitors.
+  // The first body's answer, for the record: two prompts of 15, two competitors.
   const env = makeEnv();
   await adminSetup(env, SEED);
   const owner = await signInOwner(env);

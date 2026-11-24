@@ -40,6 +40,7 @@ import { api } from './api.js';
 import { mountAccountMenu } from './account.js';
 import { initShell } from './shell.js';
 import { initSetup } from './setup.js';
+import { PAUSED_TEXT } from './setup-data.js';
 import { chartKindRows, chartKindTotals, chartPoints, formatDay, historyChart, joinList, searchDayList } from './chart.js';
 
 export { formatDay };
@@ -245,7 +246,7 @@ export function cardSummary(t) {
 // The overview's first row (Phase 11B step 6): one figure for each kind of question and each kind of answer,
 // summed over the plan's assistants, live web search and built-in knowledge always apart; then how many search
 // answers cited the customer's site. [{ id, title, mode, value, of, note, notCounted }]. Counts only.
-export function kpiCards(totals) {
+export function kpiCards(totals, searchDays) {
   const z = () => ({ categoryChecks: 0, named: 0, brandChecks: 0, recognised: 0, failed: 0, skipped: 0 });
   const sum = { search: z(), plain: z() };
   let cited = 0;
@@ -260,11 +261,13 @@ export function kpiCards(totals) {
   const card = (id, title, kind, n, m, note) => ({
     id, title, mode: kind === 'search' ? SEARCH_LABEL : PLAIN_LABEL, value: String(n), of: of(m, 'check'), note, notCounted: notCountedLine(sum[kind]),
   });
+  // With every day a search day (searchDays, the account's), the built-in cards hold earlier checks only.
+  const plainWhen = searchesEveryDay(searchDays) ? 'from earlier checks without web search' : 'on the other days';
   return [
     card('named-search', 'Named', 'search', sum.search.named, sum.search.categoryChecks, 'Questions about your field, on live web search days.'),
-    card('named-plain', 'Named', 'plain', sum.plain.named, sum.plain.categoryChecks, 'Questions about your field, on the other days.'),
+    card('named-plain', 'Named', 'plain', sum.plain.named, sum.plain.categoryChecks, `Questions about your field, ${plainWhen}.`),
     card('recognised-search', 'Recognised', 'search', sum.search.recognised, sum.search.brandChecks, 'Questions about your brand, on live web search days.'),
-    card('recognised-plain', 'Recognised', 'plain', sum.plain.recognised, sum.plain.brandChecks, 'Questions about your brand, on the other days.'),
+    card('recognised-plain', 'Recognised', 'plain', sum.plain.recognised, sum.plain.brandChecks, `Questions about your brand, ${plainWhen}.`),
     { id: 'cited', title: 'Your site cited', mode: SEARCH_LABEL, value: String(cited), of: of(searchAnswers, 'search answer'),
       note: 'Search answers that listed a page of your website as a source.', notCounted: '' },
   ];
@@ -304,21 +307,41 @@ export function tabIndexFor(key, current, count) {
   return null;
 }
 
+// An active question that the plan's question limit leaves unchecked (GET /api/dashboard/prompts marks it
+// `checked: false`, Phase 12A). A removed question is shown as removed, not paused.
+export const isPaused = prompt => !!prompt && prompt.active !== false && prompt.checked === false;
+
+// A brand's questions for the read-only "Your questions" list: { checked, paused }, each in the given order.
+export function questionGroups(prompts) {
+  const list = Array.isArray(prompts) ? prompts.filter(Boolean) : [];
+  return { checked: list.filter(p => !isPaused(p)), paused: list.filter(isPaused) };
+}
+
+// True when every weekday is a live web search day (Growth, Pro and Enterprise from Phase 12A): there are no
+// "other days", and results from built-in knowledge are from earlier checks.
+export const searchesEveryDay = days => searchDaysText(days) === 'every day';
+
 // The page title: the brand's name once a brand is shown, otherwise "Your dashboard".
 export function pageTitle(data) {
   const brand = data && Array.isArray(data.brands) ? data.brands.find(b => b && b.id === data.brand) : null;
   return brand && typeof brand.name === 'string' && brand.name ? brand.name : 'Your dashboard';
 }
 
-// The configured search weekdays (getUTCDay numbers) as words: [1, 5] -> 'Mondays and Fridays'; '' for none.
+// The configured search weekdays (getUTCDay numbers) as words: [1, 5] -> 'Mondays and Fridays'; all seven days ->
+// 'every day'; '' for none.
 export function searchDaysText(days) {
-  const names = (Array.isArray(days) ? days : []).filter(d => Number.isInteger(d) && d >= 0 && d <= 6).map(d => `${WEEKDAYS[d]}s`);
-  return joinList(names);
+  const valid = [...new Set((Array.isArray(days) ? days : []).filter(d => Number.isInteger(d) && d >= 0 && d <= 6))];
+  if (valid.length === 7) return 'every day';
+  return joinList(valid.map(d => `${WEEKDAYS[d]}s`));
 }
 
-// The line above the engine cards that says when each kind of check runs.
+// The line above the engine cards that says when each kind of check runs. An account that searches every day has
+// no plain days: the line says so, and that results from built-in knowledge are from earlier checks.
 export function searchDaysLine(days) {
   const when = searchDaysText(days);
+  if (when === 'every day') {
+    return `${SEARCH_LABEL}: every day’s checks, when each assistant looks things up online. Results from earlier checks without web search stay under “${PLAIN_LABEL}”.`;
+  }
   return when
     ? `${SEARCH_LABEL}: the checks on ${when} (UTC), when each assistant looks things up online. ${PLAIN_LABEL}: the checks on the other days.`
     : `${PLAIN_LABEL}: no live web search checks are scheduled at the moment.`;
@@ -380,8 +403,10 @@ export function viewCell(row, kind, view) {
   return { ...c, day: c.open ? part.latest.day : null, cited };
 }
 
-// The note above the table for the chosen view.
-export function viewNote(view) {
+// The note above the table for the chosen view. `searchDays`: the account's; with every day a search day the
+// built-in view holds earlier checks only.
+export function viewNote(view, searchDays) {
+  if (view === 'plain' && searchesEveryDay(searchDays)) return `${PLAIN_LABEL}: the answers from earlier checks without web search, when each assistant answered without looking anything up. Every check now uses live web search, so no new answers of this kind are added.`;
   if (view === 'plain') return `${PLAIN_LABEL}: the answers from the other days, when each assistant answered without looking anything up. These change slowly, mainly when a new model version is released.`;
   return `${SEARCH_LABEL}: the answers from the days each assistant looked things up online. Closest to what the apps show people today, and where changes to your website can show up.`;
 }
@@ -993,7 +1018,7 @@ export function initDashboard(root) {
     }
     section(sec, readOnlyNote(data), true);
     const totals = inPlanOrder(data.totals, data.engines);
-    $('[data-app-kpis]').replaceChildren(...kpiCards(totals).map(k => figureCard(k)));
+    $('[data-app-kpis]').replaceChildren(...kpiCards(totals, data.searchDays).map(k => figureCard(k)));
 
     $('[data-app-search-days]').textContent = searchDaysLine(data.searchDays);
     $('[data-app-cards]').replaceChildren(...data.engines.map(engine => {
@@ -1237,7 +1262,7 @@ export function initDashboard(root) {
     section(sec, readOnlyNote(overview), true);
     $('[data-app-grid-window]').textContent = gridWindowNote(data.window);
     renderViewToggle();
-    $('[data-app-grid-view-note]').textContent = viewNote(state.view);
+    $('[data-app-grid-view-note]').textContent = viewNote(state.view, overview.searchDays);
     const ownBrand = overview.brands.find(b => b.id === overview.brand);
     const brandDomain = ownBrand ? ownBrand.domain : '';
 
@@ -1260,6 +1285,7 @@ export function initDashboard(root) {
       th.scope = 'row';
       th.appendChild(make('span', 'dash__prompt-text', prompt.text));
       th.appendChild(make('span', 'dash__cell-days', ' ' + kindLabel(prompt.kind) + (prompt.active === false ? ' (removed)' : '')));
+      if (isPaused(prompt)) th.appendChild(make('span', 'dash__cell-days', ' ' + PAUSED_TEXT));
       tr.appendChild(th);
       rowHeads[prompt.id] = th;
       for (const engine of data.engines) {
@@ -1537,16 +1563,25 @@ export function initDashboard(root) {
       box.appendChild(head);
       const brandPrompts = Array.isArray(b.prompts) ? b.prompts : [];
       const competitors = Array.isArray(b.competitors) ? b.competitors : [];
-      box.appendChild(make('p', 'dash__brand-label', brandPrompts.length ? 'Questions checked every day' : 'No questions for this brand yet.'));
-      if (brandPrompts.length) {
+      // Questions over the plan's limit (Phase 12A) are listed apart, under "Paused: over your plan’s limit".
+      const groups = questionGroups(brandPrompts);
+      const questionList = items => {
         const list = make('ul', 'dash__prompt-list');
-        for (const p of brandPrompts) {
+        for (const p of items) {
           const li = make('li');
           li.appendChild(make('span', '', p.text));
           li.appendChild(make('span', 'dash__tag', kindLabel(p.kind)));
           list.appendChild(li);
         }
-        box.appendChild(list);
+        return list;
+      };
+      if (groups.checked.length || !groups.paused.length) {
+        box.appendChild(make('p', 'dash__brand-label', groups.checked.length ? 'Questions checked every day' : 'No questions for this brand yet.'));
+        if (groups.checked.length) box.appendChild(questionList(groups.checked));
+      }
+      if (groups.paused.length) {
+        box.appendChild(make('p', 'dash__brand-label', PAUSED_TEXT));
+        box.appendChild(questionList(groups.paused));
       }
       box.appendChild(make('p', 'dash__brand-label', competitors.length ? 'Competitors you listed' : 'No competitors listed.'));
       if (competitors.length) {

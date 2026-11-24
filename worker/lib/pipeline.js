@@ -11,11 +11,11 @@
 //
 // Built for Workers Free: one check per invocation, about 3 D1 calls and 1 engine call per check (plus 1 name
 // call for a category prompt's answer, worker/lib/names.js), 3 subrequests per fan-out page, counting done in SQL.
-// Web search days (Phase 7b): on the SEARCH_DAYS weekdays (UTC; SEARCH_DAYS_PRO for Pro and Enterprise accounts) a
+// Web search days (Phase 7b, Phase 12A): on the account's search weekdays (UTC; SEARCH_DAYS_<TIER>, see searchDaysFor) a
 // check asks its engine with web search and keeps the answer's citations (Claude, ChatGPT, Perplexity and Gemini alike). A search check makes the same D1 calls and
 // subrequests.
 // Nothing here logs a prompt, an answer or a key.
-import { RUN_STATUSES, canRun, limitsFor, enginesFor, capOf, costCapUsd, parseSearchDays, searchDaysFor } from './plans.js';
+import { RUN_STATUSES, canRun, limitsFor, enginesFor, capOf, costCapUsd, parseSearchDays, searchDaysFor, promptWithinLimit } from './plans.js';
 import { ENGINES, ENGINE_IDS, engineById, configured } from './engines/index.js';
 import { estimateCostMicros } from './engines/pricing.js';
 import { isMentionedAny, isRecognised, extractNames } from './findings.js';
@@ -33,6 +33,8 @@ export const RETRY_DELAYS = [30, 120]; // seconds, after the first and the secon
 export const THROWN_RETRY_DELAYS = [60, 300]; // seconds, when something threw (a D1 error): after the first delivery, then every later one
 export const MAX_OTHER_NAMES = 10;
 export const PAID_OPERATIONS_LINE = 7000;
+// The digest warns when a day's spend passes this share of DAILY_SPEND_CAP_USD (Phase 12A).
+export const DAILY_SPEND_WARN = 0.7;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 export const dayOf = now => new Date(now).toISOString().slice(0, 10);
@@ -50,12 +52,12 @@ export { capOf, parseSearchDays };
 
 // --- Web search days ---
 
-// SEARCH_DAYS and SEARCH_DAYS_PRO are parsed in plans.js (parseSearchDays, searchDaysFor), where the monthly
-// report can read them too.
+// SEARCH_DAYS and the per-tier SEARCH_DAYS_GROWTH and SEARCH_DAYS_PRO are parsed in plans.js (parseSearchDays,
+// searchDaysFor), where the monthly report can read them too.
 
 // 'search' when the run date's UTC weekday is one of the account's search days, otherwise 'plain', for every
 // engine (Perplexity included: its API searches only when its web_search tool is sent). `tier` is the account's:
-// Pro and Enterprise use SEARCH_DAYS_PRO, every other tier SEARCH_DAYS (searchDaysFor). The day and the tier
+// Growth uses SEARCH_DAYS_GROWTH, Pro and Enterprise SEARCH_DAYS_PRO, Starter SEARCH_DAYS (searchDaysFor). The day and the tier
 // decide: fan-out messages carry no mode. `engine` is kept in the signature so a per-engine rule stays a one-line change.
 export function checkMode(env, engine, day, tier) {
   const weekday = new Date(`${day}T00:00:00Z`).getUTCDay();
@@ -176,7 +178,7 @@ export async function handleFanout(env, body) {
   const limits = limitsFor(rows[0]);
   const engines = enginesFor(env, rows[0]);
   if (!limits || !engines.length) return { checks: 0, next: false };
-  const page = rows.slice(0, FANOUT_PAGE).filter((_, i) => rows[0].before + i + 1 <= limits.prompts);
+  const page = rows.slice(0, FANOUT_PAGE).filter((_, i) => promptWithinLimit(limits.prompts, rows[0].before, i));
   const flag = body.retry === true ? { retry: true } : {};
   const messages = [];
   for (const p of page) for (const engine of engines) messages.push({ kind: 'check', promptId: p.id, engine, day, ...flag });
@@ -489,9 +491,14 @@ export async function buildDigest(env, now = Date.now(), day = dayOf(now - DAY_M
   lines.push(`Skipped by a cost cap: ${costCap}`);
   lines.push(`Skipped, engine not configured: ${unconfigured}`);
   lines.push(`Spend: ${dollars(spendTotal)} (estimated from token counts; DAILY_SPEND_CAP_USD is ${capOf(env.DAILY_SPEND_CAP_USD)})`);
+  // Above DAILY_SPEND_WARN of the daily cap: a warning, before checks start being skipped by it.
+  const dayCap = capOf(env.DAILY_SPEND_CAP_USD);
+  if (dayCap > 0 && spendTotal / 1e6 > DAILY_SPEND_WARN * dayCap) {
+    lines.push(`Spend is ${Math.round((spendTotal / 1e6 / dayCap) * 100)}% of the DAILY_SPEND_CAP_USD: above ${Math.round(DAILY_SPEND_WARN * 100)}%. At the cap, the day's remaining checks are skipped (cost_cap).`);
+  }
   const n = names.results[0] || {};
   lines.push(`Other names found by AI: ${n.ai || 0} checks; by the rule: ${n.rule || 0} checks. Name-cleaning spend: ${dollars(n.micros)} (part of the spend above)`);
-  // Web search mode (the SEARCH_DAYS weekdays, SEARCH_DAYS_PRO for Pro and Enterprise; every engine).
+  // Web search mode (each account's search weekdays, SEARCH_DAYS_<TIER>; every engine).
   const sum = key => searched.results.reduce((t, r) => t + (Number(r[key]) || 0), 0);
   lines.push(`Web search checks: ${sum('n')} (ok ${sum('ok')}); citations: ${sum('citations')}; checks citing the brand's own site: ${sum('cited')}`);
   const searchSpend = [...known, ...[...new Set(searched.results.map(r => r.engine))].filter(id => !known.includes(id)).sort()]

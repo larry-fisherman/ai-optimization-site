@@ -2137,3 +2137,26 @@ test('positions (12B review): variants of one business are counted once; a name 
   // Names not in the text are placed nowhere and do not count.
   assert.deepEqual(answerPositions('Sample Ledger is good.', B, ['Ghost Firm', 'Ghost Firm Ltd']), { brand: 1, names: [null, null] });
 });
+
+test('positions (12B re-review): only names found are grouped; containment needs two words or a known name; no chaining through a short name', async () => {
+  const { answerPositions, sameBusiness } = await import('../lib/pipeline.js');
+  const B = { name: 'Sample Ledger Co.', aliases: ['Sample Ledger', 'SLC'], domain: 'sampleledger.example' };
+  // "Smith" contains in both, but has one word: three businesses, the brand fourth.
+  const smiths = 'Smith, Smith & Jones and Smith Dental all came up, then Sample Ledger.';
+  assert.deepEqual(answerPositions(smiths, B, ['Smith', 'Smith & Jones', 'Smith Dental']), { brand: 4, names: [1, 2, 3] });
+  assert.deepEqual(answerPositions(smiths, B, ['Smith & Jones', 'Smith', 'Smith Dental']), { brand: 4, names: [2, 1, 3] });
+  // "Tax" does not merge into "Example Books & Tax"; "Example Books" merges with "Example Books Ltd".
+  const books = 'Tax help: Example Books Ltd. Also Example Books & Tax. Later, Sample Ledger.';
+  assert.deepEqual(answerPositions(books, B, ['Tax', 'Example Books & Tax']), { brand: 3, names: [1, 2] });
+  assert.deepEqual(answerPositions(books, B, ['Example Books', 'Example Books Ltd']), { brand: 2, names: [1, 1] });
+  assert.equal(sameBusiness('Tax', 'Example Books & Tax'), false);
+  assert.equal(sameBusiness('Example Books', 'Example Books Ltd'), true);
+  assert.equal(sameBusiness('Smith', 'Smith Dental'), false);
+  // A one-word name Legible knows (a tracked competitor's alias) may be contained.
+  assert.equal(sameBusiness('Quayside', 'Quayside Tax Help', new Set([' quayside '])), true);
+  assert.deepEqual(answerPositions('Quayside and Quayside Tax Help, then Sample Ledger.', B,
+    [{ name: 'Quayside Tax Help', aliases: ['Quayside'] }, 'Quayside']), { brand: 2, names: [1, 1] });
+  // A name not found in the text joins no group (it cannot bridge two found names).
+  assert.deepEqual(answerPositions('Example Books first, then Example Books Ltd, then Sample Ledger.', B, ['Example Books Limited Partnership', 'Example Books', 'Example Books Ltd']),
+    { brand: 2, names: [null, 1, 1] });
+});

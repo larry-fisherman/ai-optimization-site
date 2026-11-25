@@ -334,47 +334,57 @@ export function otherNames(answer, brand, competitors, listed) {
 }
 
 // Positions in one answer (Phase 12B): the order in which the answer first names the brand and the other names it
-// gave (`names`: [{ name, aliases? }] or plain strings; firstMentionIndex's rules). Before counting, names that are the
-// same business are collapsed into one (sameBusiness: equal once case and punctuation are folded, or one containing
-// the other as whole words, such as "Example Books" and "Example Books & Tax"); a collapsed group is first named where
-// its earliest member is. The brand's position is 1 plus the businesses first named strictly before it: one first
-// named at the same place as the brand (a name overlapping the brand's) does not count as before it. Each name's own
-// position comes from the same ordering, counting the brand when it is named; names of one group share a position.
-// Returns { brand, names }: brand is null when the brand is not named; a name not found in the text (an AI-cleaned
-// name written differently, say) is null in `names` and placed nowhere. Brand questions have no position:
-// handleCheck does not call this for them.
+// gave (`names`: [{ name, aliases? }] (tracked competitors) or plain strings; firstMentionIndex's rules). Before
+// counting, the names found in the text that are the same business are collapsed into one group (sameBusiness): equal
+// once case and punctuation are folded, or one containing the other as whole words when the contained name has two
+// or more words or is a name Legible knows (the brand's name or an alias, or a tracked competitor's name or alias).
+// So "Example Books" joins "Example Books Ltd", but "Tax" does not join "Example Books & Tax" and "Smith" joins
+// neither "Smith & Jones" nor "Smith Dental". Each name is compared with each group's longest name only, so groups
+// never chain through a short name. A group is first named where its earliest member is. The brand's position is 1
+// plus the businesses first named strictly before it: one first named at the same place as the brand (a name
+// overlapping the brand's) does not count as before it. Each name's own position comes from the same ordering,
+// counting the brand when it is named; names of one group share a position. Returns { brand, names }: brand is null
+// when the brand is not named; a name not found in the text (an AI-cleaned name written differently, say) is null in
+// `names`, placed nowhere and grouped with nothing. Brand questions have no position: handleCheck does not call this.
 const foldName = s => ` ${String(s ?? '').normalize('NFC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()} `;
-export function sameBusiness(a, b) {
+const wordCount = folded => folded.trim().split(' ').filter(Boolean).length;
+// `known`: folded names (foldName) that may be contained even with one word.
+export function sameBusiness(a, b, known = new Set()) {
   const x = foldName(a);
   const y = foldName(b);
   if (x.trim() === '' || y.trim() === '') return false;
-  return x === y || x.includes(y) || y.includes(x);
+  if (x === y) return true;
+  const [short, long] = x.length <= y.length ? [x, y] : [y, x];
+  return long.includes(short) && (wordCount(short) >= 2 || known.has(short));
 }
 export function answerPositions(answer, brand, names) {
   const at = x => firstMentionIndex(answer, typeof x === 'string' ? { name: x } : x);
   const list = Array.isArray(names) ? names : [];
   const label = x => (typeof x === 'string' ? x : (x && x.name) || '');
+  const known = new Set();
+  const addKnown = x => { if (x && typeof x === 'object') for (const n of [x.name, ...(Array.isArray(x.aliases) ? x.aliases : [])]) if (n) known.add(foldName(n)); };
+  addKnown(brand);
+  list.forEach(addKnown);
   const brandAt = at(brand);
   const nameAt = list.map(at);
-  // Groups of the same business (union-find over the names), each first named at its earliest member.
-  const parent = list.map((_, i) => i);
-  const root = i => (parent[i] === i ? i : (parent[i] = root(parent[i])));
-  for (let i = 0; i < list.length; i++) {
-    for (let j = i + 1; j < list.length; j++) if (sameBusiness(label(list[i]), label(list[j]))) parent[root(j)] = root(i);
-  }
-  const groupAt = new Map();
-  list.forEach((_, i) => {
-    if (nameAt[i] < 0) return;
-    const r = root(i);
-    groupAt.set(r, groupAt.has(r) ? Math.min(groupAt.get(r), nameAt[i]) : nameAt[i]);
+  // Groups of the same business among the names found, each compared by its longest name, first named at its
+  // earliest member.
+  const groups = [];
+  const groupOf = list.map((x, i) => {
+    if (nameAt[i] < 0) return null;
+    const name = label(x);
+    let g = groups.find(gr => sameBusiness(gr.longest, name, known));
+    if (!g) groups.push(g = { longest: name, at: nameAt[i] });
+    else {
+      g.at = Math.min(g.at, nameAt[i]);
+      if (foldName(name).length > foldName(g.longest).length) g.longest = name;
+    }
+    return g;
   });
-  const places = [...groupAt.values()];
+  const places = groups.map(g => g.at);
   if (brandAt >= 0) places.push(brandAt);
   const place = i => (i < 0 ? null : 1 + places.filter(j => j < i).length);
-  return {
-    brand: place(brandAt),
-    names: list.map((_, i) => (nameAt[i] < 0 ? null : place(groupAt.get(root(i))))),
-  };
+  return { brand: place(brandAt), names: groupOf.map(g => (g ? place(g.at) : null)) };
 }
 
 // One check message. Returns what happened: 'invalid', 'gone', 'duplicate', 'stopped', 'skipped', 'retry',

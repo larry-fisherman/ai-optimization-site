@@ -2,16 +2,17 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createD1 } from './_d1.mjs';
 import { fakeQueue, fakeMessage, countD1 } from './_queue.mjs';
-import { isMentionedAny, extractNames } from '../lib/findings.js';
+import { isMentionedAny, extractNames, isRecognised, isRecognisedSearch } from '../lib/findings.js';
 import {
   enqueueDaily, planDaily, handleFanout, handleCheck, handleDeadLetter, handleQueue, otherNames,
-  buildDigest, sendDigest, capOf, dayOf, isDay, parseSearchDays, checkMode, citedBrand,
+  buildDigest, sendDigest, capOf, dayOf, isDay, citedBrand,
 } from '../lib/pipeline.js';
 import { cleanupTracking, retentionDays, RAW_ROUNDS, PURGE_ROUNDS, NIGHT_CHECKS } from '../lib/retention.js';
 import { handleAdminAccounts, handleAdminTrigger } from '../lib/admin.js';
 import { RESEND_URL } from '../lib/resend.js';
 import worker, { runScheduled, cleanup } from '../index.js';
 import { CRON_CLEANUP, CRON_DAILY } from '../lib/pipeline.js';
+import { ENGINES } from '../lib/engines/index.js';
 
 // Fake values only: never real keys.
 const BASE_ENV = {
@@ -78,6 +79,35 @@ test('findings: a brand is named by its name, an alias or its domain, and never 
   assert.equal(isMentionedAny('Sample Ledger', { name: 'Other Firm' }), false);
   assert.equal(isMentionedAny('x', {}), false);
   assert.equal(isMentionedAny('Sample Ledger', { name: 'Other Firm', aliases: 'Sample Ledger' }), false, 'aliases must be a list');
+});
+
+test('findings: isRecognisedSearch needs no "found nothing" phrase and the brand itself named (name, alias or domain)', () => {
+  const b = { name: 'Sample Ledger Co.', aliases: ['Sample Ledger'], domain: 'sampleledger.example' };
+  // Web search answers that found nothing.
+  for (const a of [
+    "I couldn't find information about Sample Ledger Co. in Anytown.",
+    'I could not find any details on Sample Ledger Co.',
+    'The search did not find a business called Sample Ledger Co.',
+    'I was unable to find Sample Ledger Co. online.',
+    "I wasn't able to find Sample Ledger Co. in the results.",
+    'There were no search results for Sample Ledger Co.',
+    'The search results do not mention Sample Ledger Co.',
+    "The sources didn't include anything on Sample Ledger Co.",
+    'There is no verifiable information about Sample Ledger Co.',
+    'I found no specific details about Sample Ledger Co.',
+  ]) {
+    assert.equal(isRecognised(a), false, a);
+    assert.equal(isRecognisedSearch(a, b), false, a);
+  }
+  // A namesake or nearby businesses: no "not known" phrase, but the brand is never named.
+  const namesake = 'Sample Ledgerwood Partners is an accounting firm in Othertown. Nearby, Harbour Lane Accounts offers bookkeeping.';
+  assert.equal(isRecognised(namesake), true);
+  assert.equal(isRecognisedSearch(namesake, b), false);
+  // A normal description, an alias, and an answer that names the domain only.
+  assert.equal(isRecognisedSearch('Sample Ledger Co. is a bookkeeping firm in Anytown offering payroll.', b), true);
+  assert.equal(isRecognisedSearch('Sample Ledger is a small bookkeeping practice.', b), true);
+  assert.equal(isRecognisedSearch('The firm at sampleledger.example offers bookkeeping in Anytown.', b), true);
+  assert.equal(isRecognisedSearch('', b), false);
 });
 
 test('findings: extractNames takes an optional max and still stops at 5 without it', () => {
@@ -301,10 +331,11 @@ test('check: a category prompt stores the answer, named, the other names, usage 
   assert.deepEqual(await rows(env, 'SELECT * FROM usage_daily'), [{ account_id: 1, engine: 'anthropic', day: DAY, calls: 1, cost_micros: 127 }]);
   assert.deepEqual(await rows(env, 'SELECT * FROM daily_rollups'), [
     { brand_id: 1, engine: 'anthropic', day: DAY, category_checks: 1, named: 1, brand_checks: 0, recognised: 0, failed: 0, skipped: 0,
-      search_category_checks: 0, search_named: 0, search_brand_checks: 0, search_recognised: 0, cited: 0, search_failed: 0, search_skipped: 0 },
+      search_category_checks: 1, search_named: 1, search_brand_checks: 0, search_recognised: 0, cited: 0, search_failed: 0, search_skipped: 0 },
   ]);
-  // No SEARCH_DAYS here: a plain check, with no citations and no cited value.
-  assert.deepEqual([check.mode, check.citations_json, check.cited], ['plain', null, null]);
+  // Every check is a web search check (Phase 12A-2): asked with the search tool; this answer cited nothing.
+  assert.ok(Array.isArray(calls[0][1].tools) && calls[0][1].tools.length === 1, 'asked with web search');
+  assert.deepEqual([check.mode, check.citations_json, check.cited], ['search', '[]', null]);
 });
 
 test('check: not named, and a brand prompt is recognised or not; counts add up in the rollup', async () => {
@@ -606,7 +637,7 @@ test('scheduled: the existing cleanup still makes exactly two D1 calls', async (
 // --- retention ---
 
 async function addCheck(env, { accountId = 1, brandId = 1, promptId = 1, engine = 'anthropic', day, names = ['Harbour Lane Accounts'] }) {
-  const res = await env.DB.prepare("INSERT INTO checks (account_id, brand_id, prompt_id, engine, run_date, status, answer, named, cost_micros, created_at) VALUES (?, ?, ?, ?, ?, 'ok', 'An answer.', 1, 100, ?)")
+  const res = await env.DB.prepare("INSERT INTO checks (account_id, brand_id, prompt_id, engine, run_date, status, answer, named, cost_micros, created_at, mode) VALUES (?, ?, ?, ?, ?, 'ok', 'An answer.', 1, 100, ?, 'search')")
     .bind(accountId, brandId, promptId, engine, day, NOW).run();
   for (const name of names) {
     await env.DB.prepare('INSERT INTO mentions (check_id, brand_id, run_date, name, tracked) VALUES (?, ?, ?, ?, 0)').bind(res.meta.last_row_id, brandId, day, name).run();
@@ -702,7 +733,7 @@ test('digest: counts by engine and status, spend, brands left out, rows and the 
   const env = makeEnv({ DAILY_CHECK_CAP: '5' });
   await setup(env, { ...SEED, tier: 'growth' });
   const add = (promptId, engine, status, error, cost = 0) => env.DB.prepare(
-    'INSERT INTO checks (account_id, brand_id, prompt_id, engine, run_date, status, error, cost_micros, created_at) VALUES (1, 1, ?, ?, ?, ?, ?, ?, ?)'
+    "INSERT INTO checks (account_id, brand_id, prompt_id, engine, run_date, status, error, cost_micros, created_at, mode) VALUES (1, 1, ?, ?, ?, ?, ?, ?, ?, 'search')"
   ).bind(promptId, engine, '2026-11-14', status, error, cost, NOW).run();
   await add(1, 'anthropic', 'ok', null, 1266);
   await add(2, 'anthropic', 'ok', null, 1266);
@@ -712,7 +743,7 @@ test('digest: counts by engine and status, spend, brands left out, rows and the 
   await add(2, 'perplexity', 'skipped', 'unconfigured');
   await add(1, 'gemini', 'failed', 'dead_letter');
   await add(2, 'gemini', 'ok', null, 367);
-  await env.DB.prepare("INSERT INTO checks (account_id, brand_id, prompt_id, engine, run_date, status, created_at) VALUES (1, 1, 1, 'anthropic', '2026-11-13', 'ok', 0)").run();
+  await env.DB.prepare("INSERT INTO checks (account_id, brand_id, prompt_id, engine, run_date, status, created_at, mode) VALUES (1, 1, 1, 'anthropic', '2026-11-13', 'ok', 0, 'search')").run();
   for (const [engine, calls, micros] of [['anthropic', 2, 2532], ['openai', 1, 250], ['gemini', 1, 367]]) {
     await env.DB.prepare("INSERT INTO usage_daily (account_id, engine, day, calls, cost_micros) VALUES (1, ?, '2026-11-14', ?, ?)").bind(engine, calls, micros).run();
   }
@@ -724,7 +755,7 @@ test('digest: counts by engine and status, spend, brands left out, rows and the 
   assert.equal(digest.subject, 'Legible daily checks: 2026-11-14');
   assert.deepEqual(digest.lines, [
     'Daily checks for 2026-11-14 (UTC)',
-    'Checks: 8 (ok 4, failed 2, skipped 2)',
+    "Checks: 8 (ok 4, failed 2, skipped 2), all with live web search; citations: 0; checks citing the brand's own site: 0",
     'Stored versus planned at the current setup: 8 of 0',
     'Claude: 2 ok, 0 failed, 0 skipped, spend $0.0025',
     'ChatGPT (via API): 1 ok, 1 failed, 0 skipped, spend $0.0003',
@@ -733,17 +764,16 @@ test('digest: counts by engine and status, spend, brands left out, rows and the 
     'Dead letter (ran out of deliveries): 1',
     'Skipped by a cost cap: 1',
     'Skipped, engine not configured: 1',
+    'Skipped, engine cannot search (no_search): 0',
     'Spend: $0.0031 (estimated from token counts; DAILY_SPEND_CAP_USD is 20)',
     'Other names found by AI: 0 checks; by the rule: 0 checks. Name-cleaning spend: $0.0000 (part of the spend above)',
-    "Web search checks: 0 (ok 0); citations: 0; checks citing the brand's own site: 0",
-    'Web search spend: none (part of the spend above)',
     'Brands left out by DAILY_CHECK_CAP (5 checks a day), at the current setup: 1',
     'Rows in checks: 9',
     'Database size: not reported here; see the row count above',
     'Estimated queue operations: 33 (3 x 11 messages: 8 checks, 1 fan-out pages, 2 retries). This is an estimate; the exact figure is in the Cloudflare dashboard under Queues.',
   ]);
   // A given day is reported instead of yesterday.
-  assert.equal((await buildDigest(env, NOW, '2026-11-13')).lines[1], 'Checks: 1 (ok 1, failed 0, skipped 0)');
+  assert.equal((await buildDigest(env, NOW, '2026-11-13')).lines[1], "Checks: 1 (ok 1, failed 0, skipped 0), all with live web search; citations: 0; checks citing the brand's own site: 0");
 });
 
 test('digest (Phase 12A): a warning line when the day\'s spend is above 70% of DAILY_SPEND_CAP_USD, after the spend line; none at 70% or below, or with no cap', async () => {
@@ -783,8 +813,8 @@ test('digest: database size when D1 reports it, the Workers Paid line above 7,00
 
   const empty = makeEnv();
   const quiet = (await buildDigest(empty, NOW)).lines;
-  assert.equal(quiet[1], 'Checks: 0 (ok 0, failed 0, skipped 0)');
-  assert.equal(quiet.length, 14, 'no engine lines and no Workers Paid line');
+  assert.equal(quiet[1], "Checks: 0 (ok 0, failed 0, skipped 0), all with live web search; citations: 0; checks citing the brand's own site: 0");
+  assert.equal(quiet.length, 13, 'no engine lines and no Workers Paid line');
   assert.equal(quiet[2], 'Stored versus planned at the current setup: 0 of 0');
   assert.equal(lines[2], 'Stored versus planned at the current setup: 2400 of 1200');
   assert.ok(!quiet.some(l => /Workers Paid/.test(l)));
@@ -878,7 +908,7 @@ test('trigger: cleanup and digest run inline and answer with a summary; a failur
   assert.equal(digest.ok, true);
   assert.equal(digest.sent, true);
   assert.equal(digest.day, '2026-11-14');
-  assert.equal(digest.lines[1], 'Checks: 1 (ok 1, failed 0, skipped 0)');
+  assert.equal(digest.lines[1], "Checks: 1 (ok 1, failed 0, skipped 0), all with live web search; citations: 0; checks citing the brand's own site: 0");
   assert.equal(mail.length, 1);
   assert.equal(mail[0].text, digest.lines.join('\n'));
   res = await handleAdminTrigger(triggerReq({ job: 'digest', day: '2026-01-01' }), env, {}, { now: NOW, fetch: async () => json({ id: 'x' }) });
@@ -996,7 +1026,7 @@ test('check: costCapUsd in the account limits overrides the tier cap', async () 
   // Lowered below the spend: skipped.
   const lowered = await setup(env, { ...SEED, limits: { costCapUsd: 16 } });
   assert.deepEqual(lowered.account.limitsOverride, { costCapUsd: 16 });
-  assert.deepEqual(lowered.account.limits, { prompts: 15, engines: 3, brands: 1, competitors: 10 });
+  assert.deepEqual(lowered.account.limits, { prompts: 10, engines: 3, brands: 1, competitors: 10 });
   const second = { ...CHECK, promptId: 2 };
   assert.equal(await handleCheck(env, second, fakeMessage(second), never), 'skipped');
   // Setup refuses a cap that is not a number of at least 0.
@@ -1069,7 +1099,7 @@ test('retry run: a failed or skipped row is replaced in one batch; an ok row nev
   assert.equal(replaced.length, 1);
   assert.equal(replaced[0].error, 'anthropic_403');
   assert.notEqual(replaced[0].id, firstId);
-  assert.deepEqual(await rows(env, 'SELECT category_checks, brand_checks, failed, skipped, search_failed, search_skipped FROM daily_rollups'), [{ category_checks: 1, brand_checks: 0, failed: 1, skipped: 0, search_failed: 0, search_skipped: 0 }]);
+  assert.deepEqual(await rows(env, 'SELECT category_checks, brand_checks, failed, skipped, search_failed, search_skipped FROM daily_rollups'), [{ category_checks: 1, brand_checks: 0, failed: 1, skipped: 0, search_failed: 1, search_skipped: 0 }]);
   // A retryable error on a retry message leaves the old row in place until the delayed attempt.
   const again = fakeMessage({ ...second, retry: true }, 1);
   assert.equal(await handleCheck(raised, again.body, again, { fetch: async () => json({}, 503), now: NOW }), 'retry');
@@ -1251,122 +1281,46 @@ const claudeSearch = (text, urls = []) => json({
 });
 const SEARCH_COST = Math.ceil(28933 * 0.10 + 1590 * 0.50 + 1 * 10000); // 13,689 micro-dollars
 
-test('search days: SEARCH_DAYS is parsed strictly; the run date\'s UTC weekday decides the mode for every engine, Perplexity included', () => {
-  const logged = [];
-  const realError = console.error;
-  console.error = (...args) => logged.push(args.join(' '));
-  try {
-    assert.deepEqual(parseSearchDays('1,5'), [1, 5]);
-    assert.deepEqual(parseSearchDays(' 5 , 1 ,1'), [1, 5]);
-    assert.deepEqual(parseSearchDays('0,6'), [0, 6]);
-    assert.deepEqual(logged, []);
-    for (const empty of ['', '  ', undefined, null]) assert.deepEqual(parseSearchDays(empty), []);
-    assert.deepEqual(logged, [], 'empty is off, not an error');
-    for (const bad of ['1;5', '1,5,', '7', '1,7', 'mon,fri', '1.5', '01', '-1', '1 5', '1,,5']) {
-      assert.deepEqual(parseSearchDays(bad), [], bad);
-    }
-    assert.equal(logged.length, 10);
-    assert.ok(logged.every(l => l === 'search_days_invalid'), 'the value itself is not logged');
-  } finally {
-    console.error = realError;
-  }
-  const env = { SEARCH_DAYS: '1,5' };
-  // 2026-11-15 is a Sunday.
+test('web search only: every check is a search check on every weekday and every tier, in 3 D1 calls; no schedule var is read', async () => {
+  // Sunday 15 to Saturday 21 November 2026.
   const week = ['2026-11-15', MON, TUE, '2026-11-18', '2026-11-19', '2026-11-20', '2026-11-21'];
-  assert.deepEqual(week.map(day => checkMode(env, 'anthropic', day)), ['plain', 'search', 'plain', 'plain', 'plain', 'search', 'plain']);
-  for (const engine of ['openai', 'perplexity', 'gemini']) assert.deepEqual(week.map(day => checkMode(env, engine, day)), week.map(day => checkMode(env, 'anthropic', day)));
-  for (const e of [{}, { SEARCH_DAYS: '' }, { SEARCH_DAYS: '1;5' }]) {
-    for (const engine of ['anthropic', 'perplexity']) assert.ok(week.every(day => checkMode(e, engine, day) === 'plain'), engine);
+  for (const tier of ['starter', 'growth', 'pro', 'enterprise']) {
+    // An old SEARCH_DAYS var left in an environment changes nothing.
+    const env = makeEnv({ SEARCH_DAYS: '1,5', SEARCH_DAYS_GROWTH: '', SEARCH_DAYS_PRO: '' });
+    const limits = tier === 'enterprise' ? { limits: { prompts: 5, brands: 1, competitors: 10 } } : {};
+    await setup(env, { ...SEED, email: `${tier}@brand.test`, tier, ...limits });
+    const bodies = [];
+    const fetchFn = async (_url, init) => { bodies.push(JSON.parse(init.body)); return claudeSearch('Sample Ledger Co. keeps books in Anytown.', ['https://sampleledger.example/']); };
+    for (const day of week) {
+      const check = { ...CHECK, day };
+      const db = countD1(env.DB);
+      assert.equal(await handleCheck({ ...env, DB: db }, check, fakeMessage(check), { fetch: fetchFn, now: NOW }), 'ok', `${tier} ${day}`);
+      assert.equal(db.counter.calls, 3, 'load, competitors, one batch');
+    }
+    assert.equal(bodies.length, 7);
+    assert.ok(bodies.every(b => Array.isArray(b.tools) && b.tools[0].type === 'web_search_20250305'), `${tier}: asked with web search every day`);
+    assert.deepEqual(await rows(env, "SELECT COUNT(*) AS n, SUM(mode = 'search') AS search, SUM(cited) AS cited FROM checks"), [{ n: 7, search: 7, cited: 7 }], tier);
+    assert.deepEqual(await rows(env, 'SELECT SUM(category_checks) AS c, SUM(search_category_checks) AS s FROM daily_rollups'), [{ c: 7, s: 7 }], tier);
   }
 });
 
-test('search days by tier: Starter uses SEARCH_DAYS, Growth SEARCH_DAYS_GROWTH, Pro and Enterprise SEARCH_DAYS_PRO, on each weekday', () => {
-  const logged = [];
-  const realError = console.error;
-  console.error = (...args) => logged.push(args.join(' '));
-  try {
-    // The Phase 12A schedule, and a second one where every tier differs, so each tier's var is shown to be its own.
-    const cases = [
-      [{ SEARCH_DAYS: '0,1,3,5', SEARCH_DAYS_GROWTH: '0,1,2,3,4,5,6', SEARCH_DAYS_PRO: '0,1,2,3,4,5,6' }, {
-        starter: ['search', 'search', 'plain', 'search', 'plain', 'search', 'plain'],
-        growth: Array(7).fill('search'),
-        pro: Array(7).fill('search'),
-      }],
-      [{ SEARCH_DAYS: '1,5', SEARCH_DAYS_GROWTH: '2,4', SEARCH_DAYS_PRO: '1,3,5' }, {
-        starter: ['plain', 'search', 'plain', 'plain', 'plain', 'search', 'plain'],
-        growth: ['plain', 'plain', 'search', 'plain', 'search', 'plain', 'plain'],
-        pro: ['plain', 'search', 'plain', 'search', 'plain', 'search', 'plain'],
-      }],
-    ];
-    // Sunday 15 to Saturday 21 November 2026.
-    const week = ['2026-11-15', MON, TUE, '2026-11-18', '2026-11-19', '2026-11-20', '2026-11-21'];
-    for (const [env, modes] of cases) {
-      const expected = { ...modes, enterprise: modes.pro, unknown: modes.starter, undefined: modes.starter };
-      for (const [tier, want] of Object.entries(expected)) {
-        for (const engine of ['anthropic', 'openai', 'perplexity', 'gemini']) {
-          assert.deepEqual(week.map(day => checkMode(env, engine, day, tier === 'undefined' ? undefined : tier)), want, `${tier} ${engine} ${JSON.stringify(env)}`);
-        }
-      }
-    }
-    assert.deepEqual(logged, [], 'valid vars log nothing');
-  } finally {
-    console.error = realError;
-  }
-});
-
-test('search days by tier: an empty, missing or invalid SEARCH_DAYS_GROWTH or SEARCH_DAYS_PRO falls back to SEARCH_DAYS, logged by name only', () => {
-  const logged = [];
-  const realError = console.error;
-  console.error = (...args) => logged.push(args.join(' '));
-  try {
-    const week = ['2026-11-15', MON, TUE, '2026-11-18', '2026-11-19', '2026-11-20', '2026-11-21'];
-    const base = ['search', 'search', 'plain', 'search', 'plain', 'search', 'plain'];
-    const bad = [undefined, '', '  ', '1;3;5', '1,3,9', 'wed'];
-    for (const [name, tiers, other] of [['SEARCH_DAYS_GROWTH', ['growth'], 'SEARCH_DAYS_PRO'], ['SEARCH_DAYS_PRO', ['pro', 'enterprise'], 'SEARCH_DAYS_GROWTH']]) {
-      for (const v of bad) {
-        logged.length = 0;
-        const env = { SEARCH_DAYS: '0,1,3,5', [other]: '0,1,2,3,4,5,6' };
-        if (v !== undefined) env[name] = v;
-        for (const tier of tiers) assert.deepEqual(week.map(day => checkMode(env, 'anthropic', day, tier)), base, `${tier} ${name}=${JSON.stringify(v)}`);
-        assert.equal(logged.length, 7 * tiers.length, `${name}=${JSON.stringify(v)}`);
-        assert.ok(logged.every(l => l === `search_days_fallback ${name}`), 'the var is named, its value is not logged');
-        // Starter never reads a tier var, and the other tier keeps its own valid var.
-        logged.length = 0;
-        assert.deepEqual(week.map(day => checkMode(env, 'anthropic', day, 'starter')), base);
-        const otherTier = other === 'SEARCH_DAYS_PRO' ? 'pro' : 'growth';
-        assert.deepEqual(week.map(day => checkMode(env, 'anthropic', day, otherTier)), Array(7).fill('search'));
-        assert.deepEqual(logged, []);
-      }
-    }
-    // With both empty, Growth and Pro have no search days at all.
-    for (const tier of ['growth', 'pro']) {
-      assert.ok(week.every(day => checkMode({ SEARCH_DAYS: '', SEARCH_DAYS_GROWTH: '', SEARCH_DAYS_PRO: '' }, 'anthropic', day, tier) === 'plain'), tier);
-    }
-  } finally {
-    console.error = realError;
-  }
-});
-
-test('check: a Pro account searches on a SEARCH_DAYS_PRO day that is plain for Starter, from the tier the check already loads (3 D1 calls)', async () => {
-  const WED = '2026-11-18';
-  const env = makeEnv({ SEARCH_DAYS: '1,5', SEARCH_DAYS_PRO: '1,3,5' });
+test('web search only: an engine that cannot search is stored skipped (no_search) without a call, and never counted as not named', async () => {
+  const env = makeEnv();
   await setup(env, SEED);
-  await setup(env, { ...SEED, email: 'pro@brand.test', tier: 'pro', brands: [{ ...SEED.brands[0], name: 'Pro Ledger Co.', domain: 'proledger.example', aliases: [] }] });
-  const proPrompt = await count(env, "SELECT p.id AS n FROM prompts p JOIN accounts a ON a.id = p.account_id WHERE a.tier = 'pro' AND p.kind = 'category'");
-  const bodies = [];
-  const fetchFn = async (_url, init) => { bodies.push(JSON.parse(init.body)); return claudeSearch('Pro Ledger Co. keeps books in Anytown.', ['https://proledger.example/']); };
+  const noSearch = id => { const e = ENGINES.find(x => x.id === id); return e && { ...e, search: undefined }; };
+  const never = { fetch: async () => { throw new Error('must not be called'); }, now: NOW, engineById: noSearch };
   const db = countD1(env.DB);
-  const proCheck = { ...CHECK, promptId: proPrompt, day: WED };
-  assert.equal(await handleCheck({ ...env, DB: db }, proCheck, fakeMessage(proCheck), { fetch: fetchFn, now: NOW }), 'ok');
-  assert.equal(db.counter.calls, 3, 'load, competitors, one batch: no extra call for the tier');
-  assert.deepEqual(bodies[0].tools, [{ type: 'web_search_20250305', name: 'web_search', max_uses: 1 }]);
-  const starterCheck = { ...CHECK, day: WED };
-  assert.equal(await handleCheck(env, starterCheck, fakeMessage(starterCheck), { fetch: async (_url, init) => { bodies.push(JSON.parse(init.body)); return claudeOk('Sample Ledger Co. is one option.'); }, now: NOW }), 'ok');
-  assert.equal(bodies[1].tools, undefined, 'Starter asks without search on a Wednesday');
-  assert.deepEqual(await rows(env, 'SELECT prompt_id, mode, cited FROM checks ORDER BY prompt_id'), [
-    { prompt_id: 1, mode: 'plain', cited: null },
-    { prompt_id: proPrompt, mode: 'search', cited: 1 },
+  assert.equal(await handleCheck({ ...env, DB: db }, CHECK, fakeMessage(CHECK), never), 'skipped');
+  assert.equal(db.counter.calls, 2, 'load and one batch: no competitors read, no engine call');
+  assert.deepEqual(await rows(env, 'SELECT status, error, mode, answer, named, citations_json FROM checks'), [
+    { status: 'skipped', error: 'no_search', mode: 'search', answer: null, named: null, citations_json: null },
   ]);
+  assert.deepEqual(await rows(env, 'SELECT category_checks, named, skipped, search_category_checks, search_named, search_skipped FROM daily_rollups'), [
+    { category_checks: 0, named: 0, skipped: 1, search_category_checks: 0, search_named: 0, search_skipped: 1 },
+  ]);
+  assert.deepEqual(await rows(env, 'SELECT * FROM usage_daily'), []);
+  // The registry: every engine can search today.
+  assert.ok(ENGINES.every(e => e.search === true));
 });
 
 test('cited: the brand\'s domain or a subdomain of it, never a look-alike; null without citations', () => {
@@ -1381,8 +1335,8 @@ test('cited: the brand\'s domain or a subdomain of it, never a look-alike; null 
   assert.equal(citedBrand(null, 'sampleledger.example'), null);
 });
 
-test('check on a search day: the engine searches, citations and cited are stored, the search fee is in the cost, and the rollup counts it, in 3 D1 calls', async () => {
-  const env = makeEnv({ SEARCH_DAYS: '1,5' });
+test('check: the engine searches, citations and cited are stored, the search fee is in the cost, and the rollup counts it, in 3 D1 calls', async () => {
+  const env = makeEnv();
   await setup(env, SEED);
   const db = countD1(env.DB);
   const bodies = [];
@@ -1390,7 +1344,7 @@ test('check on a search day: the engine searches, citations and cited are stored
   const fetchFn = async (_url, init) => { bodies.push(JSON.parse(init.body)); return claudeSearch(answer, ['https://blog.sampleledger.example/post', 'https://directory.test/list', 'javascript:alert(1)']); };
   const check = { ...CHECK, day: MON };
   assert.equal(await handleCheck({ ...env, DB: db }, check, fakeMessage(check), { fetch: fetchFn, now: NOW }), 'ok');
-  assert.equal(db.counter.calls, 3, 'load, competitors, one batch: the same as plain mode');
+  assert.equal(db.counter.calls, 3, 'load, competitors, one batch');
   assert.deepEqual(bodies[0].tools, [{ type: 'web_search_20250305', name: 'web_search', max_uses: 1 }]);
   const [row] = await rows(env, 'SELECT mode, answer, named, citations_json, cited, cost_micros FROM checks');
   assert.deepEqual({ ...row, citations_json: JSON.parse(row.citations_json) }, {
@@ -1414,22 +1368,22 @@ test('check on a search day: the engine searches, citations and cited are stored
   const friday = { ...CHECK, day: '2026-11-20' };
   assert.equal(await handleCheck(env, friday, fakeMessage(friday), { fetch: async () => claudeSearch('No firms found.'), now: NOW }), 'ok');
   assert.deepEqual(await rows(env, 'SELECT mode, citations_json, cited, named FROM checks WHERE run_date = ?', '2026-11-20'), [{ mode: 'search', citations_json: '[]', cited: null, named: 0 }]);
-  // Tuesday is plain: no tool in the request, nothing about citations stored.
-  const plainBodies = [];
-  assert.equal(await handleCheck(env, tuesday, fakeMessage(tuesday), { fetch: async (_u, init) => { plainBodies.push(JSON.parse(init.body)); return claudeOk('Sample Ledger Co. is one.'); }, now: NOW }), 'ok');
-  assert.equal(plainBodies[0].tools, undefined);
-  assert.deepEqual(await rows(env, 'SELECT mode, citations_json, cited, cost_micros FROM checks WHERE run_date = ?', TUE), [{ mode: 'plain', citations_json: null, cited: null, cost_micros: 127 }]);
+  // Tuesday searches too (Phase 12A-2): the tool in the request, the citations stored.
+  const tuesdayBodies = [];
+  assert.equal(await handleCheck(env, tuesday, fakeMessage(tuesday), { fetch: async (_u, init) => { tuesdayBodies.push(JSON.parse(init.body)); return claudeSearch('Sample Ledger Co. is one.', ['https://directory.test/']); }, now: NOW }), 'ok');
+  assert.ok(Array.isArray(tuesdayBodies[0].tools));
+  assert.deepEqual(await rows(env, 'SELECT mode, citations_json, cited, cost_micros FROM checks WHERE run_date = ?', TUE), [{ mode: 'search', citations_json: '[{"url":"https://directory.test/","domain":"directory.test","title":"A source"}]', cited: 0, cost_micros: SEARCH_COST }]);
 
-  // The rollups: the existing counters count both modes; the search ones count search checks only.
+  // The rollups: the search counters count every ok check.
   assert.deepEqual(await rows(env, 'SELECT day, category_checks, named, brand_checks, recognised, search_category_checks, search_named, search_brand_checks, search_recognised, cited FROM daily_rollups ORDER BY day'), [
     { day: MON, category_checks: 1, named: 1, brand_checks: 1, recognised: 1, search_category_checks: 1, search_named: 1, search_brand_checks: 1, search_recognised: 1, cited: 1 },
-    { day: TUE, category_checks: 1, named: 1, brand_checks: 0, recognised: 0, search_category_checks: 0, search_named: 0, search_brand_checks: 0, search_recognised: 0, cited: 0 },
+    { day: TUE, category_checks: 1, named: 1, brand_checks: 0, recognised: 0, search_category_checks: 1, search_named: 1, search_brand_checks: 0, search_recognised: 0, cited: 0 },
     { day: '2026-11-20', category_checks: 1, named: 0, brand_checks: 0, recognised: 0, search_category_checks: 1, search_named: 0, search_brand_checks: 0, search_recognised: 0, cited: 0 },
   ]);
 });
 
-test('check on a search day: a failed search is retried and then stored as failed, never asked again without search', async () => {
-  const env = makeEnv({ SEARCH_DAYS: '1,5' });
+test('check: a failed search is retried and then stored as failed, never asked again without search', async () => {
+  const env = makeEnv();
   await setup(env, SEED);
   const check = { ...CHECK, day: MON };
   const bodies = [];
@@ -1459,14 +1413,14 @@ test('check on a search day: a failed search is retried and then stored as faile
   assert.equal(await handleCheck(env, retry, fakeMessage(retry), { fetch: async () => claudeSearch('Sample Ledger Co. is one.', ['https://sampleledger.example/']), now: NOW }), 'ok');
   assert.deepEqual(await rows(env, 'SELECT status, mode, cited FROM checks WHERE prompt_id = 1'), [{ status: 'ok', mode: 'search', cited: 1 }]);
   assert.deepEqual(await rows(env, 'SELECT failed, search_failed, search_category_checks, search_named, cited FROM daily_rollups'), [{ failed: 1, search_failed: 1, search_category_checks: 1, search_named: 1, cited: 1 }]);
-  // A dead-lettered check on a search day records the mode too.
+  // A dead-lettered check records mode search too.
   const dead = { ...CHECK, promptId: 2, day: '2026-11-20' };
   assert.equal(await handleDeadLetter(env, dead), 'failed');
   assert.deepEqual(await rows(env, 'SELECT error, mode FROM checks WHERE run_date = ?', '2026-11-20'), [{ error: 'dead_letter', mode: 'search' }]);
 });
 
-test('check: Perplexity follows SEARCH_DAYS: its tool and citations on a search day, plain otherwise; skipped rows record the mode', async () => {
-  const env = makeEnv({ SEARCH_DAYS: '1,5' });
+test('check: Perplexity searches every day: its tool and citations; skipped rows record mode search', async () => {
+  const env = makeEnv();
   await setup(env, { ...SEED, tier: 'growth' });
   const bodies = [];
   const reply = (_url, init) => {
@@ -1487,13 +1441,13 @@ test('check: Perplexity follows SEARCH_DAYS: its tool and citations on a search 
   assert.deepEqual({ ...row, citations_json: JSON.parse(row.citations_json).map(c => c.domain) },
     { mode: 'search', answer: 'Sample Ledger Co. (sampleledger.example) is one option.', citations_json: ['sampleledger.example', 'directory.test'], cited: 1, cost_micros: 4890 });
   assert.deepEqual(await rows(env, 'SELECT search_category_checks, cited FROM daily_rollups'), [{ search_category_checks: 1, cited: 1 }]);
-  // Tuesday: no tool, no citations.
+  // Tuesday: the same tool and citations.
   const pTuesday = { ...pMonday, day: TUE };
   assert.equal(await handleCheck(env, pTuesday, fakeMessage(pTuesday), { fetch: async (u, i) => reply(u, i), now: NOW }), 'ok');
-  assert.equal(bodies[1].tools, undefined);
-  assert.deepEqual(await rows(env, 'SELECT mode, citations_json, cited FROM checks WHERE run_date = ?', TUE), [{ mode: 'plain', citations_json: null, cited: null }]);
-  // A skipped check records the mode its day called for, and no search counter moves.
-  const capped = makeEnv({ COST_CAP_USD_STARTER: '0', SEARCH_DAYS: '1,5' });
+  assert.deepEqual(bodies[1].tools, [{ type: 'web_search' }]);
+  assert.deepEqual(await rows(env, 'SELECT mode, cited FROM checks WHERE run_date = ?', TUE), [{ mode: 'search', cited: 1 }]);
+  // A skipped check records mode search, and only search_skipped moves.
+  const capped = makeEnv({ COST_CAP_USD_STARTER: '0' });
   await setup(capped, SEED);
   const monday = { ...CHECK, day: MON };
   assert.equal(await handleCheck(capped, monday, fakeMessage(monday), { fetch: async () => { throw new Error('must not be called'); }, now: NOW }), 'skipped');
@@ -1507,7 +1461,7 @@ test('check: search spend counts against the account\'s month cap and the daily 
   const monday = { ...CHECK, day: MON };
   const second = { ...monday, promptId: 2 };
   // A month cap of $0.013: the first search check runs (nothing spent yet) and costs $0.013689, so the next is skipped.
-  let env = makeEnv({ SEARCH_DAYS: '1,5', COST_CAP_USD_STARTER: '0.013' });
+  let env = makeEnv({ COST_CAP_USD_STARTER: '0.013' });
   await setup(env, SEED);
   assert.equal(await handleCheck(env, monday, fakeMessage(monday), search), 'ok');
   assert.equal(await handleCheck(env, second, fakeMessage(second), never), 'skipped');
@@ -1515,30 +1469,33 @@ test('check: search spend counts against the account\'s month cap and the daily 
     { prompt_id: 1, status: 'ok', error: null, cost_micros: SEARCH_COST }, { prompt_id: 2, status: 'skipped', error: 'cost_cap', cost_micros: 0 },
   ]);
   // The same with the daily cap across all accounts.
-  env = makeEnv({ SEARCH_DAYS: '1,5', DAILY_SPEND_CAP_USD: '0.013' });
+  env = makeEnv({ DAILY_SPEND_CAP_USD: '0.013' });
   await setup(env, SEED);
   assert.equal(await handleCheck(env, monday, fakeMessage(monday), search), 'ok');
   assert.equal(await handleCheck(env, second, fakeMessage(second), never), 'skipped');
   assert.deepEqual(await rows(env, 'SELECT SUM(cost_micros) AS n FROM usage_daily WHERE day = ?', MON), [{ n: SEARCH_COST }]);
 });
 
-test('digest: search-mode checks, their citations, own-site citations and search spend by engine, in the same one batch', async () => {
-  const env = makeEnv({ SEARCH_DAYS: '1,5' });
+test('digest: the checks line is the web search line, with citations and own-site citations, and no_search skips; no plain split; the same one batch', async () => {
+  const env = makeEnv();
   await setup(env, { ...SEED, tier: 'growth' });
-  const add = (promptId, engine, status, mode, citations, cited, cost) => env.DB.prepare(
-    'INSERT INTO checks (account_id, brand_id, prompt_id, engine, run_date, status, mode, citations_json, cited, cost_micros, created_at) VALUES (1, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-  ).bind(promptId, engine, MON, status, mode, citations === null ? null : JSON.stringify(citations), cited, cost, NOW).run();
+  const add = (promptId, engine, status, mode, citations, cited, cost, error = null) => env.DB.prepare(
+    'INSERT INTO checks (account_id, brand_id, prompt_id, engine, run_date, status, error, mode, citations_json, cited, cost_micros, created_at) VALUES (1, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+  ).bind(promptId, engine, MON, status, error, mode, citations === null ? null : JSON.stringify(citations), cited, cost, NOW).run();
   const cite = n => Array.from({ length: n }, (_, i) => ({ url: `https://s${i}.test/`, domain: `s${i}.test`, title: '' }));
   await add(1, 'anthropic', 'ok', 'search', cite(3), 1, 13689);
   await add(2, 'anthropic', 'ok', 'search', cite(2), 0, 13689);
   await add(1, 'openai', 'ok', 'search', [], null, 12114);
   await add(2, 'openai', 'failed', 'search', null, null, 0);
   await add(1, 'perplexity', 'ok', 'search', cite(5), 1, 360);
+  await add(2, 'perplexity', 'skipped', 'search', null, null, 0, 'no_search');
+  // A plain row (from before the switch) is not in the checks line.
   await add(1, 'gemini', 'ok', 'plain', null, null, 637);
   const db = countD1(env.DB);
   const { lines } = await buildDigest({ ...env, DB: db }, NOW, MON);
   assert.equal(db.counter.calls, 2, 'still one batch and the plan query');
-  assert.ok(lines.includes("Web search checks: 5 (ok 4); citations: 10; checks citing the brand's own site: 2"));
-  assert.ok(lines.includes('Web search spend: Claude $0.0274, ChatGPT (via API) $0.0121, Perplexity $0.0004 (part of the spend above)'));
+  assert.equal(lines[1], "Checks: 6 (ok 4, failed 1, skipped 1), all with live web search; citations: 10; checks citing the brand's own site: 2");
+  assert.ok(lines.includes('Skipped, engine cannot search (no_search): 1'));
+  assert.ok(!lines.some(l => /^Web search|plain|built-in/i.test(l)), 'no plain split and no separate web search lines');
   assert.ok(!lines.join('\n').includes('s0.test'), 'no source URL or domain in the digest');
 });

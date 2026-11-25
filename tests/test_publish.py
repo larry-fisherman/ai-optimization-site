@@ -224,7 +224,7 @@ class Guardrails(unittest.TestCase):
         report = next(v for f, v in src.items() if f.endswith('report.js'))
         self.assertIn('This is an automated preview, not a measurement.', report)
         self.assertIn('one AI assistant', report)
-        self.assertIn('without live web search', report)
+        self.assertIn('answers with live web search', report)  # Phase 12A-2: the preview's questions search the web
         for f, text in src.items():
             if f.endswith('.test.mjs'):
                 continue  # tests may mention names only to assert on them; none do today
@@ -260,14 +260,11 @@ class Guardrails(unittest.TestCase):
         self.assertEqual(staging['SITE_URL'], 'https://ai-optimization-site-staging.kmaehren.workers.dev')
         for env_vars in (prod, staging):
             self.assertEqual(env_vars['NAMES_MODEL'], 'claude-haiku-5-5')
-            # Web search days per plan (Phase 12A), UTC weekdays as getUTCDay() numbers: Starter (and the default)
-            # Sunday, Monday, Wednesday and Friday; Growth, Pro and Enterprise every day.
-            self.assertEqual(env_vars['SEARCH_DAYS'], '0,1,3,5')
-            self.assertEqual(env_vars['SEARCH_DAYS_GROWTH'], '0,1,2,3,4,5,6')
-            self.assertEqual(env_vars['SEARCH_DAYS_PRO'], '0,1,2,3,4,5,6')
-            # Spend caps per account per month by plan, reset for the Phase 12A limits and search days (about 1.3
-            # times the estimated spend).
-            self.assertEqual([env_vars[k] for k in ('COST_CAP_USD_STARTER', 'COST_CAP_USD_GROWTH', 'COST_CAP_USD_PRO')], ['42', '105', '240'])
+            # Every check uses live web search (Phase 12A-2): no search-days schedule var of any kind remains.
+            self.assertEqual([k for k in env_vars if k.startswith('SEARCH_DAYS')], [])
+            # Spend caps per account per month by plan (Phase 12A-2: Starter 10 questions with web search every day;
+            # about 1.3 times the estimated spend).
+            self.assertEqual([env_vars[k] for k in ('COST_CAP_USD_STARTER', 'COST_CAP_USD_GROWTH', 'COST_CAP_USD_PRO')], ['47', '105', '240'])
         # The daily spend cap across all accounts: each environment its own.
         self.assertEqual(prod['DAILY_SPEND_CAP_USD'], '100')
         self.assertEqual(staging['DAILY_SPEND_CAP_USD'], '3')

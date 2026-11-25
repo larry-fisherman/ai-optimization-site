@@ -4,6 +4,10 @@ const NOT_KNOWN = [
   /i (?:do not|don't|dont) have/i, /not familiar/i, /no (?:specific |reliable )?information/i,
   /(?:can't|cannot|can not|unable to) find/i, /i (?:do not|don't) (?:know|recognize|recognise)/i,
   /i(?:'m| am) not aware/i, /no record/i,
+  // How a web search answer says it found nothing (Phase 12A-2).
+  /(?:couldn't|could not|did not|didn't|was unable to|wasn't able to) find/i, /no (?:search )?results/i,
+  /(?:the )?(?:search results|sources) (?:do not|don't|did not|didn't) (?:mention|include|contain)/i,
+  /no (?:specific |reliable |verifiable )?(?:information|details)/i,
 ];
 
 const norm = s => String(s ?? '').replace(/[‘’]/g, "'");
@@ -12,6 +16,14 @@ const norm = s => String(s ?? '').replace(/[‘’]/g, "'");
 export function isRecognised(answer) {
   const a = norm(answer).trim();
   return a.length > 0 && !NOT_KNOWN.some(re => re.test(a));
+}
+
+// Recognised, for a web search answer about the brand (Phase 12A-2, the daily checks): none of the "not known"
+// phrases, and the answer names the brand itself, an alias or its domain. A search answer rarely says "I don't
+// know"; it describes a namesake or nearby businesses instead, which never names the brand. The free preview
+// keeps isRecognised.
+export function isRecognisedSearch(answer, brand) {
+  return isRecognised(answer) && isMentionedAny(answer, brand);
 }
 
 const SECOND_LEVEL = new Set(['co', 'com', 'org', 'net', 'gov', 'ac', 'edu']);

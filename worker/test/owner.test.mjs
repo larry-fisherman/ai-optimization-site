@@ -101,17 +101,24 @@ async function adminSetup(env, body) {
   return { status: res.status, body: await res.json() };
 }
 
-// One check row and its rollup, as the pipeline stores them (enough for a monthly report's snapshot).
-async function addCheck(env, { account = 1, brand = 1, prompt, kind, engine, day, status = 'ok', positive = 0, mode = 'plain', cost = 5 }) {
+// One check row and its rollup, as the pipeline stores them (enough for a monthly report's snapshot). `mode` is
+// 'search' (every check since Phase 12A-2, the default), 'plain' or null (rows from before the switch).
+async function addCheck(env, { account = 1, brand = 1, prompt, kind, engine, day, status = 'ok', positive = 0, mode = 'search', cost = 5 }) {
   const category = kind === 'category';
   const ok = status === 'ok';
+  const s = mode === 'search';
   await run(env, `INSERT INTO checks (account_id, brand_id, prompt_id, engine, run_date, model, status, error, answer, named, recognised, latency_ms, cost_micros, created_at, mode)
     VALUES (?, ?, ?, ?, ?, 'model-x', ?, ?, ?, ?, ?, 10, ?, ?, ?)`, account, brand, prompt, engine, day, status, ok ? null : `${engine}_500`, ok ? 'An answer.' : null,
   ok && category ? positive : null, ok && !category ? positive : null, cost, Date.parse(`${day}T06:00:00Z`), mode);
-  await run(env, `INSERT INTO daily_rollups (brand_id, engine, day, category_checks, named, brand_checks, recognised, failed, skipped) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  await run(env, `INSERT INTO daily_rollups (brand_id, engine, day, category_checks, named, brand_checks, recognised, failed, skipped,
+      search_category_checks, search_named, search_brand_checks, search_recognised, search_failed, search_skipped) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(brand_id, engine, day) DO UPDATE SET category_checks = category_checks + excluded.category_checks, named = named + excluded.named,
-    brand_checks = brand_checks + excluded.brand_checks, recognised = recognised + excluded.recognised, failed = failed + excluded.failed, skipped = skipped + excluded.skipped`,
-  brand, engine, day, ok && category ? 1 : 0, ok && category ? positive : 0, ok && !category ? 1 : 0, ok && !category ? positive : 0, status === 'failed' ? 1 : 0, status === 'skipped' ? 1 : 0);
+    brand_checks = brand_checks + excluded.brand_checks, recognised = recognised + excluded.recognised, failed = failed + excluded.failed, skipped = skipped + excluded.skipped,
+    search_category_checks = search_category_checks + excluded.search_category_checks, search_named = search_named + excluded.search_named,
+    search_brand_checks = search_brand_checks + excluded.search_brand_checks, search_recognised = search_recognised + excluded.search_recognised,
+    search_failed = search_failed + excluded.search_failed, search_skipped = search_skipped + excluded.search_skipped`,
+  brand, engine, day, ok && category ? 1 : 0, ok && category ? positive : 0, ok && !category ? 1 : 0, ok && !category ? positive : 0, status === 'failed' ? 1 : 0, status === 'skipped' ? 1 : 0,
+  s && ok && category ? 1 : 0, s && ok && category ? positive : 0, s && ok && !category ? 1 : 0, s && ok && !category ? positive : 0, s && status === 'failed' ? 1 : 0, s && status === 'skipped' ? 1 : 0);
   await run(env, `INSERT INTO usage_daily (account_id, engine, day, calls, cost_micros) VALUES (?, ?, ?, 1, ?)
     ON CONFLICT(account_id, engine, day) DO UPDATE SET calls = calls + 1, cost_micros = cost_micros + excluded.cost_micros`, account, engine, day, cost);
 }
@@ -383,7 +390,7 @@ test('accounts: every account with plan, status, setup, brands, prompts used and
   const [second, first] = out.accounts;
   assert.deepEqual(first, {
     id: 1, email: 'customer@brand.test', customerId: null, tier: 'starter', status: 'active', setup: true, setupAt: new Date(NOW).toISOString(),
-    setupBy: 'token', brands: 1, promptsUsed: 2, promptsAllowed: 15, lastCheckAt: `${today}T06:00:00.000Z`,
+    setupBy: 'token', brands: 1, promptsUsed: 2, promptsAllowed: 10, lastCheckAt: `${today}T06:00:00.000Z`,
     spendUsd: 0.25, projectedUsd: projectedUsd(250004, NOW), planPriceUsd: 69,
     latestReport: { month: LAST_MONTH, status: 'draft' }, helpOpen: 0,
   });
@@ -414,7 +421,7 @@ test('projected spend (Phase 12A): month-to-date over the UTC days elapsed, time
   assert.deepEqual(PLAN_PRICE_USD, { starter: 69, growth: 149, pro: 349, enterprise: null });
 });
 
-test('account: setup, spend, last check, the last 7 days of checks by engine, mode and status, and reports; 404 and 400; 4 D1 calls', async () => {
+test('account: setup, spend, last check, the last 7 days of web search checks by engine and status, the earlier plain ones counted apart, and reports; 404 and 400; 4 D1 calls', async () => {
   const env = makeEnv();
   await withDraft(env);
   const today = dayOf(NOW);
@@ -423,6 +430,8 @@ test('account: setup, spend, last check, the last 7 days of checks by engine, mo
   await addCheck(env, { prompt: 1, kind: 'category', engine: 'anthropic', day: today, mode: 'search' });
   await addCheck(env, { prompt: 2, kind: 'brand', engine: 'anthropic', day: today, mode: 'search', status: 'failed' });
   await addCheck(env, { prompt: 1, kind: 'category', engine: 'openai', day: sixAgo, mode: null });
+  await addCheck(env, { prompt: 2, kind: 'brand', engine: 'openai', day: sixAgo, mode: 'plain' });
+  await addCheck(env, { prompt: 1, kind: 'category', engine: 'gemini', day: sixAgo, mode: 'search', status: 'skipped' });
   await addCheck(env, { prompt: 1, kind: 'category', engine: 'gemini', day: sevenAgo });
   const owner = await signInOwner(env);
   const counted = { ...env, DB: countD1(env.DB) };
@@ -431,7 +440,7 @@ test('account: setup, spend, last check, the last 7 days of checks by engine, mo
   const out = await res.json();
   assert.equal(out.account.email, 'customer@brand.test');
   assert.deepEqual(out.account.engines, ['anthropic', 'openai', 'gemini']);
-  assert.deepEqual([out.account.promptsUsed, out.account.limits.prompts], [2, 15]);
+  assert.deepEqual([out.account.promptsUsed, out.account.limits.prompts], [2, 10]);
   assert.equal(out.account.lastCheckAt, `${today}T06:00:00.000Z`);
   assert.equal(typeof out.account.spendUsd, 'number');
   assert.deepEqual(out.brands.map(b => [b.name, b.domain, b.aliases, b.prompts.map(p => p.kind), b.competitors.map(c => c.name)]),
@@ -439,8 +448,8 @@ test('account: setup, spend, last check, the last 7 days of checks by engine, mo
   assert.deepEqual(out.checks, { from: sixAgo, to: today, rows: [
     { engine: 'anthropic', mode: 'search', status: 'failed', n: 1 },
     { engine: 'anthropic', mode: 'search', status: 'ok', n: 1 },
-    { engine: 'openai', mode: 'plain', status: 'ok', n: 1 },
-  ] }, 'NULL mode counts as plain; the day seven days ago is left out');
+    { engine: 'gemini', mode: 'search', status: 'skipped', n: 1 },
+  ], earlierPlain: 2 }, 'web search rows only; the plain and NULL-mode rows are counted apart; the day seven days ago is left out');
   assert.deepEqual(out.reports.map(r => [r.id, r.month, r.status, r.brand.name]), [[1, LAST_MONTH, 'draft', 'Sample Ledger Co.']]);
   assert.ok(out.engineLabels.some(e => e.id === 'openai' && e.label === 'ChatGPT (via API)'));
   // The same setup the token API shows.
@@ -481,7 +490,7 @@ test('setup: the token API’s rules exactly, for an existing account addressed 
     assert.deepEqual(await rows(b, 'SELECT brand_id, kind, text, active FROM prompts ORDER BY id'), await rows(a, 'SELECT brand_id, kind, text, active FROM prompts ORDER BY id'));
     assert.deepEqual(await rows(b, 'SELECT brand_id, name, aliases_json FROM competitors ORDER BY id'), await rows(a, 'SELECT brand_id, name, aliases_json FROM competitors ORDER BY id'));
   }
-  // The first body's answer, for the record: two prompts of 15, two competitors.
+  // The first body's answer, for the record: two prompts of 10, two competitors.
   const env = makeEnv();
   await adminSetup(env, SEED);
   const owner = await signInOwner(env);
@@ -760,7 +769,7 @@ test('today: the digest figures for today or an earlier day, as JSON; sends noth
   assert.equal(out.day, today);
   assert.equal(out.checks, 2);
   assert.equal(out.lines[0], `Daily checks for ${today} (UTC)`);
-  assert.ok(out.lines.includes('Checks: 2 (ok 1, failed 1, skipped 0)'));
+  assert.ok(out.lines.includes("Checks: 2 (ok 1, failed 1, skipped 0), all with live web search; citations: 0; checks citing the brand's own site: 0"));
   assert.equal(net.mail.length, before, 'no digest email');
   const yesterday = dayOf(NOW - DAY);
   assert.equal((await (await call(env, `/api/owner/today?day=${yesterday}`, { cookie: owner })).json()).checks, 0);

@@ -9,7 +9,7 @@ import {
   formatUsd, formatWhen, monthName, statusLabel, isRunning, latestReportText, usedOf, planName,
   sortAccounts, nextSort, filterAccounts, SORT_KEYS,
   setupModel, setupBody, setupProblems, promptCount, domainOf, splitAliases, emptyBrand, saveErrorText,
-  checkTable, checkCountText, notesBody, linesOf, recentMonths, sendStep, canSend, digestRows, digestDays,
+  checkTable, checkCountText, earlierPlainText, notesBody, linesOf, recentMonths, sendStep, canSend, digestRows, digestDays,
 } from '../../js/app/owner-data.js';
 
 const ACCOUNTS = [
@@ -128,7 +128,7 @@ test('owner: the Worker’s refusals in words, with where they are', () => {
   assert.equal(saveErrorText(null), 'Not saved: the Worker did not answer.');
 });
 
-test('owner: recent checks per engine and mode, the plan’s engines first; NULL mode is plain', () => {
+test('owner: recent web search checks per engine, the plan’s engines first; plain and NULL-mode rows are not counted', () => {
   const rows = [
     { engine: 'openai', mode: 'plain', status: 'ok', n: 10 },
     { engine: 'anthropic', mode: 'search', status: 'ok', n: 4 },
@@ -138,11 +138,14 @@ test('owner: recent checks per engine and mode, the plan’s engines first; NULL
   ];
   const labels = [{ id: 'anthropic', label: 'Claude' }, { id: 'openai', label: 'ChatGPT (via API)' }, { id: 'gemini', label: 'Gemini' }];
   const t = checkTable(rows, ['anthropic', 'openai', 'gemini'], labels);
-  assert.deepEqual(t.map(r => r.label), ['Claude', 'ChatGPT (via API)', 'Gemini', 'retired']);
+  assert.deepEqual(t.map(r => r.label), ['Claude', 'ChatGPT (via API)', 'Gemini'], 'an engine with only plain rows is not added');
   assert.deepEqual(t[0].search, { ok: 4, failed: 1, skipped: 0 });
-  assert.deepEqual(t[0].plain, { ok: 0, failed: 0, skipped: 2 });
-  assert.deepEqual(t[2].plain, { ok: 0, failed: 0, skipped: 0 });
+  assert.deepEqual(t[1].search, { ok: 0, failed: 0, skipped: 0 });
+  assert.ok(t.every(r => !('plain' in r)));
   assert.equal(checkCountText(t[0].search), '4 ok · 1 failed · 0 skipped');
+  assert.equal(earlierPlainText(12), '12 earlier checks without web search, not shown.');
+  assert.equal(earlierPlainText(1), '1 earlier check without web search, not shown.');
+  assert.equal(earlierPlainText(0), '');
 });
 
 test('owner: the notes body: one item per line, a review only with a verdict and text', () => {

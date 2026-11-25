@@ -1,6 +1,12 @@
 // Renders the preview email. Model output is escaped and never injected as HTML.
 export const BOOKING_URL = 'https://calendly.com/lucas-legibletechnologies';
-export const DISCLAIMER = 'This is an automated preview, not a measurement. It shows how Claude, one AI assistant, answers from its training knowledge, without live web search. Other assistants may answer differently, and answers can be incomplete or wrong. It is not our full AI Visibility Audit.';
+// Phase 12A-2 (wording item 12A2-06): the two questions are asked with live web search.
+export const DISCLAIMER = 'This is an automated preview, not a measurement. It shows how Claude, one AI assistant, answers with live web search. Other assistants may answer differently, and answers can be incomplete or wrong. It is not our full AI Visibility Audit.';
+// The sources each answer listed (wording items 12A2-07 to 12A2-09), as text, never links: they come from model output.
+export const SOURCES_HEADING = 'Sources Claude listed for this answer (shown as text, not links):';
+export const NO_SOURCES = 'Claude listed no sources for this answer.';
+export const siteAmongSources = yes => `Your website was among these sources: ${yes ? 'Yes' : 'No'}.`;
+export const MAX_SOURCES = 10;
 export const SUBJECT = 'Your automated AI visibility preview from Legible';
 export const UNAVAILABLE = 'This part was unavailable this time.';
 
@@ -38,8 +44,9 @@ export function parseNote(text) {
   return { summary: truncateWords(para.join(' '), 60), steps: steps.slice(0, 3) };
 }
 
-// d: { url, name, category, location, questionA, questionB, answerA, answerB, recognised, mentioned, listed, note }
-// answerA / answerB / note are null when that part failed; questionB is null when no category was found.
+// d: { url, name, category, location, questionA, questionB, answerA, answerB, recognised, mentioned, listed, note,
+// sourcesA, sourcesB, citedA, citedB } (sources: [{ url, domain, title }] of each answer, cited: whether the site is
+// among them). answerA / answerB / note are null when that part failed; questionB is null when no category was found.
 export function renderReport(d) {
   const H = t => ({ h: `<h2 style="font-size:16px;margin:20px 0 6px">${escapeHtml(t)}</h2>`, t: ['', t.toUpperCase()] });
   const html = [];
@@ -47,6 +54,20 @@ export function renderReport(d) {
   const heading = t => { const x = H(t); html.push(x.h); text.push(...x.t); };
   const para = s => { html.push(`<p style="margin:0 0 8px">${escapeHtml(s)}</p>`); text.push(s); };
   const quote = s => { html.push(`<p style="margin:0 0 8px;padding-left:10px;border-left:3px solid #ccc">${escapeHtml(s)}</p>`); text.push(`  ${s}`); };
+  // An answer's sources: "domain: title" lines (the title left out when empty or the same as the domain), at most
+  // MAX_SOURCES, as escaped text, then whether the site was among them.
+  const sources = (list, cited) => {
+    const items = (Array.isArray(list) ? list : []).filter(c => c && (c.domain || c.title)).slice(0, MAX_SOURCES).map(c => {
+      const domain = typeof c.domain === 'string' ? c.domain : '';
+      const title = typeof c.title === 'string' ? c.title.replace(/[\r\n]+/g, ' ').trim() : '';
+      return domain && title && title !== domain ? `${domain}: ${title}` : domain || title;
+    });
+    if (!items.length) { para(NO_SOURCES); return; }
+    para(SOURCES_HEADING);
+    html.push('<ul style="margin:0 0 8px;padding-left:20px">' + items.map(i => `<li>${escapeHtml(i)}</li>`).join('') + '</ul>');
+    text.push(...items.map(i => `- ${i}`));
+    para(siteAmongSources(!!cited));
+  };
 
   heading('What we asked Claude');
   para(`1. ${d.questionA}`);
@@ -56,6 +77,7 @@ export function renderReport(d) {
   if (d.answerA) {
     para(`Did Claude seem to recognise the business? ${d.recognised ? 'Yes' : 'No'} (a simple text check, not a verified fact).`);
     for (const l of cleanLines(d.answerA, 150)) quote(l);
+    sources(d.sourcesA, d.citedA);
   } else para(UNAVAILABLE);
 
   heading(d.category ? `Does Claude recommend you for ${d.category}?` : 'Does Claude recommend you for your category?');
@@ -65,6 +87,7 @@ export function renderReport(d) {
     para(`Named in Claude's answer: ${d.mentioned ? 'Yes' : 'No'} (a simple text check).`);
     for (const l of cleanLines(d.answerB, 250)) quote(l);
     if (d.listed && d.listed.length) para(`Other names Claude listed. As listed by Claude, may be inaccurate: ${d.listed.join('; ')}`);
+    sources(d.sourcesB, d.citedB);
   }
 
   heading('A short note on your homepage');

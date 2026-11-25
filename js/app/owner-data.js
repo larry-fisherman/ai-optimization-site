@@ -224,22 +224,23 @@ export const helpState = r => (r && r.resolvedAt ? `Resolved on ${formatWhen(r.r
 // --- Recent checks ---
 
 // GET /api/owner/account's checks.rows as a table: one row per engine (in `engines` order, then any other), with
-// ok, failed and skipped counts for each mode. [{ engine, label, search: { ok, failed, skipped }, plain: {...} }].
+// the ok, failed and skipped counts of its web search checks (Phase 12A-2: a row of any other mode is not counted).
+// [{ engine, label, search: { ok, failed, skipped } }].
 export function checkTable(rows, engines, labels) {
-  const zero = () => ({ ok: 0, failed: 0, skipped: 0 });
   const label = id => ((labels || []).find(l => l.id === id) || {}).label || id;
+  const searchRows = (rows || []).filter(r => r.mode === 'search');
   const ids = [...(engines || [])];
-  for (const r of rows || []) if (!ids.includes(r.engine)) ids.push(r.engine);
+  for (const r of searchRows) if (!ids.includes(r.engine)) ids.push(r.engine);
   return ids.map(id => {
-    const row = { engine: id, label: label(id), search: zero(), plain: zero() };
-    for (const r of rows || []) {
-      if (r.engine !== id) continue;
-      const mode = r.mode === 'search' ? 'search' : 'plain';
-      if (Object.hasOwn(row[mode], r.status)) row[mode][r.status] += r.n;
+    const row = { engine: id, label: label(id), search: { ok: 0, failed: 0, skipped: 0 } };
+    for (const r of searchRows) {
+      if (r.engine === id && Object.hasOwn(row.search, r.status)) row.search[r.status] += r.n;
     }
     return row;
   });
 }
+// The owner-only line under the table: the window's earlier checks without web search, which nothing shows. '' for none.
+export const earlierPlainText = n => (n > 0 ? `${n} earlier ${n === 1 ? 'check' : 'checks'} without web search, not shown.` : '');
 // "12 ok · 1 failed · 0 skipped".
 export const checkCountText = c => `${c.ok} ok · ${c.failed} failed · ${c.skipped} skipped`;
 

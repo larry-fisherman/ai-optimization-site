@@ -16,7 +16,7 @@ import {
   SORT_KEYS, sortAccounts, nextSort, filterAccounts,
   setupModel, emptyBrand, emptyPrompt, emptyCompetitor, promptCount, setupBody, setupProblems, saveErrorText,
   PROMPT_KINDS, KIND_LABELS, NOTE_STATUSES, MAX_NAME, MAX_PROMPT, MAX_NOTE,
-  checkTable, checkCountText, notesBody, recentMonths,
+  checkTable, checkCountText, earlierPlainText, notesBody, recentMonths,
   withOpenHelp, helpFlag, setupByText, helpLine, helpState, sendStep, domainOf, brandNameOf,
 } from './owner-data.js';
 
@@ -250,13 +250,14 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged, on
 
   function renderChecks() {
     const c = current.checks;
-    $('[data-oa-checks-note]').textContent = `Checks stored from ${c.from} to ${c.to} (UTC), by AI assistant: ok, failed and skipped.`;
+    const earlier = earlierPlainText(c.earlierPlain);
+    $('[data-oa-checks-note]').textContent = `Web search checks stored from ${c.from} to ${c.to} (UTC), by AI assistant: ok, failed and skipped.${earlier ? ` ${earlier}` : ''}`;
     const rows = checkTable(c.rows, current.account.engines, current.engineLabels);
     const body = $('[data-oa-checks]');
     if (!rows.length) {
       const tr = el('tr');
       const td = el('td', 'owner__empty-cell', 'No AI assistants on this plan.');
-      td.colSpan = 3;
+      td.colSpan = 2;
       tr.append(td);
       body.replaceChildren(tr);
       return;
@@ -270,7 +271,7 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged, on
         if (counts.failed || counts.skipped) td.classList.add('owner__flag');
         return td;
       };
-      tr.append(th, cell(r.search), cell(r.plain));
+      tr.append(th, cell(r.search));
       return tr;
     }));
   }

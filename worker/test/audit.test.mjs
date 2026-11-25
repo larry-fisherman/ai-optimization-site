@@ -3,12 +3,15 @@ import assert from 'node:assert/strict';
 import { parseEmail, normaliseEmail, validateUrl } from '../lib/validate.js';
 import { isDisposable } from '../lib/disposable.js';
 import { hasMailServer } from '../lib/mx.js';
-import { renderReport, DISCLAIMER, escapeHtml } from '../lib/report.js';
+import { renderReport, DISCLAIMER, escapeHtml, SOURCES_HEADING, NO_SOURCES } from '../lib/report.js';
 import { PROFILE_SYSTEM, BLIND_SYSTEM, NOTE_SYSTEM, parseProfile, sanitizeField, questionA, questionB, callClaude, MAX_TOKENS } from '../lib/anthropic.js';
 import { isRecognised, isMentioned, extractNames, registrableDomain } from '../lib/findings.js';
 import { fetchHomepage, pageDigest, MAX_PAGE_BYTES } from '../lib/fetchpage.js';
 import { hashIp, ipWithinLimit } from '../lib/limits.js';
-import { handleAudit } from '../lib/audit.js';
+import { handleAudit, handleAuditMessage, handleAuditDeadLetter, siteCited } from '../lib/audit.js';
+import { handleQueue } from '../lib/pipeline.js';
+import { ANTHROPIC_SEARCH_TOOL } from '../lib/engines/anthropic.js';
+import { fakeMessage } from './_queue.mjs';
 import worker from '../index.js';
 
 // ---- fakes (no network, no real keys) ----
@@ -18,6 +21,8 @@ const ENV_BASE = {
   RESEND_API_KEY: 'fake-resend-key',
   OWNER_NOTIFY_EMAIL: 'owner@legible.test',
   ANTHROPIC_MODEL: 'claude-sonnet-5-5',
+  // The two questions go through the daily checks' Claude client with live web search (Phase 12A-2).
+  ANTHROPIC_RUN_MODEL: 'claude-haiku-5-5',
   EMAIL_FROM: 'Legible <audit@legible.test>',
   DAILY_AUDIT_CAP: '50',
   PER_EMAIL_LIMIT: '2',
@@ -35,6 +40,11 @@ function fakeDb() {
           state.rows.push({ id, email, normalised_email, url, created_at, status: 'pending', report: null, findings: null, ip_hash });
           return { meta: { last_row_id: id } };
         }
+        if (/^UPDATE audit_requests SET status = 'failed' WHERE id = \? AND status = 'pending'/.test(sql)) {
+          const row = state.rows.find(r => r.id === a[0] && r.status === 'pending');
+          if (row) row.status = 'failed';
+          return { meta: { changes: row ? 1 : 0 } };
+        }
         if (/^UPDATE audit_requests/.test(sql)) {
           const [status, report, findings, id] = a;
           Object.assign(state.rows.find(r => r.id === id), { status, report, findings });
@@ -50,6 +60,7 @@ function fakeDb() {
         }
         if (/WHERE normalised_email = \?/.test(sql)) return { n: state.rows.filter(r => r.normalised_email === a[0] && r.status !== 'failed').length };
         if (/WHERE created_at >= \?/.test(sql)) return { n: state.rows.filter(r => r.created_at >= a[0] && r.status !== 'failed').length };
+        if (/FROM audit_requests WHERE id = \?/.test(sql)) return state.rows.find(r => r.id === a[0]) || null;
         throw new Error('unexpected first: ' + sql);
       };
       return { run, first };
@@ -62,6 +73,11 @@ const NOTE_TEXT = 'Acme sells <b>widgets</b> to small teams.\n- Pricing may appe
 const ANSWER_A = 'Acme (acme.example.com) makes widgets for small teams and is known for simple pricing.';
 const ANSWER_B = '1. **Globex Widgets** - a large supplier.\n2. **Acme** - small-team widgets.\n3. Initech: budget option.';
 const PROFILE_JSON = '{"name":"Acme","category":"widget software","location":"Leeds"}';
+// The sources a search answer cites: the site itself under a subdomain for the first question, a directory for both.
+const SOURCES = {
+  a: [{ url: 'https://www.acme.example.com/about', title: 'About Acme' }, { url: 'https://directory.example/acme', title: 'Acme <listing>' }],
+  b: [{ url: 'https://directory.example/widgets', title: 'Widget suppliers' }],
+};
 
 // DNS-over-HTTPS MX answers by name: 'ok' (a mail server), 'none' (no MX), 'null' (null MX "0 ."),
 // 'nx' (NXDOMAIN), 'servfail', 'http500', 'throw'.
@@ -95,6 +111,15 @@ function fakeFetch(calls, opts = {}) {
       const kind = req.system === PROFILE_SYSTEM ? 'extract' : req.system === NOTE_SYSTEM ? 'note' : user.startsWith('What do you know about') ? 'a' : 'b';
       if (!o.anthropic || o.fail.includes(kind)) return new Response('{}', { status: 500 });
       const text = { extract: o.profile, a: o.answerA, b: o.answerB, note: o.note }[kind];
+      // A search request (the two questions): the live shape, a tool block, then the text with its citations.
+      if (Array.isArray(req.tools)) {
+        const citations = (o.sources ? o.sources[kind] : SOURCES[kind]) || [];
+        return new Response(JSON.stringify({ model: 'claude-haiku-5-5-20261001', content: [
+          { type: 'server_tool_use', id: 'srvtoolu_1', name: 'web_search', input: { query: 'q' } },
+          { type: 'web_search_tool_result', tool_use_id: 'srvtoolu_1', content: [] },
+          { type: 'text', text, citations: citations.map(c => ({ type: 'web_search_result_location', cited_text: 'x', ...c })) },
+        ], usage: { input_tokens: 9000, output_tokens: 300, server_tool_use: { web_search_requests: 1 } } }), { status: 200 });
+      }
       return new Response(JSON.stringify({ content: [{ type: 'text', text }] }), { status: 200 });
     }
     if (u === 'https://api.resend.com/emails') {
@@ -113,13 +138,21 @@ function post(body, headers = {}) {
   });
 }
 
+// A run queue that only records what is sent.
+const fakeRunQueue = () => { const q = { sent: [], send: async m => { q.sent.push(m); } }; return q; };
+
+// The request, then (Phase 12A-2) the queue consumer for each audit message it sent, as the run queue would.
 async function run(body, { db = fakeDb(), env = {}, fetchOpts, headers, now } = {}) {
   const calls = [];
   const pending = [];
   const ctx = { waitUntil: p => pending.push(p) };
-  const res = await handleAudit(post(body, headers), { ...ENV_BASE, ...env, DB: db }, ctx, { fetch: fakeFetch(calls, fetchOpts), now });
+  const queue = fakeRunQueue();
+  const fullEnv = { ...ENV_BASE, ...env, DB: db, RUN_QUEUE: queue };
+  const fetchFn = fakeFetch(calls, fetchOpts);
+  const res = await handleAudit(post(body, headers), fullEnv, ctx, { fetch: fetchFn, now });
   await Promise.all(pending);
-  return { res, json: await res.json(), calls, db };
+  for (const m of queue.sent) await handleAuditMessage(fullEnv, m, { fetch: fetchFn, now });
+  return { res, json: await res.json(), calls, db, queue };
 }
 
 const good = (over = {}) => ({ email: 'Jo.Smith+news@Gmail.com', url: 'acme.example.com', turnstileToken: 'tok', ...over });
@@ -184,7 +217,8 @@ test('report always carries the disclaimer, both exact questions, escapes model 
   assert.ok(r.text.indexOf('A SHORT NOTE') < r.text.indexOf('Book a consultation'));
   assert.ok(!/\d\s?(%|percent)/.test(r.text));
   assert.match(DISCLAIMER, /one AI assistant/);
-  assert.match(DISCLAIMER, /without live web search/);
+  assert.match(DISCLAIMER, /answers with live web search/);
+  assert.doesNotMatch(DISCLAIMER, /without live web search|training knowledge/);
 });
 
 test('report with no category says the category question was skipped', () => {
@@ -449,12 +483,20 @@ test('the route enforces Origin through the router', async () => {
   assert.equal(get.status, 405);
 });
 
-test('blind queries do not receive the homepage; extract model can differ', async () => {
+test('the two questions do not receive the homepage and are asked with live web search on ANTHROPIC_RUN_MODEL; extract model can differ', async () => {
   const { calls } = await run(good(), { env: { ANTHROPIC_EXTRACT_MODEL: 'cheap-model' } });
   const reqs = claudeCalls(calls);
   const blind = reqs.filter(r => r.system === BLIND_SYSTEM);
   assert.equal(blind.length, 2);
-  for (const r of blind) { assert.ok(!/Acme widgets|<homepage>/.test(r.messages[0].content)); assert.equal(r.model, 'claude-sonnet-5-5'); assert.equal(r.max_tokens, 350); }
+  // Phase 12A-2: through the daily checks' Claude client (engines/anthropic.js), as a daily check asks it.
+  for (const r of blind) {
+    assert.ok(!/Acme widgets|<homepage>/.test(r.messages[0].content));
+    assert.equal(r.model, 'claude-haiku-5-5');
+    assert.deepEqual(r.tools, [ANTHROPIC_SEARCH_TOOL]);
+  }
+  // The extract and the note stay on their own models, without tools.
+  for (const sys of [PROFILE_SYSTEM, NOTE_SYSTEM]) assert.equal(reqs.find(r => r.system === sys).tools, undefined);
+  assert.equal(reqs.find(r => r.system === NOTE_SYSTEM).model, 'claude-sonnet-5-5');
   assert.equal(reqs.find(r => r.system === PROFILE_SYSTEM).model, 'cheap-model');
   assert.equal(reqs.find(r => r.system === PROFILE_SYSTEM).max_tokens, 150);
   assert.equal(reqs.find(r => r.system === NOTE_SYSTEM).max_tokens, 500);
@@ -507,4 +549,93 @@ test('model text is escaped in the emailed HTML end to end', async () => {
   const html = resendCalls(calls)[0].html;
   assert.ok(!/<script|<img/i.test(html));
   assert.ok(html.includes('&lt;script&gt;'));
+});
+
+// ---- Phase 12A-2: the preview's questions with live web search, run from the queue ----
+
+test('queue hand-off: the request stores a pending row and sends only { kind: audit, id }; nothing is generated until the consumer runs', async () => {
+  const db = fakeDb();
+  const calls = [];
+  const queue = fakeRunQueue();
+  const env = { ...ENV_BASE, DB: db, RUN_QUEUE: queue };
+  const pending = [];
+  const res = await handleAudit(post(good()), env, { waitUntil: p => pending.push(p) }, { fetch: fakeFetch(calls) });
+  await Promise.all(pending);
+  assert.equal(res.status, 202);
+  assert.deepEqual(queue.sent, [{ kind: 'audit', id: 1 }], 'no email or URL in the message');
+  assert.equal(db.state.rows[0].status, 'pending');
+  assert.equal(claudeCalls(calls).length, 0);
+  assert.equal(resendCalls(calls).length, 0);
+  // The consumer, through the queue handler: the report is made and emailed, the row is sent; a second delivery does nothing.
+  const message = fakeMessage(queue.sent[0]);
+  await handleQueue({ queue: 'legible-runs-staging', messages: [message] }, env, {}, { fetch: fakeFetch(calls) });
+  assert.equal(message.acked, true);
+  assert.equal(db.state.rows[0].status, 'sent');
+  assert.equal(resendCalls(calls).length, 2);
+  const again = fakeMessage(queue.sent[0]);
+  await handleQueue({ queue: 'legible-runs-staging', messages: [again] }, env, {}, { fetch: fakeFetch(calls) });
+  assert.equal(again.acked, true);
+  assert.equal(resendCalls(calls).length, 2, 'a duplicate delivery emails nothing');
+  assert.equal(await handleAuditMessage(env, { kind: 'audit', id: 99 }, { fetch: fakeFetch(calls) }), 'gone');
+  assert.equal(await handleAuditMessage(env, { kind: 'audit', id: 'x' }, { fetch: fakeFetch(calls) }), 'invalid');
+});
+
+test('queue: a D1 error loading the row is thrown and retried with the existing delays; the dead letter marks a pending row failed', async () => {
+  const db = fakeDb();
+  db.state.rows.push({ id: 1, email: 'a@acme.example.com', normalised_email: 'a@acme.example.com', url: 'https://acme.example.com/', created_at: 1, status: 'pending', report: null, findings: null });
+  const broken = { ...ENV_BASE, DB: { prepare: () => ({ bind: () => ({ first: async () => { throw new Error('D1_ERROR: a@acme.example.com'); } }) }) } };
+  const logged = [];
+  const realError = console.error;
+  console.error = (...a) => logged.push(a.join(' '));
+  try {
+    const message = fakeMessage({ kind: 'audit', id: 1 }, 1);
+    await handleQueue({ queue: 'legible-runs-staging', messages: [message] }, broken, {}, {});
+    assert.deepEqual(message.retried, { delaySeconds: 60 });
+    // The dead-letter consumer: the pending row becomes failed (so it does not count toward the limits).
+    const dead = fakeMessage({ kind: 'audit', id: 1 });
+    await handleQueue({ queue: 'legible-runs-staging-dlq', messages: [dead] }, { ...ENV_BASE, DB: db }, {}, {});
+    assert.equal(dead.acked, true);
+    assert.equal(db.state.rows[0].status, 'failed');
+    assert.equal(await handleAuditDeadLetter({ ...ENV_BASE, DB: db }, { kind: 'audit', id: 1 }), 'failed', 'an already failed row stays failed');
+  } finally {
+    console.error = realError;
+  }
+  assert.ok(!logged.join('\n').includes('@'), 'no email in the logs');
+  assert.ok(!logged.join('\n').includes('acme.example.com'), 'no URL in the logs');
+});
+
+test('the email lists each answer’s sources as escaped text and says whether the site was among them', async () => {
+  const { calls, db } = await run(good());
+  const mail = resendCalls(calls)[0];
+  assert.equal(db.state.rows[0].status, 'sent');
+  // The first answer cites the site (under www.) and a directory; the second only the directory.
+  assert.ok(mail.text.includes(`${SOURCES_HEADING}\n- acme.example.com: About Acme\n- directory.example: Acme <listing>\nYour website was among these sources: Yes.`), mail.text);
+  assert.ok(mail.text.includes(`${SOURCES_HEADING}\n- directory.example: Widget suppliers\nYour website was among these sources: No.`));
+  assert.ok(mail.html.includes('Acme &lt;listing&gt;') && !mail.html.includes('<listing>'));
+  assert.ok(!mail.html.includes('href="https://directory.example'), 'sources are text, never links');
+  assert.ok(mail.text.startsWith(DISCLAIMER));
+  // An answer with no sources says so.
+  const none = await run(good(), { fetchOpts: { sources: { a: [], b: [] } } });
+  assert.equal(resendCalls(none.calls)[0].text.split(NO_SOURCES).length - 1, 2);
+  assert.equal(siteCited([{ domain: 'blog.acme.example.com' }], 'acme.example.com'), true);
+  assert.equal(siteCited([{ domain: 'notacme.example.com' }], 'acme.example.com'), false);
+  assert.equal(siteCited([], 'acme.example.com'), false);
+});
+
+test('recognised needs the business named in the search answer, not only no "found nothing" phrase', async () => {
+  const namesake = 'Acmeville Partners is an accounting firm in another town; a nearby supplier sells widgets.';
+  const { db } = await run(good(), { fetchOpts: { answerA: namesake } });
+  assert.equal(JSON.parse(db.state.rows[0].findings).recognised, false);
+  const notFound = await run(good(), { fetchOpts: { answerA: "I couldn't find information about Acme (acme.example.com)." } });
+  assert.equal(JSON.parse(notFound.db.state.rows[0].findings).recognised, false);
+  const known = await run(good());
+  assert.equal(JSON.parse(known.db.state.rows[0].findings).recognised, true);
+});
+
+test('with ANTHROPIC_RUN_MODEL unset the two questions are unavailable, and the report still goes out', async () => {
+  const { calls, db } = await run(good(), { env: { ANTHROPIC_RUN_MODEL: '' } });
+  const row = db.state.rows[0];
+  assert.equal(row.status, 'sent');
+  assert.deepEqual(JSON.parse(row.findings).unavailable, ['what Claude said about you', 'category recommendations']);
+  assert.equal(claudeCalls(calls).length, 2, 'the extract and the note only');
 });

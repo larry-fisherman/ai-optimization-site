@@ -1,4 +1,6 @@
-// POST /api/audit: validate, verify Turnstile, apply limits, store, then generate and email in waitUntil.
+// POST /api/audit: validate, verify Turnstile, apply limits, store a pending row, and hand it to the run queue
+// (Phase 12A-2: the two questions are asked with live web search, which can take up to 45 seconds, longer than
+// waitUntil allows after the response). The queue consumer (handleAuditMessage) generates and emails the report.
 import { jsonResponse } from './http.js';
 import { MAX_BODY_BYTES, parseEmail, validateUrl } from './validate.js';
 import { isDisposable } from './disposable.js';
@@ -6,7 +8,8 @@ import { hasMailServer } from './mx.js';
 import { verifyTurnstile } from './turnstile.js';
 import { hashIp, ipWithinLimit, emailCount, dailyCount, intVar } from './limits.js';
 import { fetchHomepage, pageDigest } from './fetchpage.js';
-import { extractProfile, askBlind, homepageNote, questionA, questionB, domainName } from './anthropic.js';
+import { extractProfile, homepageNote, questionA, questionB, domainName } from './anthropic.js';
+import { ask as askRunClaude } from './engines/anthropic.js';
 import { isRecognised, isMentioned, extractNames } from './findings.js';
 import { sendEmail } from './resend.js';
 import { renderReport, BOOKING_URL, escapeHtml } from './report.js';
@@ -44,8 +47,28 @@ async function notifyOwner(env, deps, { email, url, status, findings }) {
   }
 }
 
-// Profile, two blind queries and the homepage note. Parts that fail are reported as unavailable;
-// throws only when every model call failed. Never logs bodies, keys or answers.
+// Is the site among an answer's sources: a source's domain is the site's hostname (without www.) or a subdomain of
+// it, as the daily checks' cited rule. false with no sources.
+export function siteCited(citations, hostname) {
+  const bare = d => String(d ?? '').trim().toLowerCase().replace(/\.$/, '').replace(/^www\./, '');
+  const own = bare(hostname);
+  return !!own && (Array.isArray(citations) ? citations : []).some(c => {
+    const d = bare(c && c.domain);
+    return d === own || d.endsWith(`.${own}`);
+  });
+}
+
+// One of the two questions, asked through the daily checks' Claude client with live web search (Phase 12A-2), on
+// ANTHROPIC_RUN_MODEL and with BLIND_SYSTEM, as a daily check asks it. { answer, citations }; throws when it fails
+// or when the client is not configured.
+async function askWithSearch(env, question, fetchFn) {
+  const r = await askRunClaude(env, question, fetchFn, { search: true });
+  if (!r) throw new Error('anthropic_unconfigured');
+  return { answer: r.answer, citations: Array.isArray(r.citations) ? r.citations : [] };
+}
+
+// Profile, the two questions (with live web search) and the homepage note. Parts that fail are reported as
+// unavailable; throws only when every model call failed. Never logs bodies, keys or answers.
 export async function generateFindings(env, deps, url, digest) {
   const unavailable = [];
   const hostname = url.hostname;
@@ -62,29 +85,38 @@ export async function generateFindings(env, deps, url, digest) {
   const qB = profile.category ? questionB(profile.category, profile.location) : null;
   const settle = p => p.then(v => ({ v }), e => ({ e }));
   const [ra, rb, rn] = await Promise.all([
-    settle(askBlind(env, qA, deps.fetch)),
-    qB ? settle(askBlind(env, qB, deps.fetch)) : Promise.resolve({ skipped: true }),
+    settle(askWithSearch(env, qA, deps.fetch)),
+    qB ? settle(askWithSearch(env, qB, deps.fetch)) : Promise.resolve({ skipped: true }),
     settle(homepageNote(env, digest, deps.fetch)),
   ]);
   const val = (r, label) => {
     if (r.e) { console.error('part_failed', label, r.e.message); unavailable.push(label); }
     return r.v ?? null;
   };
-  const answerA = val(ra, 'what Claude said about you');
-  const answerB = val(rb, 'category recommendations');
+  const a = val(ra, 'what Claude said about you');
+  const b = val(rb, 'category recommendations');
   const note = val(rn, 'homepage note');
+  const answerA = a ? a.answer : null;
+  const answerB = b ? b.answer : null;
   if (!answerA && !answerB && !note) throw new Error('all_model_calls_failed');
 
-  const recognised = answerA ? isRecognised(answerA) : false;
+  // A web search answer rarely says "I don't know"; it describes a namesake or nearby businesses instead, so
+  // recognised also needs the business named (its name or domain).
+  const recognised = answerA ? isRecognised(answerA) && isMentioned(answerA, profile.name, hostname) : false;
   const mentioned = answerB ? isMentioned(answerB, profile.name, hostname) : false;
   const listed = answerB ? extractNames(answerB, { name: profile.name, hostname }) : [];
+  const sourcesA = a ? a.citations : [];
+  const sourcesB = b ? b.citations : [];
   return {
-    data: { url: url.href, ...profile, questionA: qA, questionB: qB, answerA, answerB, recognised, mentioned, listed, note },
+    data: {
+      url: url.href, ...profile, questionA: qA, questionB: qB, answerA, answerB, recognised, mentioned, listed, note,
+      sourcesA, sourcesB, citedA: siteCited(sourcesA, hostname), citedB: siteCited(sourcesB, hostname),
+    },
     findings: { profile, categoryQueried: !!qB, recognised, mentioned, listed, unavailable },
   };
 }
 
-// Background work.
+// The report's work, run by the queue consumer (handleAuditMessage). Never throws.
 export async function processAudit(env, deps, { id, email, url }) {
   let status = 'failed';
   let report = null;
@@ -112,6 +144,7 @@ export async function processAudit(env, deps, { id, email, url }) {
 export async function handleAudit(request, env, ctx, deps = {}) {
   deps = { fetch: deps.fetch || fetch, now: deps.now || Date.now() };
   const refuse = (error, status, extra = {}) => jsonResponse({ ok: false, error, message: MSG[error], ...extra }, status);
+  // Owner notices about refusals still go out in waitUntil: they are one short email each.
   const background = p => ctx.waitUntil(p);
 
   const declared = Number(request.headers.get('Content-Length') || 0);
@@ -166,6 +199,43 @@ export async function handleAudit(request, env, ctx, deps = {}) {
   ).bind(email.email, email.normalised, siteUrl.href, deps.now, ipHash).run();
   const id = ins?.meta?.last_row_id;
 
-  background(processAudit(env, deps, { id, email: email.email, url: siteUrl }));
+  // The report is made by the queue consumer: the message carries the row id only, never the email or the URL.
+  await env.RUN_QUEUE.send({ kind: 'audit', id });
   return jsonResponse({ ok: true }, 202);
+}
+
+const isId = v => Number.isInteger(v) && v > 0;
+
+// One { kind: 'audit', id } message from the run queue: the pending row is loaded by id and its report made and
+// emailed (processAudit). Returns 'invalid', 'gone' (no such row), 'duplicate' (the row is no longer pending: a
+// second delivery) or the row's new status. A D1 error is thrown, so the queue retries it with the existing delays.
+export async function handleAuditMessage(env, body, deps = {}) {
+  if (!isId(body && body.id)) {
+    console.error('audit_invalid_message');
+    return 'invalid';
+  }
+  const row = await env.DB.prepare('SELECT id, email, url, status FROM audit_requests WHERE id = ?').bind(body.id).first();
+  if (!row) return 'gone';
+  if (row.status !== 'pending') return 'duplicate';
+  let url;
+  try { url = new URL(row.url); } catch { url = null; }
+  if (!url) {
+    await env.DB.prepare("UPDATE audit_requests SET status = 'failed' WHERE id = ? AND status = 'pending'").bind(row.id).run();
+    return 'failed';
+  }
+  await processAudit(env, { fetch: deps.fetch || fetch, now: deps.now || Date.now() }, { id: row.id, email: row.email, url });
+  const after = await env.DB.prepare('SELECT status FROM audit_requests WHERE id = ?').bind(row.id).first();
+  return after ? after.status : 'gone';
+}
+
+// An audit message that ran out of deliveries: its row, if still pending, is marked failed (so it does not count
+// toward the requester's limit). Logged by id only.
+export async function handleAuditDeadLetter(env, body) {
+  if (!isId(body && body.id)) {
+    console.error('dead_letter_invalid_message');
+    return 'invalid';
+  }
+  await env.DB.prepare("UPDATE audit_requests SET status = 'failed' WHERE id = ? AND status = 'pending'").bind(body.id).run();
+  console.error('dead_letter', 'audit', body.id);
+  return 'failed';
 }

@@ -85,7 +85,7 @@ test('the D1 fake: first, all, run and a batch that rolls back as one', async ()
 // --- Plan limits (worker/lib/plans.js) ---
 
 test('plan limits and engines per tier, in the var order', () => {
-  assert.deepEqual(PLAN_LIMITS.starter, { prompts: 15, engines: 3, brands: 1, competitors: 10 });
+  assert.deepEqual(PLAN_LIMITS.starter, { prompts: 10, engines: 3, brands: 1, competitors: 10 });
   assert.deepEqual(PLAN_LIMITS.growth, { prompts: 20, engines: 4, brands: 3, competitors: 10 });
   assert.deepEqual(PLAN_LIMITS.pro, { prompts: 45, engines: 4, brands: 10, competitors: 10 });
   assert.deepEqual(enginesFor(ENGINE_VARS, { tier: 'starter' }), ['anthropic', 'openai', 'gemini']);
@@ -326,7 +326,7 @@ test('admin: setup creates the account through the router without an Origin head
   assert.equal(out.account.tier, 'starter');
   assert.equal(out.account.status, 'active');
   assert.equal(out.account.customerId, null);
-  assert.deepEqual(out.account.limits, { prompts: 15, engines: 3, brands: 1, competitors: 10 });
+  assert.deepEqual(out.account.limits, { prompts: 10, engines: 3, brands: 1, competitors: 10 });
   assert.equal(out.account.limitsOverride, null);
   assert.deepEqual(out.account.engines, ['anthropic', 'openai', 'gemini']);
   assert.equal(out.account.promptsUsed, 5);
@@ -420,7 +420,7 @@ test('admin: a setup over the plan limit is refused with the limit named and not
   tooMany.brands[0].prompts = prompts(16, 'a');
   let res = await setup(env, tooMany);
   assert.equal(res.status, 400);
-  assert.deepEqual(await res.json(), { ok: false, error: 'over_limit', limit: 'prompts', allowed: 15, got: 16, tier: 'starter' });
+  assert.deepEqual(await res.json(), { ok: false, error: 'over_limit', limit: 'prompts', allowed: 10, got: 16, tier: 'starter' });
 
   const twoBrands = seed();
   twoBrands.brands.push({ name: 'Second Brand', domain: 'second.example' });
@@ -714,7 +714,7 @@ test('admin: tier is needed only to create, and a Stripe-linked tier changes onl
   assert.equal((await setup(env, { ...many, email: 'paid@brand.test' })).status, 200);
   await setup(env, { ...seed(), email: 'small@brand.test' });
   assert.deepEqual(await (await setup(env, { ...many, email: 'small@brand.test' })).json(),
-    { ok: false, error: 'over_limit', limit: 'prompts', allowed: 15, got: 16, tier: 'starter' });
+    { ok: false, error: 'over_limit', limit: 'prompts', allowed: 10, got: 16, tier: 'starter' });
 });
 
 test('admin: inactive_since is set when the status stops being runnable, kept, and cleared when it runs again', async () => {

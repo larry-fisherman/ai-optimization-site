@@ -2,8 +2,8 @@
 // category checks where the brand was named (bottom) and not named (top). Built with createElementNS and
 // textContent, sized by viewBox, coloured by class (css/dashboard.css .chart__*): no style attributes, no
 // HTML strings, no animation. The same numbers go in a table beside it (views.js), so the chart itself is one
-// image with a summary label. Days with live web search checks (Phase 7b) are marked by a small triangle under
-// their bar: a shape, not a colour, with its own entry in the key (dashboard.html) and a column in the table.
+// image with a summary label. Every check is a web search check (Phase 12A-2): the daily rows hold web search
+// counts only, so there is one kind of bar and no day marker.
 //
 // The data preparation (chartPoints, chartSummary, chartGeometry) is pure and exported for the Node tests in
 // worker/test/app-chart-views.test.mjs; historyChart needs a browser DOM.
@@ -52,89 +52,37 @@ export function chartPoints(daily, window, engineIds = []) {
   return [...byDay.values()];
 }
 
-// The days of the window with at least one answered live web search check (search_category_checks or
-// search_brand_checks above 0) for the chosen engines (all the rows' engines when `engineIds` is empty), in order.
-// Taken from the counts, not from SEARCH_DAYS, so a day is marked only when its bar holds search answers.
-export function searchDayList(daily, window, engineIds = []) {
-  const keep = engineIds.length ? new Set(engineIds) : null;
-  const inWindow = new Set(daysBetween(window.from, window.to));
-  const found = new Set();
-  for (const row of daily || []) {
-    if (keep && !keep.has(row.engine)) continue;
-    if (!inWindow.has(row.day)) continue;
-    if ((Number(row.searchCategoryChecks) || 0) + (Number(row.searchBrandChecks) || 0) > 0) found.add(row.day);
-  }
-  return [...inWindow].filter(day => found.has(day));
-}
-
-// The triangle under a bar that marks a search day, as the three points of an SVG polygon, in viewBox units:
-// centred on the bar, between the axis and the date labels, at least 3 units wide so it shows on a 12-month chart.
-export function searchMarker(bar, baseline) {
-  const width = Math.max(3, Math.min(10, bar.named.width));
-  const mid = bar.named.x + bar.named.width / 2;
-  const top = baseline + 4;
-  const bottom = top + 8;
-  return [[round(mid), top], [round(mid - width / 2), bottom], [round(mid + width / 2), bottom]];
-}
-
-// The chart's numbers split by kind of check, one row per day and kind that has category checks (live web search
-// first), and one empty row for a day with none: { day, kind: 'search' | 'plain' | null, named, notNamed, checks }.
-// The search share is a row's searchCategoryChecks and searchNamed; the built-in knowledge share is the rest. The
-// two kinds are never added together (a day holds one kind, as the run date sets the mode, but a row is kept for
-// each if both ever appear).
+// The chart's numbers, one row per day: { day, kind: 'search' | null, named, notNamed, checks }, kind null (and
+// zeros) for a day with no category check, which the table shows as "No checks". The rows are web search counts
+// (the overview's daily rows, Phase 12A-2), so a day from before the switch that had only checks without web search
+// reads as a day with no checks.
 export function chartKindRows(daily, window, engineIds = []) {
-  const keep = engineIds.length ? new Set(engineIds) : null;
-  const zero = () => ({ named: 0, checks: 0 });
-  const byDay = new Map(daysBetween(window.from, window.to).map(day => [day, { search: zero(), plain: zero() }]));
-  for (const row of daily || []) {
-    if (keep && !keep.has(row.engine)) continue;
-    const d = byDay.get(row.day);
-    if (!d) continue;
-    const checks = Number(row.categoryChecks) || 0;
-    const named = Math.min(Number(row.named) || 0, checks);
-    const sChecks = Math.min(Number(row.searchCategoryChecks) || 0, checks);
-    const sNamed = Math.min(Number(row.searchNamed) || 0, sChecks, named);
-    d.search.checks += sChecks;
-    d.search.named += sNamed;
-    d.plain.checks += checks - sChecks;
-    d.plain.named += named - sNamed;
-  }
-  const out = [];
-  for (const [day, d] of byDay) {
-    const kinds = ['search', 'plain'].filter(k => d[k].checks > 0);
-    if (!kinds.length) out.push({ day, kind: null, named: 0, notNamed: 0, checks: 0 });
-    for (const kind of kinds) out.push({ day, kind, named: d[kind].named, notNamed: d[kind].checks - d[kind].named, checks: d[kind].checks });
-  }
-  return out;
+  return chartPoints(daily, window, engineIds).map(p => (p.checks > 0
+    ? { day: p.day, kind: 'search', named: p.named, notNamed: p.notNamed, checks: p.checks }
+    : { day: p.day, kind: null, named: 0, notNamed: 0, checks: 0 }));
 }
 
-// The totals of chartKindRows for each kind: { search: { named, checks, days }, plain: { named, checks, days } }.
+// The totals of chartKindRows: { search: { named, checks, days } }.
 export function chartKindTotals(rows) {
-  const t = { search: { named: 0, checks: 0, days: 0 }, plain: { named: 0, checks: 0, days: 0 } };
+  const t = { search: { named: 0, checks: 0, days: 0 } };
   for (const r of rows || []) {
-    if (r.kind !== 'search' && r.kind !== 'plain') continue;
-    t[r.kind].named += r.named;
-    t[r.kind].checks += r.checks;
-    t[r.kind].days += 1;
+    if (r.kind !== 'search') continue;
+    t.search.named += r.named;
+    t.search.checks += r.checks;
+    t.search.days += 1;
   }
   return t;
 }
 
-// The chart's accessible name: what it shows, for which engines and dates, and the totals for each kind of check
-// apart (chartKindTotals), as counts, with how many days are marked as live web search days.
+// The chart's accessible name: what it shows, for which engines and dates, and the totals (chartKindTotals), as
+// counts.
 export function chartSummary(points, engineLabels, kinds = chartKindTotals([])) {
   const who = engineLabels.length ? joinList(engineLabels) : 'no AI assistants';
   const span = points.length ? `${formatDay(points[0].day)} to ${formatDay(points[points.length - 1].day)}` : 'no dates';
   const days = n => (n === 1 ? '1 day' : `${n} days`);
   const s = kinds.search;
-  const p = kinds.plain;
-  const search = s.checks
-    ? `With live web search: named in ${s.named} of ${s.checks} checks on ${days(s.days)}, each marked with a triangle under its bar.`
-    : 'With live web search: no checks in this period.';
-  const plain = p.checks
-    ? `From built-in knowledge: named in ${p.named} of ${p.checks} checks on ${days(p.days)}.`
-    : 'From built-in knowledge: no checks in this period.';
-  return `Bar chart of checks of questions about your field per day, named and not named, ${span}, ${who}. ${search} ${plain} The same numbers are in the table below the chart.`;
+  const totals = s.checks ? `Named in ${s.named} of ${s.checks} checks on ${days(s.days)}.` : 'No checks in this period.';
+  return `Bar chart of checks of questions about your field per day, named and not named, ${span}, ${who}. ${totals} The same numbers are in the table below the chart.`;
 }
 
 // "A", "A and B", "A, B and C".
@@ -212,11 +160,9 @@ function label(text, x, y, anchor, baseline) {
   return t;
 }
 
-// The <svg>. `days` are chartPoints() output; `engines` the labels of the engines included; `searchDays` the
-// days to mark as live web search days (searchDayList() output); `kinds` the totals by kind (chartKindTotals()).
-// Each bar is one day, and a day's checks are all of one kind, so no bar adds the two kinds together.
-export function historyChart(days, engines, searchDays = [], kinds = chartKindTotals([])) {
-  const marked = new Set(searchDays);
+// The <svg>. `days` are chartPoints() output; `engines` the labels of the engines included; `kinds` the totals
+// (chartKindTotals()).
+export function historyChart(days, engines, kinds = chartKindTotals([])) {
   const g = chartGeometry(days);
   const svg = el('svg');
   svg.setAttribute('class', 'chart');
@@ -241,12 +187,6 @@ export function historyChart(days, engines, searchDays = [], kinds = chartKindTo
   for (const bar of g.bars) {
     if (bar.named.height > 0) art.append(rect(bar.named, 'chart__named'));
     if (bar.notNamed.height > 0) art.append(rect(bar.notNamed, 'chart__not-named'));
-    if (marked.has(bar.day)) {
-      const mark = el('polygon');
-      mark.setAttribute('class', 'chart__search');
-      mark.setAttribute('points', searchMarker(bar, g.baseline).map(pt => pt.join(',')).join(' '));
-      art.append(mark);
-    }
   }
   if (days.length) {
     // Only the first and last dates, so they never collide, even at the phone font size.

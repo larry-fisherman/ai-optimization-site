@@ -1,11 +1,11 @@
 // The customer dashboard (dashboard.html), laid out as an app shell (Phase 11B, D20 to D22): a left sidebar of
 // sections (an icon rail on tablets; a bar of the main sections plus a "More" drawer on phones; js/app/shell.js), a
 // top row with the section's name as the page's one <h1>, the brand and period pickers, and one view per section:
-// - Overview: a row of figures (named and recognised, each kind of answer apart, and your site cited), the history
+// - Overview: a row of figures (named, recognised and your site cited), the history
 //   chart with the most frequent other names beside it, and a card per AI assistant;
-// - Results by question: the question by assistant table, its view (search or plain), the answers sheet;
+// - Results by question: the question by assistant table and the answers sheet;
 // - Sources and citations: "Your site cited as a source", per assistant and per question;
-// - Competitors and other names: the competitors listed and the two other-names lists;
+// - Competitors and other names: the competitors listed and the other names;
 // - Your questions: the question editor (js/app/setup.js, Phase 11A-2), or the read-only list in an owner view or
 //   while the subscription is not active;
 // - Findings and reports: the team's notes and the monthly reports;
@@ -23,15 +23,14 @@
 //   long label ("ChatGPT (via API)") where there is room, the short one ("ChatGPT") in the table's column headers,
 //   with the footnote under the table.
 // - Counts, never rates.
-// - The view lives in the query string so a reload keeps it: `brand` (an id), `range` (7d, 30d, 90d, 12m), `view`
-//   (the question table's search or plain) and `section` (D20), read through URLSearchParams in one place
+// - The view lives in the query string so a reload keeps it: `brand` (an id), `range` (7d, 30d, 90d, 12m) and
+//   `section` (D20), read through URLSearchParams in one place
 //   (readState). Filters write it with history.replaceState; a section change adds a history entry with
 //   history.pushState, and Back (popstate) reads the address again through the same readState. Nothing else goes
 //   there.
-// - Two kinds of result, labelled the same way everywhere (Phase 7b): "With live web search" (the SEARCH_DAYS
-//   checks) and "From built-in knowledge" (the other days), always apart: no figure on the page adds the two
-//   kinds together. Sources a search answer listed are shown as text (domain and title), never as links: they
-//   come from model output.
+// - One kind of result (Phase 12A-2): every check asks with live web search, and the API counts web search answers
+//   only, so checks from before the switch without web search never show. Sources an answer listed are shown as
+//   text (domain and title), never as links: they come from model output.
 // - Each section renders inside its own try: one that throws shows its own error and the others still load.
 //
 // The pure helpers are exported for the Node tests (worker/test/app-chart-views.test.mjs); initDashboard and the
@@ -41,20 +40,16 @@ import { mountAccountMenu } from './account.js';
 import { initShell } from './shell.js';
 import { initSetup } from './setup.js';
 import { PAUSED_TEXT } from './setup-data.js';
-import { chartKindRows, chartKindTotals, chartPoints, formatDay, historyChart, joinList, searchDayList } from './chart.js';
+import { chartKindRows, chartKindTotals, chartPoints, formatDay, historyChart, joinList } from './chart.js';
 
 export { formatDay };
 export const PLANS = Object.freeze({ starter: 'Starter', growth: 'Growth', pro: 'Pro', enterprise: 'Enterprise' });
 export const RANGES = Object.freeze(['7d', '30d', '90d', '12m']);
 export const DEFAULT_RANGE = '30d';
 export const OPTION_MAX = 60;
-// The prompt table's views: live web search answers (the default) or built-in knowledge answers. There is no
-// combined view: an old address with view=all, or any other value, reads as the default.
-export const VIEWS = Object.freeze(['search', 'plain']);
-export const DEFAULT_VIEW = 'search';
-export const SEARCH_LABEL = 'With live web search';
-export const PLAIN_LABEL = 'From built-in knowledge';
-export const VIEW_LABELS = Object.freeze({ search: SEARCH_LABEL, plain: PLAIN_LABEL });
+// Web search only (Phase 12A-2): every check asks with live web search, so the page shows one kind of result, with
+// no view toggle and no "From built-in knowledge" label. The one line saying how checks run (wording item 12A2-01):
+export const SCHEDULE_LINE = 'Every check asks each assistant with live web search, every day.';
 // The dashboard's sections (D20), in the sidebar's order; the default is the overview. `section` in the address is
 // one of these or reads as the default.
 export const SECTIONS = Object.freeze(['overview', 'results', 'sources', 'competitors', 'questions', 'reports', 'account', 'help']);
@@ -63,7 +58,6 @@ export const SECTION_LABELS = Object.freeze({
   overview: 'Overview', results: 'Results by question', sources: 'Sources and citations', competitors: 'Competitors and other names',
   questions: 'Your questions', reports: 'Findings and reports', account: 'Account', help: 'Help',
 });
-const WEEKDAYS = Object.freeze(['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']);
 const RANGE_DAYS = Object.freeze({ '7d': 7, '30d': 30, '90d': 90 });
 const BRAND_ID = /^[1-9][0-9]{0,15}$/;
 const DAY_MS = 86400000;
@@ -75,27 +69,24 @@ const FIRST_RESULTS = 'Your first results will appear after the next daily check
 
 // ---------- pure helpers ----------
 
-// { brand, range, view, section } from the page's query string. Only these four keys are read; anything not a
-// well-formed id, a known range, a known view or a known section is dropped.
+// { brand, range, section } from the page's query string. Only these three keys are read; anything not a
+// well-formed id, a known range or a known section is dropped. An old `view=` (Phase 7b's toggle) is ignored.
 export function stateFromParams(params) {
   const brand = params.get('brand');
   const range = params.get('range');
-  const view = params.get('view');
   const section = params.get('section');
   return {
     brand: brand !== null && BRAND_ID.test(brand) ? brand : null,
     range: RANGES.includes(range) ? range : DEFAULT_RANGE,
-    view: VIEWS.includes(view) ? view : DEFAULT_VIEW,
     section: SECTIONS.includes(section) ? section : DEFAULT_SECTION,
   };
 }
 
-// The query string for a state ('' for the default view). Only `brand`, `range`, `view` and `section`.
+// The query string for a state ('' for the defaults). Only `brand`, `range` and `section`.
 export function stateQuery(state) {
   const query = new URLSearchParams();
   if (state.brand !== null && BRAND_ID.test(String(state.brand))) query.set('brand', String(state.brand));
   if (RANGES.includes(state.range) && state.range !== DEFAULT_RANGE) query.set('range', state.range);
-  if (VIEWS.includes(state.view) && state.view !== DEFAULT_VIEW) query.set('view', state.view);
   if (SECTIONS.includes(state.section) && state.section !== DEFAULT_SECTION) query.set('section', state.section);
   return query.toString();
 }
@@ -167,125 +158,74 @@ export function notCountedLine(t) {
 
 const num = v => Number(v) || 0;
 
-// A totals (or daily) row split by mode: the search share is counted in its own columns, the plain share is the
-// rest (rows from before web search days were all plain). Counts only.
-export function modeCounts(t) {
-  const s = {
-    categoryChecks: num(t.searchCategoryChecks), named: num(t.searchNamed),
-    brandChecks: num(t.searchBrandChecks), recognised: num(t.searchRecognised),
-  };
-  s.failed = Math.min(num(t.searchFailed), num(t.failed));
-  s.skipped = Math.min(num(t.searchSkipped), num(t.skipped));
-  return {
-    search: s,
-    plain: {
-      categoryChecks: Math.max(0, num(t.categoryChecks) - s.categoryChecks), named: Math.max(0, num(t.named) - s.named),
-      brandChecks: Math.max(0, num(t.brandChecks) - s.brandChecks), recognised: Math.max(0, num(t.recognised) - s.recognised),
-      failed: num(t.failed) - s.failed, skipped: num(t.skipped) - s.skipped,
-    },
-    cited: num(t.cited),
-    searchAnswers: s.categoryChecks + s.brandChecks,
-  };
-}
-
-// The checks of each kind that were not counted (failed or skipped), each kind on its own line; [] when none.
-export function notCountedLines(t) {
-  const m = modeCounts(t);
-  return [[SEARCH_LABEL, m.search], [PLAIN_LABEL, m.plain]]
-    .map(([label, x]) => {
-      const missed = notCountedLine(x);
-      return missed ? `${missed.replace(/^Not counted: /, `Not counted, ${label.toLowerCase()}: `)}` : '';
-    })
-    .filter(Boolean);
-}
+// The overview's totals rows are web search counts (Phase 12A-2): categoryChecks, named, brandChecks, recognised,
+// cited, failed, skipped. How many search answers a row holds: its category and brand checks.
+const searchAnswers = t => num(t.categoryChecks) + num(t.brandChecks);
+const citedLineOf = (cited, answers) => (answers
+  ? `Your site cited as a source in ${cited} of ${answers} search ${answers === 1 ? 'answer' : 'answers'}`
+  : 'Your site cited as a source: no search answers in this period');
 
 const ofChecks = (n, m, verb) => (m ? `${verb} in ${n} of ${m} ${m === 1 ? 'check' : 'checks'}` : 'no checks in this period');
 
-// An engine card's lines: for each kind of question, one line with live web search and one from built-in
-// knowledge; then how many search answers listed the customer's own site among their sources; then the checks of
-// each kind that were not counted. { groups: [{ heading, lines: [text] }], cited: text, notCounted: [text] }.
+// An engine card's lines: one per kind of question, then how many search answers listed the customer's own site
+// among their sources, then the checks that were not counted.
+// { groups: [{ heading, lines: [text] }], cited: text, notCounted: [text] }.
 export function cardLines(t) {
-  const m = modeCounts(t);
+  const missed = notCountedLine(t);
   return {
     groups: [
-      { heading: 'Questions about your field', lines: [
-        `${SEARCH_LABEL}: ${ofChecks(m.search.named, m.search.categoryChecks, 'named')}`,
-        `${PLAIN_LABEL}: ${ofChecks(m.plain.named, m.plain.categoryChecks, 'named')}`,
-      ] },
-      { heading: 'Questions about your brand', lines: [
-        `${SEARCH_LABEL}: ${ofChecks(m.search.recognised, m.search.brandChecks, 'recognised')}`,
-        `${PLAIN_LABEL}: ${ofChecks(m.plain.recognised, m.plain.brandChecks, 'recognised')}`,
-      ] },
+      { heading: 'Questions about your field', lines: [ofChecks(num(t.named), num(t.categoryChecks), 'Named')] },
+      { heading: 'Questions about your brand', lines: [ofChecks(num(t.recognised), num(t.brandChecks), 'Recognised')] },
     ],
-    cited: m.searchAnswers
-      ? `Your site cited as a source in ${m.cited} of ${m.searchAnswers} search ${m.searchAnswers === 1 ? 'answer' : 'answers'}`
-      : 'Your site cited as a source: no search answers in this period',
-    notCounted: notCountedLines(t),
+    cited: citedLineOf(num(t.cited), searchAnswers(t)),
+    notCounted: missed ? [missed] : [],
   };
 }
 
-// An engine card, one block per kind of result (Phase 10C): live web search first, then built-in knowledge, never
-// added together. Each block has a row per kind of question (its label and "Named in N of M checks") and its own
-// "Not counted" line; then the cited line for the card. Counts only.
-// { blocks: [{ mode, label, rows: [{ label, value }], notCounted }], cited }.
+// An engine card: a row per kind of question (its label and "Named in N of M checks"), its "Not counted" line and
+// the cited line. Counts only. { rows: [{ label, value }], notCounted, cited }.
 export function cardSummary(t) {
-  const m = modeCounts(t);
-  const lines = cardLines(t);
   const value = (n, total, verb) => (total ? `${verb} in ${n} of ${total} ${total === 1 ? 'check' : 'checks'}` : 'No checks in this period');
-  const block = (mode, label, x) => ({
-    mode, label,
+  return {
     rows: [
-      { label: 'Questions about your field', value: value(x.named, x.categoryChecks, 'Named') },
-      { label: 'Questions about your brand', value: value(x.recognised, x.brandChecks, 'Recognised') },
+      { label: 'Questions about your field', value: value(num(t.named), num(t.categoryChecks), 'Named') },
+      { label: 'Questions about your brand', value: value(num(t.recognised), num(t.brandChecks), 'Recognised') },
     ],
-    notCounted: notCountedLine(x),
-  });
-  return { blocks: [block('search', SEARCH_LABEL, m.search), block('plain', PLAIN_LABEL, m.plain)], cited: lines.cited };
+    notCounted: notCountedLine(t),
+    cited: citedLineOf(num(t.cited), searchAnswers(t)),
+  };
 }
 
-// The overview's first row (Phase 11B step 6): one figure for each kind of question and each kind of answer,
-// summed over the plan's assistants, live web search and built-in knowledge always apart; then how many search
-// answers cited the customer's site. [{ id, title, mode, value, of, note, notCounted }]. Counts only.
-export function kpiCards(totals, searchDays) {
-  const z = () => ({ categoryChecks: 0, named: 0, brandChecks: 0, recognised: 0, failed: 0, skipped: 0 });
-  const sum = { search: z(), plain: z() };
-  let cited = 0;
-  let searchAnswers = 0;
-  for (const t of totals || []) {
-    const m = modeCounts(t);
-    for (const kind of ['search', 'plain']) for (const k of Object.keys(sum[kind])) sum[kind][k] += m[kind][k];
-    cited += m.cited;
-    searchAnswers += m.searchAnswers;
-  }
+// The overview's first row (Phase 11B step 6): one figure for each kind of question, summed over the plan's
+// assistants, then how many search answers cited the customer's site. [{ id, title, value, of, note, notCounted }].
+// Counts only.
+export function kpiCards(totals) {
+  const sum = { categoryChecks: 0, named: 0, brandChecks: 0, recognised: 0, failed: 0, skipped: 0, cited: 0 };
+  for (const t of totals || []) for (const k of Object.keys(sum)) sum[k] += num(t[k]);
+  const answers = sum.categoryChecks + sum.brandChecks;
   const of = (n, unit) => (n ? `of ${n} ${n === 1 ? unit : `${unit}s`}` : `no ${unit}s in this period`);
-  const card = (id, title, kind, n, m, note) => ({
-    id, title, mode: kind === 'search' ? SEARCH_LABEL : PLAIN_LABEL, value: String(n), of: of(m, 'check'), note, notCounted: notCountedLine(sum[kind]),
-  });
-  // With every day a search day (searchDays, the account's), the built-in cards hold earlier checks only.
-  const plainWhen = searchesEveryDay(searchDays) ? 'from earlier checks without web search' : 'on the other days';
   return [
-    card('named-search', 'Named', 'search', sum.search.named, sum.search.categoryChecks, 'Questions about your field, on live web search days.'),
-    card('named-plain', 'Named', 'plain', sum.plain.named, sum.plain.categoryChecks, `Questions about your field, ${plainWhen}.`),
-    card('recognised-search', 'Recognised', 'search', sum.search.recognised, sum.search.brandChecks, 'Questions about your brand, on live web search days.'),
-    card('recognised-plain', 'Recognised', 'plain', sum.plain.recognised, sum.plain.brandChecks, `Questions about your brand, ${plainWhen}.`),
-    { id: 'cited', title: 'Your site cited', mode: SEARCH_LABEL, value: String(cited), of: of(searchAnswers, 'search answer'),
+    { id: 'named', title: 'Named', value: String(sum.named), of: of(sum.categoryChecks, 'check'), note: 'Questions about your field.', notCounted: notCountedLine(sum) },
+    { id: 'recognised', title: 'Recognised', value: String(sum.recognised), of: of(sum.brandChecks, 'check'), note: 'Questions about your brand.', notCounted: notCountedLine(sum) },
+    { id: 'cited', title: 'Your site cited', value: String(sum.cited), of: of(answers, 'search answer'),
       note: 'Search answers that listed a page of your website as a source.', notCounted: '' },
   ];
 }
 
 // "Your site cited as a source" for one assistant, from its totals row: { value, of }. Counts only.
 export function citedFigure(t) {
-  const m = modeCounts(t || {});
-  return { value: String(m.cited), of: m.searchAnswers ? `of ${m.searchAnswers} search ${m.searchAnswers === 1 ? 'answer' : 'answers'}` : 'no search answers in this period' };
+  const x = t || {};
+  const answers = searchAnswers(x);
+  return { value: String(num(x.cited)), of: answers ? `of ${answers} search ${answers === 1 ? 'answer' : 'answers'}` : 'no search answers in this period' };
 }
 
-// One cell of the "cited, by question" table, from a prompts row's `search` part: on how many of the days with a
-// search answer that answer cited the customer's site. { text, tone }.
+// One cell of the "cited, by question" table, from a prompts row: on how many of the days with an answer that
+// answer cited the customer's site. { text, tone }.
 export function citedCell(row) {
-  const s = (row && row.search) || {};
-  const checked = num(s.checked);
+  const r = row || {};
+  const checked = num(r.checked);
   if (!checked) return { text: 'No web search answer', tone: 'none' };
-  const cited = Math.min(num(s.cited), checked);
+  const cited = Math.min(num(r.cited), checked);
   return { text: `Cited on ${cited} of ${checked} ${checked === 1 ? 'day' : 'days'}`, tone: cited ? 'positive' : 'negative' };
 }
 
@@ -317,34 +257,10 @@ export function questionGroups(prompts) {
   return { checked: list.filter(p => !isPaused(p)), paused: list.filter(isPaused) };
 }
 
-// True when every weekday is a live web search day (Growth, Pro and Enterprise from Phase 12A): there are no
-// "other days", and results from built-in knowledge are from earlier checks.
-export const searchesEveryDay = days => searchDaysText(days) === 'every day';
-
 // The page title: the brand's name once a brand is shown, otherwise "Your dashboard".
 export function pageTitle(data) {
   const brand = data && Array.isArray(data.brands) ? data.brands.find(b => b && b.id === data.brand) : null;
   return brand && typeof brand.name === 'string' && brand.name ? brand.name : 'Your dashboard';
-}
-
-// The configured search weekdays (getUTCDay numbers) as words: [1, 5] -> 'Mondays and Fridays'; all seven days ->
-// 'every day'; '' for none.
-export function searchDaysText(days) {
-  const valid = [...new Set((Array.isArray(days) ? days : []).filter(d => Number.isInteger(d) && d >= 0 && d <= 6))];
-  if (valid.length === 7) return 'every day';
-  return joinList(valid.map(d => `${WEEKDAYS[d]}s`));
-}
-
-// The line above the engine cards that says when each kind of check runs. An account that searches every day has
-// no plain days: the line says so, and that results from built-in knowledge are from earlier checks.
-export function searchDaysLine(days) {
-  const when = searchDaysText(days);
-  if (when === 'every day') {
-    return `${SEARCH_LABEL}: every day’s checks, when each assistant looks things up online. Results from earlier checks without web search stay under “${PLAIN_LABEL}”.`;
-  }
-  return when
-    ? `${SEARCH_LABEL}: the checks on ${when} (UTC), when each assistant looks things up online. ${PLAIN_LABEL}: the checks on the other days.`
-    : `${PLAIN_LABEL}: no live web search checks are scheduled at the moment.`;
 }
 
 // "Named in 12 of 30 checks" / "Recognised in 4 of 5 checks", from a totals row.
@@ -388,47 +304,20 @@ export function cellText(row, kind) {
   };
 }
 
-// One cell for the table's view, 'search' or 'plain' (anything else reads as 'search'): only that kind's share of the
-// row, its answers, failures and skips, never the two kinds together. Adds `day`, the day the cell opens (that
-// kind's latest answer), and `cited`, for the search view: on how many days the answer listed the customer's own
-// site as a source ('' when none). With no check of that kind at all: "No web search answer" or "No built-in answer".
-export function viewCell(row, kind, view) {
-  const v = view === 'plain' ? 'plain' : 'search';
-  const part = (row && row[v]) || {};
-  const c = cellText({ checked: num(part.checked), positive: num(part.positive), failed: num(part.failed), skipped: num(part.skipped), latest: part.latest || null }, kind);
-  if (c.result === 'No data') {
-    return { result: v === 'search' ? 'No web search answer' : 'No built-in answer', days: 'in this period', tone: 'none', open: false, day: null, cited: '' };
-  }
-  const cited = v === 'search' && c.open && num(part.cited) ? `your site cited on ${num(part.cited) === 1 ? '1 day' : `${num(part.cited)} days`}` : '';
-  return { ...c, day: c.open ? part.latest.day : null, cited };
+// One cell of the results table: cellText's result and days, plus `day`, the day the cell opens (the latest
+// answer), and `cited`: on how many days the answer listed the customer's own site as a source ('' when none).
+// With no check at all in the period: "No web search answer".
+export function resultCell(row, kind) {
+  const r = row || {};
+  const c = cellText({ checked: num(r.checked), positive: num(r.positive), failed: num(r.failed), skipped: num(r.skipped), latest: r.latest || null }, kind);
+  if (c.result === 'No data') return { result: 'No web search answer', days: 'in this period', tone: 'none', open: false, day: null, cited: '' };
+  const cited = c.open && num(r.cited) ? `your site cited on ${num(r.cited) === 1 ? '1 day' : `${num(r.cited)} days`}` : '';
+  return { ...c, day: c.open ? r.latest.day : null, cited };
 }
 
-// The note above the table for the chosen view. `searchDays`: the account's; with every day a search day the
-// built-in view holds earlier checks only.
-export function viewNote(view, searchDays) {
-  if (view === 'plain' && searchesEveryDay(searchDays)) return `${PLAIN_LABEL}: the answers from earlier checks without web search, when each assistant answered without looking anything up. Every check now uses live web search, so no new answers of this kind are added.`;
-  if (view === 'plain') return `${PLAIN_LABEL}: the answers from the other days, when each assistant answered without looking anything up. These change slowly, mainly when a new model version is released.`;
-  return `${SEARCH_LABEL}: the answers from the days each assistant looked things up online. Closest to what the apps show people today, and where changes to your website can show up.`;
-}
-
-// The chart table's label for a row's kind of check.
-export const kindOfCheck = kind => (kind === 'search' ? SEARCH_LABEL : kind === 'plain' ? PLAIN_LABEL : 'No checks');
-
-// The other names, one list per kind of answer: [{ mode, heading, empty, items }], live web search first. An
-// answer from an older API (a flat list) is shown as nothing rather than as one kind.
-export function namesLists(otherNames) {
-  const list = mode => (otherNames && Array.isArray(otherNames[mode]) ? otherNames[mode] : []);
-  return [
-    { mode: 'search', heading: SEARCH_LABEL, empty: 'No other names were given in answers with live web search in this period.', items: list('search') },
-    { mode: 'plain', heading: PLAIN_LABEL, empty: 'No other names were given in answers from built-in knowledge in this period.', items: list('plain') },
-  ];
-}
-
-// How one answer was made: its mode as the label customers see. Rows from before web search days have no mode
-// and were all answered from built-in knowledge. '' when there is no check.
-export function answerMode(answer) {
-  if (!answer || answer.status === null || answer.status === undefined) return '';
-  return answer.mode === 'search' ? SEARCH_LABEL : PLAIN_LABEL;
+// The other names: one list (Phase 12A-2), with its empty state. { items, empty }.
+export function namesList(otherNames) {
+  return { items: Array.isArray(otherNames) ? otherNames : [], empty: 'No other names were given in this period.' };
 }
 
 const bareDomain = d => String(d ?? '').trim().toLowerCase().replace(/\.$/, '').replace(/^www\./, '');
@@ -454,7 +343,7 @@ export function sourceItems(citations, brandDomain) {
 
 // The result line for one engine's answer on one day.
 export function answerResult(answer, kind) {
-  if (!answer || answer.status === null || answer.status === undefined) return 'No check was recorded for this AI assistant on this day.';
+  if (!answer || answer.status === null || answer.status === undefined) return 'No check with live web search was recorded for this AI assistant on this day.';
   if (answer.status === 'failed') return 'The check failed on this day, so there is no answer.';
   if (answer.status === 'skipped') return 'This AI assistant was not checked on this day.';
   if (kind === 'brand') return answer.recognised ? 'Recognised' : 'Not recognised';
@@ -523,7 +412,7 @@ export function periodLine(window) {
 }
 
 export function namesNote(namesWindow, count) {
-  let text = `The names the assistants gave in their answers from ${formatDay(namesWindow.from)} to ${formatDay(namesWindow.to)}, with how many answers gave each, for each kind of answer apart. The assistants chose these names; Legible does not.`;
+  let text = `The names the assistants gave in their answers from ${formatDay(namesWindow.from)} to ${formatDay(namesWindow.to)}, with how many answers gave each. The assistants chose these names; Legible does not.`;
   if (namesWindow.clipped) text += ' Only the latest 31 days of the period you chose are counted here.';
   if (!count) text += ' No other names were given in this period.';
   return text;
@@ -556,7 +445,7 @@ export const brandOptionText = b => truncate(b.domain ? `${b.name} (${b.domain})
 export function isOverview(d) {
   return !!d && typeof d === 'object' && !!d.account && typeof d.account.email === 'string' && Array.isArray(d.engines)
     && Array.isArray(d.brands) && Array.isArray(d.daily) && Array.isArray(d.totals)
-    && !!d.otherNames && Array.isArray(d.otherNames.search) && Array.isArray(d.otherNames.plain)
+    && Array.isArray(d.otherNames)
     && !!d.window && !!d.namesWindow && !!d.limits;
 }
 
@@ -634,7 +523,6 @@ export function initDashboard(root) {
   let drillByUser = false;
   let shown = null; // the overview answer on screen, with its outcome and dates: { data, outcome, from, to }
   let grid = { key: null, data: null, loading: false }; // the prompts answer for the brand and dates on screen
-  let shownGrid = null; // { overview, data } of the table on screen, so the view toggle redraws it without a request
   let reportsAsked = false;
   let me = null; // GET /api/auth/me's answer
   let ownerView = false; // the owner's "View as customer" session (GET /api/auth/me ownerView, Phase 10D)
@@ -707,15 +595,12 @@ export function initDashboard(root) {
   window.addEventListener('popstate', () => {
     const next = readState();
     const reload = next.brand !== state.brand || next.range !== state.range;
-    const redraw = next.view !== state.view;
     state.brand = next.brand;
     state.range = next.range;
-    state.view = next.view;
     state.section = next.section;
     rangeSelect.value = state.range;
     show(true);
     if (reload) load();
-    else if (redraw && shownGrid) guardedGrid(() => renderGrid(parts.grid, shownGrid.overview, shownGrid.data));
   });
   $('[data-app-drill-close]').addEventListener('click', () => closeDrill(true));
   // Escape (the dialog's cancel) is the person closing it too; a click on the backdrop (outside the sheet) as well.
@@ -881,7 +766,6 @@ export function initDashboard(root) {
     for (const sec of Object.values(parts)) section(sec, 'Loading…', false, 'loading');
     gridGate.cancel();
     grid = { key: null, data: null, loading: false };
-    shownGrid = null;
     const { from, to } = rangeDates(state.range, todayUtc(Date.now()));
     let res;
     try {
@@ -993,13 +877,12 @@ export function initDashboard(root) {
   const isEmpty = data => !data.daily.length && data.totals.every(t => !t.categoryChecks && !t.brandChecks && !t.failed && !t.skipped);
   const EMPTY_PERIOD = 'No checks in this period yet. Results appear after the first daily checks have run; try a longer period if you expected some.';
 
-  // A figure card: a title, the kind of answer as a label, the value with its "of M" beside it, a supporting line
-  // and, when some checks were not counted, a line saying so. Counts only.
+  // A figure card: a title, the value with its "of M" beside it, a supporting line and, when some checks were not
+  // counted, a line saying so. Counts only.
   function figureCard(k, cls = 'kpi') {
     const card = make('article', cls);
     const head = make('div', 'kpi__head');
     head.appendChild(make('h3', 'kpi__title', k.title));
-    head.appendChild(make('p', `kpi__mode kpi__mode--${k.mode === SEARCH_LABEL ? 'search' : 'plain'}`, k.mode));
     card.appendChild(head);
     const value = make('p', 'kpi__value');
     value.appendChild(make('span', 'kpi__num', k.value));
@@ -1018,28 +901,25 @@ export function initDashboard(root) {
     }
     section(sec, readOnlyNote(data), true);
     const totals = inPlanOrder(data.totals, data.engines);
-    $('[data-app-kpis]').replaceChildren(...kpiCards(totals, data.searchDays).map(k => figureCard(k)));
+    $('[data-app-kpis]').replaceChildren(...kpiCards(totals).map(k => figureCard(k)));
 
-    $('[data-app-search-days]').textContent = searchDaysLine(data.searchDays);
+    $('[data-app-search-days]').textContent = SCHEDULE_LINE;
     $('[data-app-cards]').replaceChildren(...data.engines.map(engine => {
       const card = make('article', 'dash__card');
       card.appendChild(make('h3', 'dash__card-title', engineLabel(engine)));
       const t = totals.find(r => r.engine === engine.id) || { categoryChecks: 0, named: 0, brandChecks: 0, recognised: 0, failed: 0, skipped: 0 };
       const summary = cardSummary(t);
-      for (const block of summary.blocks) {
-        const box = make('div', `dash__card-mode dash__card-mode--${block.mode}`);
-        box.appendChild(make('p', `kpi__mode kpi__mode--${block.mode}`, block.label));
-        const list = make('dl', 'dash__card-stats');
-        for (const row of block.rows) {
-          const item = make('div', 'dash__card-stat');
-          item.appendChild(make('dt', '', row.label));
-          item.appendChild(make('dd', '', row.value));
-          list.appendChild(item);
-        }
-        box.appendChild(list);
-        if (block.notCounted) box.appendChild(make('p', 'dash__card-missed', block.notCounted));
-        card.appendChild(box);
+      const box = make('div', 'dash__card-mode');
+      const list = make('dl', 'dash__card-stats');
+      for (const row of summary.rows) {
+        const item = make('div', 'dash__card-stat');
+        item.appendChild(make('dt', '', row.label));
+        item.appendChild(make('dd', '', row.value));
+        list.appendChild(item);
       }
+      box.appendChild(list);
+      if (summary.notCounted) box.appendChild(make('p', 'dash__card-missed', summary.notCounted));
+      card.appendChild(box);
       // The team's review of how this assistant describes the brand, beside the Recognised result.
       const review = data.notes && Array.isArray(data.notes.descriptions) ? data.notes.descriptions.find(d => d.engine === engine.id) : null;
       if (review) {
@@ -1071,14 +951,13 @@ export function initDashboard(root) {
     for (const b of buttons.slice(1)) b.setAttribute('aria-pressed', 'false');
     drawChart(data, []);
 
-    // Beside the chart: the three names given most often, for each kind of answer apart.
-    $('[data-app-names-short]').replaceChildren(...namesLists(data.otherNames).map(l => namesBox(l, 3)));
+    // Beside the chart: the three names given most often.
+    $('[data-app-names-short]').replaceChildren(namesBox(namesList(data.otherNames), 3));
   }
 
-  // One kind of answer's other names: a heading, then the list (the first `max`), or its empty state.
+  // The other names: the list (the first `max`), or its empty state.
   function namesBox(l, max = Infinity) {
     const box = make('div', 'dash__names-kind');
-    box.appendChild(make('h3', 'dash__names-heading', l.heading));
     if (!l.items.length) {
       box.appendChild(make('p', 'dash__empty dash__empty--small', l.empty));
       return box;
@@ -1107,7 +986,7 @@ export function initDashboard(root) {
     $('[data-app-cited-engines]').replaceChildren(...data.engines.map(engine => {
       const t = totals.find(r => r.engine === engine.id);
       const f = citedFigure(t);
-      return figureCard({ title: engineLabel(engine), mode: SEARCH_LABEL, value: f.value, of: f.of, note: '', notCounted: '' }, 'kpi kpi--compact');
+      return figureCard({ title: engineLabel(engine), value: f.value, of: f.of, note: '', notCounted: '' }, 'kpi kpi--compact');
     }));
     const citedState = $('[data-app-cited-state]');
     citedState.classList.toggle('dash__state--error', false);
@@ -1152,7 +1031,7 @@ export function initDashboard(root) {
     $('[data-app-cited-table]').hidden = false;
   }
 
-  // Competitors and other names: the competitors listed for the brand on screen, then the two other-names lists.
+  // Competitors and other names: the competitors listed for the brand on screen, then the other names.
   function renderCompetitors(data) {
     const sec = parts.competitors;
     section(sec, readOnlyNote(data), true);
@@ -1166,9 +1045,9 @@ export function initDashboard(root) {
     } else {
       tracked.replaceChildren(make('p', 'dash__empty dash__empty--small', 'No competitors listed for this brand.'));
     }
-    const lists = namesLists(data.otherNames);
-    $('[data-app-names-note]').textContent = namesNote(data.namesWindow, lists.reduce((n, l) => n + l.items.length, 0));
-    $('[data-app-names]').replaceChildren(...lists.map(l => namesBox(l)));
+    const names = namesList(data.otherNames);
+    $('[data-app-names-note]').textContent = namesNote(data.namesWindow, names.items.length);
+    $('[data-app-names]').replaceChildren(namesBox(names));
   }
 
   // The team's site readability findings and prioritised recommendations for the brand's latest month with
@@ -1196,17 +1075,22 @@ export function initDashboard(root) {
 
   function drawChart(data, ids) {
     const points = chartPoints(data.daily, data.window, ids);
-    const searched = searchDayList(data.daily, data.window, ids);
     const kindRows = chartKindRows(data.daily, data.window, ids);
     const shownEngines = data.engines.filter(e => !ids.length || ids.includes(e.id)).map(e => engineLabel(e));
-    $('[data-app-chart]').replaceChildren(historyChart(points, shownEngines, searched, chartKindTotals(kindRows)));
-    // The table: one row per day and kind of check, so no row adds the two kinds together.
+    $('[data-app-chart]').replaceChildren(historyChart(points, shownEngines, chartKindTotals(kindRows)));
+    // The table: one row per day; a day with no checks (a day before the switch with only checks without web search
+    // included) says so.
     $('[data-app-chart-rows]').replaceChildren(...kindRows.map(r => {
       const tr = make('tr');
       const th = make('th', '', formatDay(r.day));
       th.scope = 'row';
       tr.appendChild(th);
-      tr.appendChild(make('td', '', kindOfCheck(r.kind)));
+      if (!r.kind) {
+        const td = make('td', '', 'No checks');
+        td.colSpan = 3;
+        tr.appendChild(td);
+        return tr;
+      }
       for (const v of [r.named, r.notNamed, r.checks]) tr.appendChild(make('td', 'dash__num', String(v)));
       return tr;
     }));
@@ -1258,11 +1142,8 @@ export function initDashboard(root) {
   }
 
   function renderGrid(sec, overview, data) {
-    shownGrid = { overview, data };
     section(sec, readOnlyNote(overview), true);
     $('[data-app-grid-window]').textContent = gridWindowNote(data.window);
-    renderViewToggle();
-    $('[data-app-grid-view-note]').textContent = viewNote(state.view, overview.searchDays);
     const ownBrand = overview.brands.find(b => b.id === overview.brand);
     const brandDomain = ownBrand ? ownBrand.domain : '';
 
@@ -1290,7 +1171,7 @@ export function initDashboard(root) {
       rowHeads[prompt.id] = th;
       for (const engine of data.engines) {
         const row = cells[`${prompt.id}:${engine.id}`];
-        const c = viewCell(row, prompt.kind, state.view);
+        const c = resultCell(row, prompt.kind);
         const td = make('td', `dash__cell--${c.tone}`);
         if (!c.open || !c.day) {
           td.appendChild(make('span', 'dash__cell-result', c.result));
@@ -1298,7 +1179,7 @@ export function initDashboard(root) {
         } else {
           const b = make('button', 'dash__cell-button');
           b.type = 'button';
-          b.appendChild(make('span', 'visually-hidden', `${engineLabel(engine)}, ${VIEW_LABELS[state.view].toLowerCase()}, latest result: `));
+          b.appendChild(make('span', 'visually-hidden', `${engineLabel(engine)}, latest result: `));
           b.appendChild(make('span', 'dash__cell-result', c.result));
           b.appendChild(make('span', 'dash__cell-days', c.days));
           if (c.cited) b.appendChild(make('span', 'dash__cell-days dash__cell-cited', c.cited));
@@ -1339,33 +1220,6 @@ export function initDashboard(root) {
       rows.push(tr, ...removed.map(rowFor));
     }
     return rows;
-  }
-
-  // The table's view toggle, a segmented control of pressed-state buttons, the chosen one kept in the address as
-  // `view`. A change redraws the table on screen from the data already loaded.
-  function renderViewToggle() {
-    const box = $('[data-app-view]');
-    const legend = box.querySelector('legend');
-    const buttons = VIEWS.map(view => {
-      const b = make('button', 'segmented__button', VIEW_LABELS[view]);
-      b.type = 'button';
-      b.setAttribute('aria-pressed', view === state.view ? 'true' : 'false');
-      b.addEventListener('click', () => {
-        if (state.view === view) return;
-        state.view = view;
-        writeState(state);
-        closeDrill(false);
-        const shownTable = shownGrid;
-        if (!shownTable) return;
-        guardedGrid(() => {
-          renderGrid(parts.grid, shownTable.overview, shownTable.data);
-          const pressed = $('[data-app-view]').querySelector('[aria-pressed="true"]');
-          if (pressed) pressed.focus();
-        });
-      });
-      return b;
-    });
-    box.replaceChildren(legend, ...buttons);
   }
 
   // One day's answers in a side sheet (a modal <dialog>: focus stays inside it while open, Escape closes it).
@@ -1422,8 +1276,6 @@ export function initDashboard(root) {
       const item = make('article', 'dash__answer');
       const head = make('div', 'dash__answer-head');
       head.appendChild(make('h3', 'dash__answer-title', engineLabel(engine)));
-      const mode = answerMode(a);
-      if (mode) head.appendChild(make('p', `kpi__mode kpi__mode--${a.mode === 'search' ? 'search' : 'plain'}`, mode));
       item.appendChild(head);
       const result = answerResult(a, kind);
       const tone = a && a.status === 'ok' ? ((kind === 'brand' ? a.recognised : a.named) ? 'positive' : 'negative') : 'none';
@@ -1438,8 +1290,8 @@ export function initDashboard(root) {
       } else if (a && a.status === 'ok') {
         item.appendChild(make('p', 'dash__note', 'No answer text was stored for this check.'));
       }
-      // The sources a search answer listed, as text only (domain and title), the customer's own site marked.
-      if (a && a.mode === 'search' && a.status === 'ok') {
+      // The sources the answer listed, as text only (domain and title), the customer's own site marked.
+      if (a && a.status === 'ok') {
         const sources = sourceItems(a.citations, brandDomain);
         item.appendChild(make('p', 'dash__note', sources.length ? 'Sources this answer listed (shown as text, not links):' : 'This answer listed no sources.'));
         if (sources.length) {

@@ -1,7 +1,7 @@
 // The monthly summary: one report per brand and month, built once from the month's stored checks (when its draft
 // is made) and rendered with the team's notes as they are when it is previewed or sent. Nothing here calls a
 // model. This module imports nothing from pipeline.js or retention.js (pipeline.js imports it).
-import { canRun, enginesFor, RUN_STATUSES, searchDaysFor } from './plans.js';
+import { canRun, enginesFor, RUN_STATUSES } from './plans.js';
 import { engineById } from './engines/index.js';
 import { escapeHtml } from './report.js';
 import { sendEmail } from './resend.js';
@@ -85,7 +85,9 @@ export function skipReason(env, context) {
 const NOTES_SQL = 'SELECT kind, position, engine, status, text FROM team_notes WHERE brand_id = ? AND month = ? ORDER BY kind, position';
 
 // One batch: per-engine counts and the days with an answer (daily_rollups), per prompt and engine counts
-// (GROUP BY over checks; the search share and the own-site citations beside the all-mode counts), the brand's prompts, the most frequent other names, and the team's notes.
+// (GROUP BY over checks, with the own-site citations), the brand's prompts, the most frequent other names, and the
+// team's notes. Web search only (Phase 12A-2): every count is of web search answers (the rollups' search_* counters,
+// checks with mode = 'search'); plain rows from before the switch are never read, so a month with none is no_checks.
 export async function queryReport(env, context, month) {
   const db = env.DB;
   const engines = enginesFor(env, context);
@@ -93,33 +95,23 @@ export async function queryReport(env, context, month) {
   const { from, to } = monthRange(month);
   const b = context.brand_id;
   const [rollups, days, cells, prompts, names, notes] = await db.batch([
-    db.prepare(`SELECT engine, SUM(category_checks) AS category_checks, SUM(named) AS named, SUM(brand_checks) AS brand_checks,
-        SUM(recognised) AS recognised, SUM(failed) AS failed, SUM(skipped) AS skipped,
-        SUM(search_category_checks) AS search_category_checks, SUM(search_named) AS search_named,
-        SUM(search_brand_checks) AS search_brand_checks, SUM(search_recognised) AS search_recognised, SUM(cited) AS cited,
-        SUM(search_failed) AS search_failed, SUM(search_skipped) AS search_skipped FROM daily_rollups
+    db.prepare(`SELECT engine, SUM(search_category_checks) AS category_checks, SUM(search_named) AS named,
+        SUM(search_brand_checks) AS brand_checks, SUM(search_recognised) AS recognised, SUM(cited) AS cited,
+        SUM(search_failed) AS failed, SUM(search_skipped) AS skipped FROM daily_rollups
       WHERE brand_id = ? AND engine IN (${inE}) AND day >= ? AND day <= ? GROUP BY engine`).bind(b, ...engines, from, to),
-    // The days with an answer, and of those the days with a live web search answer and with a built-in one.
-    db.prepare(`SELECT MIN(day) AS first, MAX(day) AS last, COUNT(DISTINCT day) AS days,
-        COUNT(DISTINCT CASE WHEN search_category_checks + search_brand_checks > 0 THEN day END) AS search_days,
-        COUNT(DISTINCT CASE WHEN category_checks + brand_checks - search_category_checks - search_brand_checks > 0 THEN day END) AS plain_days FROM daily_rollups
-      WHERE brand_id = ? AND engine IN (${inE}) AND day >= ? AND day <= ? AND category_checks + brand_checks > 0`).bind(b, ...engines, from, to),
+    // The days with a web search answer.
+    db.prepare(`SELECT MIN(day) AS first, MAX(day) AS last, COUNT(DISTINCT day) AS days FROM daily_rollups
+      WHERE brand_id = ? AND engine IN (${inE}) AND day >= ? AND day <= ? AND search_category_checks + search_brand_checks > 0`).bind(b, ...engines, from, to),
     db.prepare(`SELECT prompt_id, engine, SUM(status = 'ok') AS checked, SUM(status = 'ok' AND COALESCE(named, recognised, 0) = 1) AS positive,
-        SUM(status = 'ok' AND mode = 'search') AS search_checked,
-        SUM(status = 'ok' AND mode = 'search' AND COALESCE(named, recognised, 0) = 1) AS search_positive,
-        SUM(status = 'ok' AND mode = 'search' AND cited = 1) AS search_cited
-      FROM checks WHERE brand_id = ? AND account_id = ? AND run_date >= ? AND run_date <= ? AND engine IN (${inE})
+        SUM(status = 'ok' AND cited = 1) AS cited
+      FROM checks WHERE brand_id = ? AND account_id = ? AND run_date >= ? AND run_date <= ? AND engine IN (${inE}) AND mode = 'search'
       GROUP BY prompt_id, engine`).bind(b, context.account_id, from, to, ...engines),
     db.prepare('SELECT id, kind, text FROM prompts WHERE brand_id = ? ORDER BY id').bind(b),
-    // The most frequent other names of each kind of answer apart, the top TOP_NAMES of each, ranked in one query. A
-    // mention takes its mode from its check; a check with no mode (before migrations/0008) counts as plain.
-    db.prepare(`SELECT mode, name, n, tracked FROM (
-        SELECT CASE WHEN c.mode = 'search' THEN 'search' ELSE 'plain' END AS mode, m.name AS name, COUNT(*) AS n, MAX(m.tracked) AS tracked,
-          ROW_NUMBER() OVER (PARTITION BY CASE WHEN c.mode = 'search' THEN 'search' ELSE 'plain' END ORDER BY COUNT(*) DESC, m.name) AS rank
+    // The most frequent other names in web search answers, the top TOP_NAMES, ranked in SQL.
+    db.prepare(`SELECT m.name AS name, COUNT(*) AS n, MAX(m.tracked) AS tracked
         FROM mentions m JOIN checks c ON c.id = m.check_id
-        WHERE m.brand_id = ? AND m.run_date >= ? AND m.run_date <= ? AND c.engine IN (${inE})
-        GROUP BY 1, m.name)
-      WHERE rank <= ${TOP_NAMES} ORDER BY mode, rank`).bind(b, from, to, ...engines),
+        WHERE m.brand_id = ? AND m.run_date >= ? AND m.run_date <= ? AND c.engine IN (${inE}) AND c.mode = 'search'
+        GROUP BY m.name ORDER BY n DESC, m.name LIMIT ${TOP_NAMES}`).bind(b, from, to, ...engines),
     db.prepare(NOTES_SQL).bind(b, month),
   ]);
   return {
@@ -147,27 +139,21 @@ export function cellResult(kind, checked, positive) {
 
 // The snapshot from its query results. Pure. Returns null when the month has no answered check.
 // input: { context, engines: [id], month, rollups, days, cells, prompts, names } (as queryReport returns).
-// It is what data_json stores: { month, monthLabel, brand, period, engines, totals, rows, otherNames }.
-// Web search days (Phase 7b): each total also has searchCategoryChecks, searchNamed, searchBrandChecks,
-// searchRecognised, cited, searchFailed and searchSkipped, each cell has search { checked, positive, cited }, the
-// period has searchDays and plainDays, and otherNames is { search: [...], plain: [...] }, each kind's top names. The built-in knowledge share is
-// the rest (rows from before 0008 have no mode and were plain). A snapshot stored before this has none of these
-// fields and renders as it did (hasModes).
+// It is what data_json stores: { month, monthLabel, brand, period, engines, totals, rows, otherNames, searchOnly }.
+// Web search only (Phase 12A-2): every count is of web search answers; each total has cited beside its counts, each
+// cell has cited, otherNames is one list, and searchOnly is true. Snapshots stored before keep their own shape and
+// render as they did: Phase 7b's two kinds (hasModes), or the earliest flat one.
 export function assembleReport(input) {
   const { context, month } = input;
   const days = input.days;
   if (!days || !days.days) return null;
   const engines = input.engines.map(id => engineById(id)).filter(Boolean).map(e => ({ id: e.id, label: e.label }));
-  const zero = { category_checks: 0, named: 0, brand_checks: 0, recognised: 0, failed: 0, skipped: 0 };
   const totals = engines.map(e => {
-    const r = input.rollups.find(x => x.engine === e.id) || zero;
+    const r = input.rollups.find(x => x.engine === e.id) || {};
     return {
       engine: e.id, label: e.label,
       categoryChecks: r.category_checks || 0, named: r.named || 0, brandChecks: r.brand_checks || 0,
-      recognised: r.recognised || 0, failed: r.failed || 0, skipped: r.skipped || 0,
-      searchCategoryChecks: r.search_category_checks || 0, searchNamed: r.search_named || 0,
-      searchBrandChecks: r.search_brand_checks || 0, searchRecognised: r.search_recognised || 0, cited: r.cited || 0,
-      searchFailed: r.search_failed || 0, searchSkipped: r.search_skipped || 0,
+      recognised: r.recognised || 0, cited: r.cited || 0, failed: r.failed || 0, skipped: r.skipped || 0,
     };
   });
   const cells = new Map(input.cells.map(c => [`${c.prompt_id}:${c.engine}`, c]));
@@ -178,22 +164,19 @@ export function assembleReport(input) {
       const c = cells.get(`${p.id}:${e.id}`);
       const checked = c ? c.checked || 0 : 0;
       const positive = c ? c.positive || 0 : 0;
-      const search = { checked: c ? c.search_checked || 0 : 0, positive: c ? c.search_positive || 0 : 0, cited: c ? c.search_cited || 0 : 0 };
-      return { engine: e.id, checked, positive, result: cellResult(p.kind, checked, positive), search };
+      return { engine: e.id, checked, positive, cited: c ? c.cited || 0 : 0, result: cellResult(p.kind, checked, positive) };
     }),
   }));
   return {
     month,
     monthLabel: monthLabel(month),
     brand: { id: context.brand_id, name: context.name, domain: context.domain },
-    period: { first: days.first, last: days.last, days: days.days, searchDays: days.search_days || 0, plainDays: days.plain_days || 0 },
+    period: { first: days.first, last: days.last, days: days.days },
     engines,
     totals,
     rows,
-    otherNames: {
-      search: input.names.filter(n => n.mode === 'search').map(n => ({ name: n.name, count: n.n, tracked: n.tracked === 1 })),
-      plain: input.names.filter(n => n.mode !== 'search').map(n => ({ name: n.name, count: n.n, tracked: n.tracked === 1 })),
-    },
+    otherNames: input.names.map(n => ({ name: n.name, count: n.n, tracked: n.tracked === 1 })),
+    searchOnly: true,
   };
 }
 
@@ -233,11 +216,15 @@ export async function buildReport(env, brandId, month, context) {
 // The customer's email, in the shared layout (worker/lib/email-layout.js): every value through escapeHtml, a
 // plain-text part that reads on its own. DRAFT wording for the owner to approve (O17). Counts only, no rates.
 // It reads only the snapshot's counts (checked, positive) and labels, so a snapshot stored before this layout
-// renders the same way. A snapshot with the web search fields (hasModes) shows two kinds of result, labelled as on
-// the dashboard: "With live web search" (the main result) and "From built-in knowledge"; one without them (a draft
-// built before web search days), or a month with no answered search check, renders exactly as before, with the
-// disclaimer of that time (showsModes).
+// renders the same way. A web-search-only snapshot (searchOnly, Phase 12A-2) shows one kind of result, with its
+// own-site citations and the one-sentence disclaimer (MONTHLY_DISCLAIMER_SEARCH). Snapshots stored before render
+// as they did: one with Phase 7b's fields (hasModes) shows its two kinds of result, labelled "With live web search"
+// and "From built-in knowledge"; one without them (a draft built before web search days), or a month with no
+// answered search check, renders exactly as before, with the disclaimer of that time (showsModes).
 
+// Web search only (Phase 12A-2, wording item 12A2-02): one sentence on how each assistant is asked.
+export const MONTHLY_DISCLAIMER_SEARCH = 'How these results are made: each assistant is asked through its API with live web search, so its answers reflect what it finds online and may differ from what its own app shows a person. “Named” and “recognised” are simple text checks on each answer. These are observations of what the assistants answered this month, not a guarantee of what they will answer.';
+// The disclaimer of the reports built with Phase 7b's two kinds of result, kept for their stored drafts.
 export const MONTHLY_DISCLAIMER = 'How these results are made: each assistant is asked through its API. On Mondays and Fridays (UTC) it is asked with live web search, so its answers reflect what it finds online; on the other days it answers from its built-in knowledge. Either way, its answers may differ from what its own app shows a person. “Named” and “recognised” are simple text checks on each answer. These are observations of what the assistants answered this month, not a guarantee of what they will answer.';
 // The disclaimer of the reports built before web search days, kept for their stored drafts.
 export const MONTHLY_DISCLAIMER_PLAIN = 'How these results are made: each AI assistant is asked through its API, without live web search, so its answers may differ from what the assistant’s own app shows. “Named” and “recognised” are simple text checks on each answer. These are observations of what the assistants answered this month, not a guarantee of what they will answer.';
@@ -261,7 +248,9 @@ export const monthlySubject = data => `Your Legible monthly summary: ${data.mont
 // At most this many dots in a row; above it the row is drawn to scale and says so.
 export const DOT_CAP = 20;
 
-// Whether a snapshot has the web search fields (built after web search days began).
+// Whether a snapshot is web search only (built from Phase 12A-2): one kind of result, every count a search answer.
+export const isSearchOnly = data => data.searchOnly === true;
+// Whether a snapshot has Phase 7b's web search fields (built after web search days began, before Phase 12A-2).
 export const hasModes = data => Array.isArray(data.totals) && data.totals.some(t => t && typeof t.searchCategoryChecks === 'number');
 // Whether the report shows the two kinds of result: the snapshot has the fields and the month has at least one
 // answered live web search check. A month with none (SEARCH_DAYS empty, or before web search days began) renders as
@@ -302,6 +291,12 @@ export const citedLine = m => (m.searchAnswers
 // The prompts and engines whose search answers cited the customer's own site this month, with counts, in table
 // order: [{ prompt, cells: [{ engine, label, cited, checked }] }]. Empty when there are none (or no web search data).
 export function citedRows(data) {
+  if (isSearchOnly(data)) {
+    return data.rows.map(row => ({
+      prompt: row.prompt,
+      cells: row.cells.map((c, k) => ({ engine: c.engine, label: data.engines[k].label, cited: c.cited || 0, checked: c.checked || 0 })).filter(c => c.cited > 0),
+    })).filter(r => r.cells.length);
+  }
   if (!showsModes(data)) return [];
   return data.rows.map(row => ({
     prompt: row.prompt,
@@ -331,7 +326,9 @@ export function summaryLines(data) {
     const brand = t.brandChecks
       ? `recognised it in ${t.recognised} of ${plural(t.brandChecks, 'check', 'checks')} of questions about the brand itself`
       : 'had no checks of questions about the brand itself';
-    lines.push(`${t.label} ${field}, and ${brand}.${notCounted(t)}`);
+    // A web-search-only snapshot adds how many of the assistant's answers cited the brand's own site.
+    const cited = isSearchOnly(data) ? ` ${citedLine({ searchAnswers: t.categoryChecks + t.brandChecks, cited: t.cited || 0 })}.` : '';
+    lines.push(`${t.label} ${field}, and ${brand}.${cited}${notCounted(t)}`);
   }
   return lines;
 }
@@ -394,38 +391,11 @@ export function cellMark(kind, checked, positive) {
 }
 const cellText = (kind, c) => {
   const m = cellMark(kind, c.checked, c.positive);
-  return `${m.mark} ${m.word}${m.days ? ` (${m.days})` : ''}${c.review ? `; Legible team review: ${c.review}` : ''}`;
+  const cited = c.cited ? `, your site cited on ${plural(c.cited, 'day', 'days')}` : '';
+  return `${m.mark} ${m.word}${m.days ? ` (${m.days})` : ''}${cited}${c.review ? `; Legible team review: ${c.review}` : ''}`;
 };
 export const LEGEND = '✓ on every day it was checked · ◐ on some days · ✗ on none of them · – no answer this month. Day counts are in brackets.';
 export const LEGEND_MODES = `✓ on every day it was checked · ◐ on some days · ✗ on none of them · – no answer this month. The large mark is the result ${SEARCH_LABEL.toLowerCase()} (Mondays and Fridays); the line beneath it is the result ${PLAIN_LABEL.toLowerCase()} (the other days).`;
-
-// The search days in words, from the account's own schedule (searchDaysFor: SEARCH_DAYS for Starter,
-// SEARCH_DAYS_GROWTH for Growth, SEARCH_DAYS_PRO for Pro and Enterprise): [1, 3, 5] is "Mondays, Wednesdays and
-// Fridays", all seven days are "every day". '' when the list is empty or not UTC weekday numbers.
-// MONTHLY_DISCLAIMER and LEGEND_MODES name SEARCH_DAYS_WORDS; onSearchDays swaps in the account's days, and leaves
-// the text as it is when there are none to name. With every day a search day there are no plain days, so the
-// sentences about "the other days" become ones saying that built-in results are from earlier checks (Phase 12A).
-const WEEKDAY_PLURALS = Object.freeze(['Sundays', 'Mondays', 'Tuesdays', 'Wednesdays', 'Thursdays', 'Fridays', 'Saturdays']);
-const SEARCH_DAYS_WORDS = 'Mondays and Fridays';
-export const EVERY_DAY_WORDS = 'every day';
-const EVERY_DAY_SWAPS = Object.freeze([
-  ['On Mondays and Fridays (UTC) it is asked with live web search, so its answers reflect what it finds online; on the other days it answers from its built-in knowledge.',
-    'Every day it is asked with live web search, so its answers reflect what it finds online; results from its built-in knowledge are from earlier checks without web search.'],
-  [`(Mondays and Fridays); the line beneath it is the result ${PLAIN_LABEL.toLowerCase()} (the other days).`,
-    `(every day); the line beneath it is the result ${PLAIN_LABEL.toLowerCase()} (earlier checks without web search).`],
-]);
-export function searchDaysWords(days) {
-  if (!Array.isArray(days) || !days.length || !days.every(d => Number.isInteger(d) && d >= 0 && d <= 6)) return '';
-  const unique = [...new Set(days)].sort((a, b) => a - b);
-  if (unique.length === 7) return EVERY_DAY_WORDS;
-  const names = unique.map(d => WEEKDAY_PLURALS[d]);
-  return names.length === 1 ? names[0] : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
-}
-export function onSearchDays(text, days) {
-  const words = searchDaysWords(days);
-  if (words === EVERY_DAY_WORDS) return EVERY_DAY_SWAPS.reduce((t, [from, to]) => t.replace(from, to), text);
-  return words ? text.replace(SEARCH_DAYS_WORDS, words) : text;
-}
 
 // A cell with web search data, as text: the search result first, then built-in knowledge.
 function modeCellText(kind, c) {
@@ -462,9 +432,7 @@ function modeCell(kind, c, last, label) {
 }
 const KIND_LABEL = { brand: 'About your brand', category: 'About your field' };
 
-// `searchDays`: the account's search weekdays (searchDaysFor), named in the key and the disclaimer; without it they
-// keep their default wording.
-export function renderMonthly(data, dashboard = dashboardUrl(), searchDays) {
+export function renderMonthly(data, dashboard = dashboardUrl()) {
   const b = data.brand.name;
   const S = 'font-family:' + FONT;
   const heading = `${b}${data.brand.domain ? ` (${data.brand.domain})` : ''}, ${data.monthLabel}`;
@@ -515,12 +483,16 @@ ${modeHalf(`Questions about ${b}`, 'Recognised', { n: m.search.recognised, m: m.
     const named = t.categoryChecks ? `Named in ${t.named} of ${plural(t.categoryChecks, 'check', 'checks')}` : 'No checks this month';
     const recognised = t.brandChecks ? `Recognised in ${t.recognised} of ${plural(t.brandChecks, 'check', 'checks')}` : 'No checks this month';
     const missed = notCounted(t).trim();
+    // A web-search-only snapshot: how many of the assistant's answers cited the brand's own site, under the halves.
+    const citedHtml = isSearchOnly(data)
+      ? `<p class="em-text em-line" style="margin:12px 0 0;padding-top:10px;border-top:1px solid ${C.line};${S};font-size:14px;line-height:20px;font-weight:600;color:${C.charcoal}">${escapeHtml(citedLine({ searchAnswers: t.categoryChecks + t.brandChecks, cited: t.cited || 0 }))}</p>`
+      : '';
     html.push(`<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" class="em-tint em-line" bgcolor="${C.tint}" style="background-color:${C.tint};border:1px solid ${C.line};border-radius:10px;margin:0 0 12px"><tr><td style="padding:16px 18px">
 <p class="em-text" style="margin:0 0 12px;${S};font-size:17px;line-height:22px;font-weight:700;color:${C.charcoal}">${escapeHtml(t.label)}</p>
 <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0"><tr>
 ${half('Questions about your field', named, t.named, t.categoryChecks, false)}
 ${half(`Questions about ${b}`, recognised, t.recognised, t.brandChecks, true)}
-</tr></table>${missed ? `<p class="em-muted" style="margin:12px 0 0;${S};font-size:13px;line-height:18px;color:${C.muted}">${escapeHtml(missed)}</p>` : ''}
+</tr></table>${citedHtml}${missed ? `<p class="em-muted" style="margin:12px 0 0;${S};font-size:13px;line-height:18px;color:${C.muted}">${escapeHtml(missed)}</p>` : ''}
 </td></tr></table>`);
   }
   const dotWhat = modes ? 'live web search check' : 'check';
@@ -550,13 +522,14 @@ ${half(`Questions about ${b}`, recognised, t.recognised, t.brandChecks, true)}
         + `<span class="em-${m.level === 'no' || m.level === 'none' ? 'muted' : 'mark'}" style="font-weight:700;color:${m.level === 'no' || m.level === 'none' ? C.muted : C.blue700}">${escapeHtml(m.mark)}</span> `
         + `<span class="em-text" style="font-weight:600;color:${C.charcoal}">${escapeHtml(m.word)}</span>`
         + (m.days ? `<br><span class="em-muted" style="font-size:13px;color:${C.muted}">${escapeHtml(m.days)}</span>` : '')
+        + (c.cited ? `<br><span class="em-muted" style="font-size:13px;color:${C.muted}">${escapeHtml(`Your site cited on ${plural(c.cited, 'day', 'days')}`)}</span>` : '')
         + (c.review ? `<br><span class="em-muted" style="font-size:13px;color:${C.muted}">Team review: ${escapeHtml(c.review)}</span>` : '')
         + '</td>';
     });
     return `<tr><td class="rt-q em-line" style="${cellStyle}"><span class="em-text" style="font-weight:600;color:${C.charcoal}">${escapeHtml(row.prompt.text)}</span><br><span class="em-muted" style="font-size:13px;color:${C.muted}">${escapeHtml(KIND_LABEL[kind])}</span></td>${cells.join('')}</tr>`;
   });
   html.push(`<table role="presentation" class="rt em-line" width="100%" cellspacing="0" cellpadding="0" border="0" style="border:1px solid ${C.line};border-radius:10px;border-collapse:separate;margin:0 0 10px">${head}${body.join('')}</table>`);
-  const legend = modes ? onSearchDays(LEGEND_MODES, searchDays) : LEGEND;
+  const legend = modes ? LEGEND_MODES : LEGEND;
   html.push(p(`Key: ${legend}`, { muted: true, small: true }));
   text.push(`Key: ${legend}`);
 
@@ -621,7 +594,7 @@ ${half(`Questions about ${b}`, recognised, t.recognised, t.brandChecks, true)}
   text.push('', 'OPEN YOUR DASHBOARD', DASHBOARD_LINE, dashboard);
 
   // How these results are made: quiet, near the end.
-  const disclaimer = modes ? onSearchDays(MONTHLY_DISCLAIMER, searchDays) : MONTHLY_DISCLAIMER_PLAIN;
+  const disclaimer = isSearchOnly(data) ? MONTHLY_DISCLAIMER_SEARCH : modes ? MONTHLY_DISCLAIMER : MONTHLY_DISCLAIMER_PLAIN;
   const split = disclaimer.indexOf(': ');
   const how = disclaimer.slice(0, split);
   const rest = disclaimer.slice(split + 2).replace(/^./, ch => ch.toUpperCase());
@@ -739,7 +712,7 @@ export async function handleReportMessage(env, body, deps = {}) {
   }
   const built = await buildReport(env, brandId, month, context);
   if (built.skip) return built.skip;
-  const mail = renderMonthly(built.data, dashboardUrl(env), searchDaysFor(env, context.tier));
+  const mail = renderMonthly(built.data, dashboardUrl(env));
   const id = await storeDraft(env, context, month, built.snapshot, mail, now);
   if (!id) return 'duplicate';
   if (sendMode(env) !== 'auto') return 'draft';
@@ -846,7 +819,7 @@ function renderStored(env, row, notes) {
   let snapshot;
   try { snapshot = JSON.parse(row.data_json); } catch { snapshot = null; }
   if (!snapshot || typeof snapshot !== 'object') return null;
-  return renderMonthly(withNotes(snapshot, notes), dashboardUrl(env), searchDaysFor(env, row.tier));
+  return renderMonthly(withNotes(snapshot, notes), dashboardUrl(env));
 }
 
 const failedBody = (id, row) => ({ status: 409, body: { ok: false, error: 'report_failed', id, reason: row.error ?? null } });

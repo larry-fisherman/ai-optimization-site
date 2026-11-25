@@ -269,7 +269,7 @@ test('setup: invalid_field, setup_incomplete, brand_locked, over_limit and edit_
   // setupAccount's own refusals come back as they are.
   await refused({ version: null, brands: [brand({ domain: 'not a domain' })] }, 400, 'invalid_brand_domain');
   const many = Array.from({ length: 16 }, (_, i) => ({ kind: 'category', text: `Question ${i}?` }));
-  assert.deepEqual(await refused({ version: null, brands: [brand({ prompts: many })] }, 400, 'over_limit'), { ok: false, error: 'over_limit', limit: 'prompts', allowed: 15, got: 16, tier: 'starter' });
+  assert.deepEqual(await refused({ version: null, brands: [brand({ prompts: many })] }, 400, 'over_limit'), { ok: false, error: 'over_limit', limit: 'prompts', allowed: 10, got: 16, tier: 'starter' });
   await refused({ version: null, brands: [brand(), brand({ domain: 'second.example' })] }, 400, 'over_limit');
   assert.deepEqual(await rows(env.DB, 'SELECT setup_at FROM accounts WHERE id = ?', id), [{ setup_at: null }]);
   assert.equal((await rows(env.DB, 'SELECT id FROM brands')).length, 0);
@@ -605,7 +605,7 @@ test('oversized lists: 8,000 tiny questions are refused with over_limit before a
   const started = performance.now();
   const r = await out(await save(counted, cookie, body));
   const ms = performance.now() - started;
-  assert.deepEqual(r, { status: 400, body: { ok: false, error: 'over_limit', limit: 'prompts', allowed: 15, got: 8000, tier: 'starter' } });
+  assert.deepEqual(r, { status: 400, body: { ok: false, error: 'over_limit', limit: 'prompts', allowed: 10, got: 8000, tier: 'starter' } });
   assert.equal(counted.DB.counter.calls, 2, 'the session and the day limit: no setup read or write');
   assert.ok(ms < 1000, `${Math.round(ms)} ms`);
   assert.deepEqual(await rows(env.DB, 'SELECT COUNT(*) AS n FROM prompts'), [{ n: 0 }]);
@@ -648,44 +648,44 @@ test('suggest: the account’s monthly cap or the shared daily cap reached means
 
 // --- Over the plan's question limit (Phase 12A) ---
 
-test('over the limit: a 50-question Starter account plans and sends 15 x engines checks, 35 questions read paused, and a save that stays over is refused', async () => {
+test('over the limit: a 50-question Starter account plans and sends 10 x engines checks, 40 questions read paused, and a save that stays over is refused', async () => {
   const env = makeEnv({ DAILY_CHECK_CAP: '2000', TRACKING_ENABLED: 'true', RUN_QUEUE: fakeQueue() });
   const questions = (n, tag) => Array.from({ length: n }, (_, i) => ({ kind: 'category', text: `Question ${tag} ${i}?` }));
-  // Set up with room for 50 (as before Phase 12A), then the override is dropped: the plan's 15 apply.
+  // Set up with room for 50 (as before Phase 12A), then the override is dropped: the plan's 10 apply (Phase 12A-2).
   const made = await (await setupAccount(env, { email: 'over@brand.test', tier: 'starter', limits: { prompts: 50 }, brands: [brand({ prompts: questions(50, 'a') })] })).json();
   assert.equal(made.ok, true);
   const id = made.account.id;
   await env.DB.prepare('UPDATE accounts SET limits_json = NULL WHERE id = ?').bind(id).run();
 
-  // The daily plan and the fan-out: the first 15 questions on 3 engines.
-  assert.deepEqual((await planDaily(env)).included, [{ brandId: 1, checks: 45 }]);
-  assert.deepEqual(await handleFanout(env, { kind: 'fanout', brandId: 1, day: '2026-11-24', after: 0 }), { checks: 45, next: false });
+  // The daily plan and the fan-out: the first 10 questions on 3 engines.
+  assert.deepEqual((await planDaily(env)).included, [{ brandId: 1, checks: 30 }]);
+  assert.deepEqual(await handleFanout(env, { kind: 'fanout', brandId: 1, day: '2026-11-24', after: 0 }), { checks: 30, next: false });
   const sent = [...new Set(env.RUN_QUEUE.sent.map(m => m.promptId))];
   const ids = (await rows(env.DB, 'SELECT id FROM prompts WHERE account_id = ? AND active = 1 ORDER BY id', id)).map(r => r.id);
-  assert.deepEqual(sent, ids.slice(0, 15));
+  assert.deepEqual(sent, ids.slice(0, 10));
 
-  // The reads flag the other 35, with no extra D1 call (prompts: 3, setup: 2).
+  // The reads flag the other 40, with no extra D1 call (prompts: 3, setup: 2).
   const cookie = await signIn(env, id);
   const counted = { ...env, DB: countD1(env.DB) };
   const grid = await out(await call(counted, '/api/dashboard/prompts', { cookie }));
   assert.equal(counted.DB.counter.calls, 3);
-  assert.deepEqual(grid.body.prompts.filter(p => !p.checked).map(p => p.id), ids.slice(15));
+  assert.deepEqual(grid.body.prompts.filter(p => !p.checked).map(p => p.id), ids.slice(10));
   assert.deepEqual(grid.body.prompts.filter(p => p.checked).map(p => p.id), sent);
   counted.DB.counter.calls = 0;
   const overview = await out(await call(counted, '/api/dashboard/overview', { cookie }));
   assert.equal(counted.DB.counter.calls, 3, 'the overview flags them with no extra D1 call');
-  assert.deepEqual(overview.body.brands[0].prompts.filter(p => !p.checked).map(p => p.id), ids.slice(15));
+  assert.deepEqual(overview.body.brands[0].prompts.filter(p => !p.checked).map(p => p.id), ids.slice(10));
   counted.DB.counter.calls = 0;
   const read = await out(await call(counted, '/api/dashboard/setup', { cookie }));
   assert.equal(counted.DB.counter.calls, 2);
-  assert.equal(read.body.brands[0].prompts.filter(p => p.checked === false).length, 35);
-  assert.deepEqual(read.body.limits, { prompts: 15, brands: 1, competitors: 10, promptsUsed: 50 });
+  assert.equal(read.body.brands[0].prompts.filter(p => p.checked === false).length, 40);
+  assert.deepEqual(read.body.limits, { prompts: 10, brands: 1, competitors: 10, promptsUsed: 50 });
 
   // A save that does not come down to the limit is refused, naming it; one that does is saved and nothing is paused.
   const keep = read.body.brands[0].prompts.map(({ kind, text }) => ({ kind, text }));
   const refused = await out(await save(env, cookie, { version: read.body.version, brands: [brand({ prompts: keep.slice(0, 20) })] }));
-  assert.deepEqual(refused, { status: 400, body: { ok: false, error: 'over_limit', limit: 'prompts', allowed: 15, got: 20, tier: 'starter' } });
-  assert.equal((await save(env, cookie, { version: read.body.version, brands: [brand({ prompts: keep.slice(0, 15) })] })).status, 200);
+  assert.deepEqual(refused, { status: 400, body: { ok: false, error: 'over_limit', limit: 'prompts', allowed: 10, got: 20, tier: 'starter' } });
+  assert.equal((await save(env, cookie, { version: read.body.version, brands: [brand({ prompts: keep.slice(0, 10) })] })).status, 200);
   const after = await out(await call(env, '/api/dashboard/setup', { cookie }));
   assert.ok(after.body.brands[0].prompts.every(p => p.checked === true));
 

@@ -6,23 +6,25 @@
 //   { kind: 'check', promptId, engine, day }    day: the UTC run date, YYYY-MM-DD
 //   { kind: 'report', brandId, month }          one brand's monthly summary (worker/lib/monthly.js), month YYYY-MM
 //   { kind: 'report-notice', month }            the owner's list of that month's drafts (monthly.js)
+//   { kind: 'audit', id }                        one free preview request to make and email (audit.js, Phase 12A-2)
 // Either may carry `retry: true` (an owner's `trigger daily --retry`): such a check replaces an existing
 // `failed` or `skipped` row for its prompt, engine and day. An `ok` row is never replaced.
 //
 // Built for Workers Free: one check per invocation, about 3 D1 calls and 1 engine call per check (plus 1 name
 // call for a category prompt's answer, worker/lib/names.js), 3 subrequests per fan-out page, counting done in SQL.
-// Web search days (Phase 7b, Phase 12A): on the account's search weekdays (UTC; SEARCH_DAYS_<TIER>, see searchDaysFor) a
-// check asks its engine with web search and keeps the answer's citations (Claude, ChatGPT, Perplexity and Gemini alike). A search check makes the same D1 calls and
-// subrequests.
+// Web search only (Phase 12A-2): every check, on every plan and every day, asks its engine with live web search
+// and keeps the answer's citations (Claude, ChatGPT, Perplexity and Gemini alike). An engine that cannot search is
+// stored skipped (no_search) without a call; a failed search is stored failed. Nothing is ever asked without search.
 // Nothing here logs a prompt, an answer or a key.
-import { RUN_STATUSES, canRun, limitsFor, enginesFor, capOf, costCapUsd, parseSearchDays, searchDaysFor, promptWithinLimit } from './plans.js';
+import { RUN_STATUSES, canRun, limitsFor, enginesFor, capOf, costCapUsd, promptWithinLimit } from './plans.js';
 import { ENGINES, ENGINE_IDS, engineById, configured } from './engines/index.js';
 import { estimateCostMicros } from './engines/pricing.js';
-import { isMentionedAny, isRecognised, extractNames } from './findings.js';
+import { isMentionedAny, isRecognisedSearch, extractNames } from './findings.js';
 import { sendEmail } from './resend.js';
 import { escapeHtml } from './report.js';
 import { handleReportMessage, handleReportNotice, handleReportDeadLetter } from './monthly.js';
 import { extractNamesAI } from './names.js';
+import { handleAuditMessage, handleAuditDeadLetter } from './audit.js';
 
 export const CRON_CLEANUP = '0 3 * * *';
 export const CRON_DAILY = '0 6 * * *';
@@ -48,24 +50,13 @@ const isId = v => Number.isInteger(v) && v > 0;
 const errorCode = e => String((e && e.message) || 'error').split(':')[0].slice(0, 60);
 const parseList = json => { try { const v = JSON.parse(json); return Array.isArray(v) ? v : []; } catch { return []; } };
 
-export { capOf, parseSearchDays };
+export { capOf };
 
-// --- Web search days ---
-
-// SEARCH_DAYS and the per-tier SEARCH_DAYS_GROWTH and SEARCH_DAYS_PRO are parsed in plans.js (parseSearchDays,
-// searchDaysFor), where the monthly report can read them too.
-
-// 'search' when the run date's UTC weekday is one of the account's search days, otherwise 'plain', for every
-// engine (Perplexity included: its API searches only when its web_search tool is sent). `tier` is the account's:
-// Growth uses SEARCH_DAYS_GROWTH, Pro and Enterprise SEARCH_DAYS_PRO, Starter SEARCH_DAYS (searchDaysFor). The day and the tier
-// decide: fan-out messages carry no mode. `engine` is kept in the signature so a per-engine rule stays a one-line change.
-export function checkMode(env, engine, day, tier) {
-  const weekday = new Date(`${day}T00:00:00Z`).getUTCDay();
-  return searchDaysFor(env, tier).includes(weekday) ? 'search' : 'plain';
-}
+// Every row a check stores is a web search row (Phase 12A-2), a skipped or failed one included.
+export const CHECK_MODE = 'search';
 
 // Is the brand's own site among the citations? 1 when any citation's domain is the brand's domain or a subdomain
-// of it, 0 when there are citations but none is, null when there are none (and in plain mode). A look-alike
+// of it, 0 when there are citations but none is, null when there are none. A look-alike
 // ("evilsampleledger.example") is not a subdomain of "sampleledger.example".
 export function citedBrand(citations, brandDomain) {
   if (!Array.isArray(citations) || !citations.length) return null;
@@ -317,15 +308,16 @@ export async function handleCheck(env, body, message, deps = {}) {
   if (row.done && !replace) return 'duplicate';
   if (!canRun(row.status) || !row.prompt_active || !row.brand_active || !enginesFor(env, row).includes(engine)) return 'stopped';
 
-  // Every row records the mode its day called for, a skipped or failed one included.
-  const mode = checkMode(env, engine, day, row.tier);
-  const search = mode === 'search';
-  const store = async outcome => ((await storeCheck(env, row, engine, day, { ...outcome, mode }, now, replace)) ? outcome.status : 'duplicate');
+  // Every row is a web search row, a skipped or failed one included.
+  const store = async outcome => ((await storeCheck(env, row, engine, day, { ...outcome, mode: CHECK_MODE }, now, replace)) ? outcome.status : 'duplicate');
   const overAccount = row.month_micros >= costCapUsd(env, row) * 1e6;
   const overDay = row.day_micros >= capOf(env.DAILY_SPEND_CAP_USD) * 1e6;
   if (overAccount || overDay) return store({ status: 'skipped', error: 'cost_cap' });
-  const client = engineById(engine);
-  if (!client || !configured(env, engine)) return store({ status: 'skipped', error: 'unconfigured' });
+  const client = (deps.engineById || engineById)(engine);
+  if (!client) return store({ status: 'skipped', error: 'unconfigured' });
+  // An engine that cannot search is never asked: its row is skipped (no_search), never a plain answer.
+  if (client.search !== true) return store({ status: 'skipped', error: 'no_search' });
+  if (!configured(env, engine)) return store({ status: 'skipped', error: 'unconfigured' });
 
   // Other names are kept for category prompts only: a question about the brand itself is often answered with
   // a list of its services, which are not other businesses. So a brand prompt needs no competitor list.
@@ -337,11 +329,11 @@ export async function handleCheck(env, body, message, deps = {}) {
     : [];
 
   // A search that fails is retried and then stored as failed like any engine failure: it is never asked again
-  // without search, so a search day's results are all search answers.
+  // without search, so every stored answer is a search answer.
   const started = Date.now();
   let result;
   try {
-    result = await client.ask(env, row.text, fetchFn, { search });
+    result = await client.ask(env, row.text, fetchFn, { search: true });
   } catch (e) {
     const known = e && typeof e.retryable === 'boolean' && /^[a-z]+_[a-z0-9_]+$/.test(e.message);
     const attempts = Number(message && message.attempts) || 1;
@@ -353,8 +345,8 @@ export async function handleCheck(env, body, message, deps = {}) {
   }
   if (!result) return store({ status: 'skipped', error: 'unconfigured' });
   const latencyMs = Date.now() - started;
-  const engineCost = estimateCostMicros(engine, result.pricedAs || result.model, result.usage, search ? result.searches : 0);
-  const citations = search ? (Array.isArray(result.citations) ? result.citations : []) : null;
+  const engineCost = estimateCostMicros(engine, result.pricedAs || result.model, result.usage, result.searches);
+  const citations = Array.isArray(result.citations) ? result.citations : [];
 
   // A category answer's other names: one call to NAMES_MODEL (names.js), falling back to the list-line rule. It
   // never fails or retries the check. Its cost goes into the check's cost and so into usage_daily for this engine,
@@ -366,13 +358,13 @@ export async function handleCheck(env, body, message, deps = {}) {
     model: result.model,
     answer: result.answer,
     named: category ? (isMentionedAny(result.answer, brand) ? 1 : 0) : null,
-    recognised: category ? null : (isRecognised(result.answer) ? 1 : 0),
+    recognised: category ? null : (isRecognisedSearch(result.answer, brand) ? 1 : 0),
     latencyMs,
     costMicros: engineCost + (found ? found.costMicros : 0),
     namesSource: found ? found.source : null,
     namesCostMicros: found ? found.costMicros : null,
     citations,
-    cited: search ? citedBrand(citations, row.domain) : null,
+    cited: citedBrand(citations, row.domain),
     mentions: category ? otherNames(result.answer, brand, competitors, found.names) : [],
   });
 }
@@ -384,6 +376,7 @@ export async function handleDeadLetter(env, body, deps = {}) {
   const now = deps.now || Date.now();
   const kind = body && typeof body.kind === 'string' ? body.kind.slice(0, 20) : 'unknown';
   if (kind === 'report') return handleReportDeadLetter(env, body, deps);
+  if (kind === 'audit') return handleAuditDeadLetter(env, body);
   if (kind !== 'check') {
     console.error('dead_letter', kind);
     return 'logged';
@@ -396,7 +389,7 @@ export async function handleDeadLetter(env, body, deps = {}) {
   const row = await loadCheck(env, promptId, engine, day);
   if (!row) return 'gone';
   if (row.done) return 'duplicate';
-  return (await storeCheck(env, row, engine, day, { status: 'failed', error: 'dead_letter', mode: checkMode(env, engine, day, row.tier) }, now)) ? 'failed' : 'duplicate';
+  return (await storeCheck(env, row, engine, day, { status: 'failed', error: 'dead_letter', mode: CHECK_MODE }, now)) ? 'failed' : 'duplicate';
 }
 
 const isDeadLetterQueue = name => /-dlq(?:-|$)/.test(String(name || ''));
@@ -417,6 +410,7 @@ export async function handleQueue(batch, env, ctx, deps = {}) {
       else if (body.kind === 'check') result = await handleCheck(env, body, message, deps);
       else if (body.kind === 'report') result = await handleReportMessage(env, body, deps);
       else if (body.kind === 'report-notice') result = await handleReportNotice(env, body, deps);
+      else if (body.kind === 'audit') result = await handleAuditMessage(env, body, deps);
       else console.error('queue_unknown_kind');
       if (result !== 'retry') message.ack();
     } catch (e) {
@@ -445,10 +439,10 @@ export async function buildDigest(env, now = Date.now(), day = dayOf(now - DAY_M
     db.prepare('SELECT engine, SUM(calls) AS calls, SUM(cost_micros) AS micros FROM usage_daily WHERE day = ? GROUP BY engine').bind(day),
     db.prepare(`SELECT SUM(names_source = 'ai') AS ai, SUM(names_source = 'rule') AS rule, COALESCE(SUM(names_cost_micros), 0) AS micros
       FROM checks WHERE run_date = ?`).bind(day),
-    // Search-mode checks by engine: how many, how many ok, their citations, how many cited the brand's own site,
-    // and what they cost (the search fees included).
-    db.prepare(`SELECT engine, COUNT(*) AS n, SUM(status = 'ok') AS ok, COALESCE(SUM(json_array_length(citations_json)), 0) AS citations,
-        COALESCE(SUM(cited = 1), 0) AS cited, COALESCE(SUM(cost_micros), 0) AS micros
+    // Web search checks (every check since Phase 12A-2) by engine: how many, by status, their citations and how
+    // many cited the brand's own site.
+    db.prepare(`SELECT engine, COUNT(*) AS n, SUM(status = 'ok') AS ok, SUM(status = 'failed') AS failed, SUM(status = 'skipped') AS skipped,
+        COALESCE(SUM(json_array_length(citations_json)), 0) AS citations, COALESCE(SUM(cited = 1), 0) AS cited
       FROM checks WHERE run_date = ? AND mode = 'search' GROUP BY engine`).bind(day),
   ]);
   let leftOut = null;
@@ -463,14 +457,16 @@ export async function buildDigest(env, now = Date.now(), day = dayOf(now - DAY_M
 
   const count = (engine, test) => byStatus.results.filter(r => (!engine || r.engine === engine) && test(r)).reduce((n, r) => n + r.n, 0);
   const all = count(null, () => true);
-  const okN = count(null, r => r.status === 'ok');
   const failedN = count(null, r => r.status === 'failed');
-  const skippedN = count(null, r => r.status === 'skipped');
   const deadLetter = count(null, r => r.status === 'failed' && r.error === 'dead_letter');
   const costCap = count(null, r => r.status === 'skipped' && r.error === 'cost_cap');
   const unconfigured = count(null, r => r.status === 'skipped' && r.error === 'unconfigured');
+  const noSearch = count(null, r => r.status === 'skipped' && r.error === 'no_search');
 
-  const lines = [`Daily checks for ${day} (UTC)`, `Checks: ${all} (ok ${okN}, failed ${failedN}, skipped ${skippedN})`];
+  // The checks line is the web search line (Phase 12A-2: every check uses web search; there is no plain split).
+  const sum = key => searched.results.reduce((t, r) => t + (Number(r[key]) || 0), 0);
+  const lines = [`Daily checks for ${day} (UTC)`,
+    `Checks: ${sum('n')} (ok ${sum('ok')}, failed ${sum('failed')}, skipped ${sum('skipped')}), all with live web search; citations: ${sum('citations')}; checks citing the brand's own site: ${sum('cited')}`];
   // Rows against what today's setup would plan. A shortfall is checks that never got a row: a fan-out page that
   // ran out of deliveries (logged as "dead_letter fanout"), a run still in progress, or a setup changed since.
   if (planned === null) lines.push('Stored versus planned at the current setup: not available');
@@ -490,6 +486,7 @@ export async function buildDigest(env, now = Date.now(), day = dayOf(now - DAY_M
   lines.push(`Dead letter (ran out of deliveries): ${deadLetter}`);
   lines.push(`Skipped by a cost cap: ${costCap}`);
   lines.push(`Skipped, engine not configured: ${unconfigured}`);
+  lines.push(`Skipped, engine cannot search (no_search): ${noSearch}`);
   lines.push(`Spend: ${dollars(spendTotal)} (estimated from token counts; DAILY_SPEND_CAP_USD is ${capOf(env.DAILY_SPEND_CAP_USD)})`);
   // Above DAILY_SPEND_WARN of the daily cap: a warning, before checks start being skipped by it.
   const dayCap = capOf(env.DAILY_SPEND_CAP_USD);
@@ -498,13 +495,6 @@ export async function buildDigest(env, now = Date.now(), day = dayOf(now - DAY_M
   }
   const n = names.results[0] || {};
   lines.push(`Other names found by AI: ${n.ai || 0} checks; by the rule: ${n.rule || 0} checks. Name-cleaning spend: ${dollars(n.micros)} (part of the spend above)`);
-  // Web search mode (each account's search weekdays, SEARCH_DAYS_<TIER>; every engine).
-  const sum = key => searched.results.reduce((t, r) => t + (Number(r[key]) || 0), 0);
-  lines.push(`Web search checks: ${sum('n')} (ok ${sum('ok')}); citations: ${sum('citations')}; checks citing the brand's own site: ${sum('cited')}`);
-  const searchSpend = [...known, ...[...new Set(searched.results.map(r => r.engine))].filter(id => !known.includes(id)).sort()]
-    .map(id => searched.results.find(r => r.engine === id)).filter(Boolean)
-    .map(r => `${engineById(r.engine) ? engineById(r.engine).label : r.engine} ${dollars(r.micros)}`);
-  lines.push(`Web search spend: ${searchSpend.length ? searchSpend.join(', ') : 'none'} (part of the spend above)`);
   lines.push(leftOut === null
     ? 'Brands left out by DAILY_CHECK_CAP: not available'
     : `Brands left out by DAILY_CHECK_CAP (${Math.floor(capOf(env.DAILY_CHECK_CAP))} checks a day), at the current setup: ${leftOut}`);

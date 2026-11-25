@@ -3,10 +3,11 @@
 // prompts: checked daily, a total across all of the account's brands. engines: how many engines the plan asks.
 // brands: brands on the plan. competitors: per brand.
 export const COMPETITORS_PER_BRAND = 10;
-// Phase 12A (owner, 2026-11-23): 15 / 20 / 45 questions, so each plan stays profitable with live web search on
-// more days. Engine counts change in Phase 12D.
+// Phase 12A (owner, 2026-11-23): Growth 20 and Pro 45 questions. Phase 12A-2: Starter 10 (the planner's default for
+// O-Q11, which the owner may change), so every plan keeps a 40% margin or better with live web search on every check
+// every day. Engine counts change in Phase 12D.
 export const PLAN_LIMITS = Object.freeze({
-  starter: Object.freeze({ prompts: 15, engines: 3, brands: 1, competitors: COMPETITORS_PER_BRAND }),
+  starter: Object.freeze({ prompts: 10, engines: 3, brands: 1, competitors: COMPETITORS_PER_BRAND }),
   growth: Object.freeze({ prompts: 20, engines: 4, brands: 3, competitors: COMPETITORS_PER_BRAND }),
   pro: Object.freeze({ prompts: 45, engines: 4, brands: 10, competitors: COMPETITORS_PER_BRAND }),
 });
@@ -96,49 +97,6 @@ export function enginesFor(env, account) {
   const tier = account.tier === 'enterprise' ? 'pro' : account.tier;
   const ids = String((env && env[`ENGINES_${tier.toUpperCase()}`]) || '').split(',').map(s => s.trim()).filter(Boolean);
   return [...new Set(ids)].slice(0, limits.engines);
-}
-
-// Web search days (Phase 7b, Phase 10A, Phase 12A). SEARCH_DAYS: UTC weekdays as getUTCDay() numbers (0 Sunday to 6
-// Saturday), comma-separated, e.g. "1,5" for Monday and Friday. Strict: each item is one digit 0 to 6 (spaces
-// around commas allowed); anything else makes the whole value invalid. Returns a sorted list, [] when empty, or
-// null when invalid.
-function strictSearchDays(value) {
-  const s = String(value ?? '').trim();
-  if (!s) return [];
-  const items = s.split(',').map(x => x.trim());
-  if (!items.every(x => /^[0-6]$/.test(x))) return null;
-  return [...new Set(items.map(Number))].sort((a, b) => a - b);
-}
-
-// SEARCH_DAYS parsed: empty means no search days; invalid means none too, and is logged.
-export function parseSearchDays(value) {
-  const days = strictSearchDays(value);
-  if (days === null) {
-    console.error('search_days_invalid');
-    return [];
-  }
-  return days;
-}
-
-// Each tier's search-days var (Phase 12A). Enterprise reads Pro's. A tier not listed (Starter, or an unknown one)
-// reads SEARCH_DAYS directly.
-export const SEARCH_DAYS_VARS = Object.freeze({
-  growth: 'SEARCH_DAYS_GROWTH',
-  pro: 'SEARCH_DAYS_PRO',
-  enterprise: 'SEARCH_DAYS_PRO',
-});
-
-// The UTC weekdays an account of this tier is asked with live web search: its tier's SEARCH_DAYS_<TIER> var
-// (SEARCH_DAYS_VARS), parsed the same strict way. When that var is empty or invalid the tier falls back to
-// SEARCH_DAYS, and the fallback is logged by the var's name (never its value). Starter reads SEARCH_DAYS.
-export function searchDaysFor(env, tier) {
-  const name = Object.hasOwn(SEARCH_DAYS_VARS, tier) ? SEARCH_DAYS_VARS[tier] : null;
-  if (name) {
-    const own = strictSearchDays(env && env[name]);
-    if (own && own.length) return own;
-    console.error('search_days_fallback', name);
-  }
-  return parseSearchDays(env && env.SEARCH_DAYS);
 }
 
 // Prompts are counted across every brand on the account.

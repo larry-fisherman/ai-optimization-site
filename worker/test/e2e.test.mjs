@@ -17,6 +17,7 @@ import { RESEND_URL } from '../lib/resend.js';
 import { SITEVERIFY_URL } from '../lib/turnstile.js';
 import { SESSION_COOKIE } from '../lib/auth.js';
 import { hmacHex } from '../lib/stripe.js';
+import { MONTHLY_DISCLAIMER_SEARCH } from '../lib/monthly.js';
 
 const SEED = JSON.parse(readFileSync(new URL('../../tools/seed.example.json', import.meta.url), 'utf8'));
 const BRAND_PROMPT = SEED.brands[0].prompts.find(p => p.kind === 'brand').text;
@@ -34,7 +35,7 @@ const env = {
   ADMIN_API_TOKEN: 'fake-admin-token',
   TRACKING_ENABLED: 'true',
   DAILY_CHECK_CAP: '60',
-  COST_CAP_USD_STARTER: '42', COST_CAP_USD_GROWTH: '105', COST_CAP_USD_PRO: '240',
+  COST_CAP_USD_STARTER: '47', COST_CAP_USD_GROWTH: '105', COST_CAP_USD_PRO: '240',
   DAILY_SPEND_CAP_USD: '3',
   RAW_RETENTION_DAYS: '90', ROLLUP_RETENTION_DAYS: '730', CANCELLED_RETENTION_DAYS: '30',
   OWNER_NOTIFY_EMAIL: 'owner@legible.test', RESEND_API_KEY: 'fake-resend-key',
@@ -140,7 +141,13 @@ const admin = (path, body) => worker.fetch(new Request(`https://site.test${path}
   method: 'POST', headers: { Authorization: 'Bearer fake-admin-token', 'Content-Type': 'application/json' }, body: JSON.stringify(body),
 }), env, {});
 
-const COST = { anthropic: Math.ceil(66 * 0.10 + 240 * 0.50), openai: Math.ceil(48 * 0.20 + 192 * 1.25), gemini: Math.ceil(39 * 0.30 + 142 * 2.50) };
+// Every check asks with live web search (Phase 12A-2): each check costs its tokens plus the search fee (searchReply's
+// token counts, below).
+const COST = {
+  anthropic: Math.ceil(28933 * 0.10 + 1590 * 0.50 + 10000),
+  openai: Math.ceil(8834 * 0.20 + 277 * 1.25 + 10000),
+  gemini: Math.ceil(31 * 0.30 + 251 * 2.50 + 14000),
+};
 
 // --- The run ---
 
@@ -178,7 +185,8 @@ test('day 1: the 06:00 cron, the fan-out and 15 checks, all ok', async () => {
   assert.deepEqual([...new Set(by('openai').map(c => c.model))], ['gpt-5.4-nano-2026-03-17']);
   assert.deepEqual([...new Set(by('gemini').map(c => c.model))], ['gemini-3.5-flash-lite']);
   for (const engine of ['anthropic', 'openai', 'gemini']) assert.ok(by(engine).every(c => c.cost_micros === COST[engine]), engine);
-  assert.equal(by('openai')[4].answer, "I don't have reliable information about a business called Sample Ledger Co.");
+  // ChatGPT's search answer: its inline link reduced to the link's text.
+  assert.equal(by('openai')[4].answer, "I don't have reliable information about a business called Sample Ledger Co. (evilsampleledger.example)");
 
   // Mentions: Claude's lists give a tracked competitor (under its entered name) and one other firm;
   // ChatGPT's give the other competitor and one other firm; Gemini's prose gives none.
@@ -259,7 +267,7 @@ test('day 4: a zero cost cap writes skipped rows with cost_cap and asks no engin
   env.COST_CAP_USD_STARTER = '0';
   await daily('2026-11-19');
   const run = await drain(worker, env, env.RUN_QUEUE);
-  env.COST_CAP_USD_STARTER = '42';
+  env.COST_CAP_USD_STARTER = '47';
   assert.equal(run.deliveries, 16);
   assert.equal(net.calls.length, callsBefore);
   assert.deepEqual(await all("SELECT status, error, COUNT(*) AS n FROM checks WHERE run_date = '2026-11-19' GROUP BY status, error"), [{ status: 'skipped', error: 'cost_cap', n: 15 }]);
@@ -329,7 +337,9 @@ test('the 03:00 cron sends the owner a digest whose text shows the counts', asyn
   const spend = micros => `$${(micros / 1e6).toFixed(4)}`;
   assert.deepEqual(mail.text.split('\n'), [
     'Daily checks for 2026-11-16 (UTC)',
-    'Checks: 15 (ok 15, failed 0, skipped 0)',
+    // Every check uses web search (Phase 12A-2): every answer cites a directory, and the brand question's answers on
+    // Claude and Gemini also cite the brand's own site.
+    "Checks: 15 (ok 15, failed 0, skipped 0), all with live web search; citations: 17; checks citing the brand's own site: 2",
     'Stored versus planned at the current setup: 15 of 15',
     `Claude: 5 ok, 0 failed, 0 skipped, spend ${spend(5 * COST.anthropic)}`,
     `ChatGPT (via API): 5 ok, 0 failed, 0 skipped, spend ${spend(5 * COST.openai)}`,
@@ -337,12 +347,10 @@ test('the 03:00 cron sends the owner a digest whose text shows the counts', asyn
     'Dead letter (ran out of deliveries): 0',
     'Skipped by a cost cap: 0',
     'Skipped, engine not configured: 0',
+    'Skipped, engine cannot search (no_search): 0',
     `Spend: ${spend(5 * (COST.anthropic + COST.openai + COST.gemini))} (estimated from token counts; DAILY_SPEND_CAP_USD is 3)`,
     // NAMES_MODEL is not set until the name-cleaning test at the end: the 12 category checks used the rule.
     'Other names found by AI: 0 checks; by the rule: 12 checks. Name-cleaning spend: $0.0000 (part of the spend above)',
-    // SEARCH_DAYS is not set until the search-days test at the end, so this Monday ran in plain mode.
-    "Web search checks: 0 (ok 0); citations: 0; checks citing the brand's own site: 0",
-    'Web search spend: none (part of the spend above)',
     'Brands left out by DAILY_CHECK_CAP (60 checks a day), at the current setup: 0',
     'Rows in checks: 75',
     'Database size: not reported here; see the row count above',
@@ -375,7 +383,7 @@ test('the 03:00 cron sends the owner a digest whose text shows the counts', asyn
   env.TRACKING_ENABLED = 'true';
   const out = await res.json();
   assert.equal(out.sent, true);
-  assert.equal(out.lines[1], 'Checks: 0 (ok 0, failed 0, skipped 0)');
+  assert.equal(out.lines[1], "Checks: 0 (ok 0, failed 0, skipped 0), all with live web search; citations: 0; checks citing the brand's own site: 0");
   assert.equal(net.mail.length, 5);
 });
 
@@ -603,9 +611,8 @@ test('Stripe to dashboard: checkout creates the account, the welcome link signs 
   assert.deepEqual(over.body.daily.map(d => d.engine), ['anthropic', 'openai', 'perplexity', 'gemini']);
   assert.deepEqual(over.body.totals.map(t => [t.engine, t.categoryChecks, t.brandChecks]), [['anthropic', 4, 1], ['openai', 4, 1], ['perplexity', 4, 1], ['gemini', 4, 1]]);
   assert.deepEqual(over.body.totals.find(t => t.engine === 'perplexity').named, 4);
-  // No SEARCH_DAYS yet, so a plain run: its names are in the built-in knowledge list, and the search list is empty.
-  assert.ok(over.body.otherNames.plain.some(o => o.name === 'Quayside Tax Help' && o.tracked));
-  assert.deepEqual(over.body.otherNames.search, []);
+  // Every check uses web search (Phase 12A-2): one list of other names.
+  assert.ok(over.body.otherNames.some(o => o.name === 'Quayside Tax Help' && o.tracked));
   assert.ok(over.body.lastCheckAt.startsWith('2026-12-27T06:'));
   assert.equal(over.body.limits.promptsUsed, 5);
   const prompts = await read('/api/dashboard/prompts?from=2026-12-27&to=2026-12-27', cookie);
@@ -714,8 +721,11 @@ test('monthly: a month of checks, the 03:00 cron on the 2nd, a draft, the team�
     'Claude named Sample Ledger Co. in 124 of 124 checks of questions about your field, and recognised it in 31 of 31 checks of questions about the brand itself.',
     'ChatGPT (via API) named Sample Ledger Co. in 0 of 124 checks of questions about your field, and recognised it in 0 of 31 checks of questions about the brand itself.',
     'Gemini named Sample Ledger Co. in 62 of 124 checks of questions about your field, and recognised it in 31 of 31 checks of questions about the brand itself.',
-    '  Claude: ✓ Recognised (31 of 31 days); Legible team review: described correctly',
-    '  Gemini: ✓ Recognised (31 of 31 days); Legible team review: described with outdated details',
+    // Every check uses web search: the brand question's answers on Claude and Gemini cite the brand's own site.
+    '  Claude: ✓ Recognised (31 of 31 days), your site cited on 31 days; Legible team review: described correctly',
+    '  Gemini: ✓ Recognised (31 of 31 days), your site cited on 31 days; Legible team review: described with outdated details',
+    'Claude named Sample Ledger Co. in 124 of 124 checks of questions about your field, and recognised it in 31 of 31 checks of questions about the brand itself. Your site cited as a source in 31 of 155 search answers.',
+    `HOW THESE RESULTS ARE MADE\n${MONTHLY_DISCLAIMER_SEARCH}\n`,
     '- Example Books & Tax (a competitor you listed): in 124 answers',
     `1. ${NOTES.recommendations[0]}`,
   ]) assert.ok(sent[0].text.includes(line), line);
@@ -794,11 +804,7 @@ test('names: with NAMES_MODEL set, each category answer’s other names come fro
 // The search-mode replies, in the shapes the live calls of 2026-11-19 returned and with their measured usage.
 // Every answer cites a directory; the brand prompt's answers also cite the brand's own site (Claude under a
 // subdomain), and ChatGPT's cite a look-alike of it, which must not count.
-const SEARCH_COST = {
-  anthropic: Math.ceil(28933 * 0.10 + 1590 * 0.50 + 10000),
-  openai: Math.ceil(8834 * 0.20 + 277 * 1.25 + 10000),
-  gemini: Math.ceil(31 * 0.30 + 251 * 2.50 + 14000),
-};
+const SEARCH_COST = COST;
 function searchReply(engine, text, index) {
   const brandPrompt = index === 4;
   if (engine === 'anthropic') {
@@ -827,6 +833,17 @@ function searchReply(engine, text, index) {
       usage: { input_tokens: 8834, output_tokens: 277 },
     };
   }
+  // Perplexity (Growth and Pro only): its search results and the answer, with the cost it reports.
+  if (engine === 'perplexity') {
+    return {
+      model: 'perplexity/sonar',
+      output: [
+        { type: 'search_results', queries: ['bookkeepers Anytown'], results: [{ id: 1, snippet: 'A list.', url: 'https://directory.test/anytown', title: 'Anytown directory' }] },
+        { type: 'message', content: [{ type: 'output_text', text, annotations: [] }] },
+      ],
+      usage: { input_tokens: 140, output_tokens: 1200, cost: { currency: 'USD', tool_calls_cost: 0.0025, total_cost: 0.00489 } },
+    };
+  }
   return {
     candidates: [{
       content: { parts: [{ text }] }, finishReason: 'STOP',
@@ -842,7 +859,7 @@ function searchReply(engine, text, index) {
   };
 }
 
-test('search days: with SEARCH_DAYS "1,5" a Monday asks Claude, ChatGPT and Gemini with web search and keeps citations; the Tuesday is plain', async () => {
+test('web search only: a Monday and a Tuesday both ask Claude, ChatGPT and Gemini with web search and keep citations; an old SEARCH_DAYS var changes nothing', async () => {
   env.SEARCH_DAYS = '1,5';
   const monday = '2027-02-08';
   const tuesday = '2027-02-09';
@@ -895,25 +912,24 @@ test('search days: with SEARCH_DAYS "1,5" a Monday asks Claude, ChatGPT and Gemi
       { engine: 'openai', category_checks: 4, named: 0, brand_checks: 1, recognised: 0, search_category_checks: 4, search_named: 0, search_brand_checks: 1, search_recognised: 0, cited: 0 },
     ]);
 
-    // Tuesday: plain mode, as before Phase 7b.
+    // Tuesday: web search too (Phase 12A-2), the same as Monday.
     before = net.calls.length;
     await daily(tuesday);
     run = await drain(worker, env, env.RUN_QUEUE);
     calls = net.calls.slice(before);
     assert.equal(calls.length, 15);
-    assert.ok(calls.every(c => !c.search), 'no Tuesday request carries a search tool');
-    assert.deepEqual(await all('SELECT mode, COUNT(*) AS n, COUNT(citations_json) AS cites, COUNT(cited) AS cited, SUM(cost_micros) AS micros FROM checks WHERE run_date = ? GROUP BY mode', tuesday), [
-      { mode: 'plain', n: 15, cites: 0, cited: 0, micros: 5 * (COST.anthropic + COST.openai + COST.gemini) },
+    assert.ok(calls.every(c => c.search), 'every Tuesday request carries the search tool');
+    assert.deepEqual(await all('SELECT mode, COUNT(*) AS n, COUNT(citations_json) AS cites, SUM(cited = 1) AS cited, SUM(cost_micros) AS micros FROM checks WHERE run_date = ? GROUP BY mode', tuesday), [
+      { mode: 'search', n: 15, cites: 15, cited: 2, micros: 5 * (COST.anthropic + COST.openai + COST.gemini) },
     ]);
-    assert.deepEqual(await all('SELECT SUM(search_category_checks + search_brand_checks + cited) AS n FROM daily_rollups WHERE day = ?', tuesday), [{ n: 0 }]);
+    assert.deepEqual(await all('SELECT SUM(search_category_checks + search_brand_checks) AS n, SUM(cited) AS cited FROM daily_rollups WHERE day = ?', tuesday), [{ n: 15, cited: 2 }]);
 
-    // The 03:00 digest on Tuesday reports Monday's search checks.
+    // The 03:00 digest on Tuesday reports Monday's checks: the checks line is the web search line.
     const mailsBefore = net.mail.length;
     await cron('0 3 * * *', tuesday, 3);
     const digest = net.mail.slice(mailsBefore).find(m => m.subject === `Legible daily checks: ${monday}`);
-    const spend = micros => `$${(micros / 1e6).toFixed(4)}`;
-    assert.ok(digest.text.includes("Web search checks: 15 (ok 15); citations: 17; checks citing the brand's own site: 2"), digest.text);
-    assert.ok(digest.text.includes(`Web search spend: Claude ${spend(5 * SEARCH_COST.anthropic)}, ChatGPT (via API) ${spend(5 * SEARCH_COST.openai)}, Gemini ${spend(5 * SEARCH_COST.gemini)} (part of the spend above)`), digest.text);
+    assert.ok(digest.text.includes("Checks: 15 (ok 15, failed 0, skipped 0), all with live web search; citations: 17; checks citing the brand's own site: 2"), digest.text);
+    assert.ok(!/Web search spend|built-in|plain/i.test(digest.text), digest.text);
   } finally {
     env.SEARCH_DAYS = undefined;
   }
@@ -949,11 +965,11 @@ test('owner area: sign in from the emailed link, the accounts list, an account, 
     res = await visit('/api/owner/accounts', { cookie: owner });
     const list = await res.json();
     const seed = list.accounts.find(a => a.email === SEED.email);
-    assert.deepEqual([seed.id, seed.tier, seed.status, seed.setup, seed.promptsUsed, seed.promptsAllowed], [1, 'starter', 'active', true, 5, 15]);
+    assert.deepEqual([seed.id, seed.tier, seed.status, seed.setup, seed.promptsUsed, seed.promptsAllowed], [1, 'starter', 'active', true, 5, 10]);
     assert.deepEqual(seed.latestReport, { month: '2027-01', status: 'sent' });
     assert.equal(seed.lastCheckAt, new Date(await n("SELECT MAX(created_at) AS n FROM checks WHERE account_id = 1 AND run_date = '2027-02-09'")).toISOString(), 'the last check, on 9 February');
     assert.equal(typeof seed.spendUsd, 'number');
-    assert.ok(seed.spendUsd > 0, 'February’s search and plain checks cost something');
+    assert.ok(seed.spendUsd > 0, 'February’s checks cost something');
 
     // The account: its setup, the week's checks, its reports.
     res = await visit('/api/owner/account?id=1', { cookie: owner });
@@ -961,7 +977,7 @@ test('owner area: sign in from the emailed link, the accounts list, an account, 
     assert.equal(account.brands[0].name, 'Sample Ledger Co.');
     assert.deepEqual([account.checks.from, account.checks.to], ['2027-02-04', '2027-02-10']);
     const counted = mode => account.checks.rows.filter(r => r.mode === mode).reduce((t, r) => t + r.n, 0);
-    assert.deepEqual([counted('search'), counted('plain')], [15, 15], 'Monday searched, Tuesday plain');
+    assert.deepEqual([counted('search'), counted('plain'), account.checks.earlierPlain], [30, 0, 0], 'Monday and Tuesday both searched');
     assert.deepEqual(account.reports.map(r => [r.month, r.status]), [['2027-01', 'sent'], ['2026-12', 'sent']]);
 
     // A setup change through the owner area: one competitor more; the token API sees the same.
@@ -1041,7 +1057,7 @@ test('self-serve: a new customer sets up alone with suggestions, the run checks 
 
     // 2. The setup reads as not set up.
     let setup = await read('/api/dashboard/setup', cookie);
-    assert.deepEqual([setup.status, setup.body.setup, setup.body.version, setup.body.brands, setup.body.limits.prompts], [200, false, null, [], 15]);
+    assert.deepEqual([setup.status, setup.body.setup, setup.body.version, setup.body.brands, setup.body.limits.prompts], [200, false, null, [], 10]);
 
     // 3. Suggestions: the templates and the stubbed model's two; its cost is in usage_daily under anthropic.
     const details = { name: 'Selfserve Books', domain: 'selfservebooks.example', category: 'bookkeeper', location: 'Anytown' };

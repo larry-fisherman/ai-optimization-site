@@ -829,12 +829,18 @@ class Dashboard(unittest.TestCase):
         src = read('dashboard.html')
         self.assertIn('ChatGPT results come from OpenAI’s API, which can answer differently from the ChatGPT app.', src)
         foot = re.search(r'<div class="dash__foot">(.*?)</div>', src, re.S).group(1)
-        # Both kinds of result, with the labels the dashboard uses (Phase 7b), and what "cited" means.
-        self.assertIn('“With live web search”', foot)
-        self.assertIn('“From built-in knowledge”', foot)
-        self.assertIn('Mondays and Fridays', foot)
+        # Phase 12A-2: one kind of result, every check with live web search; no schedule, no built-in knowledge,
+        # and what "cited" means (wording item 12A2-05).
+        self.assertIn('each AI assistant is asked through its API with live web search', foot)
+        for gone in ('“With live web search”', 'built-in knowledge', 'Mondays', 'Fridays', 'more often on Pro', 'other days'):
+            self.assertNotIn(gone, foot)
         self.assertIn('“Your site cited as a source”', foot)
         self.assertNotIn('without live web search', foot)
+        # No view toggle, no search-day triangle, no "From built-in knowledge" anywhere on the page.
+        self.assertNotIn('data-app-view', src)
+        self.assertNotIn('chart__search', src)
+        self.assertNotIn('built-in knowledge', src)
+        self.assertNotIn('Kind of check', src)
         self.assertIn('simple text checks', foot)
         self.assertIn('href="/methodology#plans"', foot)
         # Phase 11A-2: changes are made by the customer in Your questions (the editor's fixed rule line) or asked of
@@ -885,7 +891,7 @@ class Dashboard(unittest.TestCase):
                 self.assertNotIn(word, login)
         # Outside the holder, no app file's code reads the sign-in fragment or the whole address. This keeps the #t=
         # token out of every file but token.js: the only part of the address another file may read is the query
-        # string, in views.js only (the dashboard's brand, range and view; see test_dashboard_address_holds_only_brand_range_and_view).
+        # string, in views.js only (the dashboard's brand, range and section; see test_dashboard_address_holds_only_brand_range_and_section).
         for name, src in self.app_sources():
             if name.endswith('token.js'):
                 continue
@@ -897,7 +903,7 @@ class Dashboard(unittest.TestCase):
                 with self.subTest(file=name, word='location.search'):
                     self.assertNotIn('location.search', code)
         # No app file puts anything in storage or a cookie, and only views.js adds a history entry (a section change,
-        # Phase 11B; see test_dashboard_address_holds_only_brand_range_view_and_section): the token cannot be kept
+        # Phase 11B; see test_dashboard_address_holds_only_brand_range_and_section): the token cannot be kept
         # anywhere that outlives the page.
         for name, src in self.app_sources():
             for word in ('localStorage', 'sessionStorage', 'indexedDB', 'document.cookie', '.dataset.', 'pushState'):
@@ -1022,21 +1028,21 @@ class Dashboard(unittest.TestCase):
         self.assertIn("""document.querySelector('[data-app="login"]')""", token)
         self.assertLess(token.index('history.replaceState'), token.index('held.token ='))
 
-    def test_dashboard_address_holds_only_brand_range_view_and_section(self):
-        # The dashboard keeps its view in the query string so a reload keeps it. Only four keys, brand, range, view
-        # (the question table's search or plain) and section (Phase 11B, D20), are ever read or written there; the
+    def test_dashboard_address_holds_only_brand_range_and_section(self):
+        # The dashboard keeps its view in the query string so a reload keeps it. Only three keys, brand, range and
+        # section (Phase 11B, D20), are ever read or written there (Phase 12A-2 removed `view`); the
         # address is read in one place (readState, on load and on popstate), through URLSearchParams, and written only
         # with history.replaceState (a filter) or history.pushState (a section change, so Back returns to the
         # previous section): no navigation, no page reload carrying a query.
         views = self.code_only(read('js/app/views.js'))
         self.assertEqual(views.count('location.search'), 1)
         self.assertEqual(views.count('new URLSearchParams(window.location.search)'), 1)
-        # The parsed address goes straight into stateFromParams, which reads exactly brand, range and view from it.
+        # The parsed address goes straight into stateFromParams, which reads exactly brand, range and section from it.
         self.assertIn('stateFromParams(new URLSearchParams(window.location.search))', views)
         body = re.search(r'export function stateFromParams\(params\) \{\n(.*?)\n\}', views, re.S).group(1)
-        self.assertEqual(re.findall(r'\bparams\b[^\s;]*', body), ["params.get('brand')", "params.get('range')", "params.get('view')", "params.get('section')"])
+        self.assertEqual(re.findall(r'\bparams\b[^\s;]*', body), ["params.get('brand')", "params.get('range')", "params.get('section')"])
         # The query string is never copied in bulk: no spread of a URLSearchParams and no Object.fromEntries in any
-        # app file, so no key other than brand, range and view can be passed on (to the API or anywhere else).
+        # app file, so no key other than brand, range and section can be passed on (to the API or anywhere else).
         for name, src in self.app_sources():
             code = self.code_only(src)
             with self.subTest(file=name):
@@ -1044,12 +1050,10 @@ class Dashboard(unittest.TestCase):
                 self.assertNotRegex(code, r'\.\.\.\s*(?:new\s+URLSearchParams|params\b|query\b)')
         keys = re.findall(r"\.(?:get|set|has|delete|append)\(\s*'([^']*)'", views)
         self.assertTrue(keys)
-        self.assertEqual(set(keys), {'brand', 'range', 'view', 'section'})
-        # view holds one kind of answer at a time, search or plain: no combined "all" view (the two kinds are never
-        # added together on the page), and stateFromParams drops any other value, an old view=all included.
-        self.assertIn("export const VIEWS = Object.freeze(['search', 'plain']);", views)
-        self.assertIn("view: VIEWS.includes(view) ? view : DEFAULT_VIEW,", views)
-        self.assertIn("export const DEFAULT_VIEW = 'search';", views)
+        self.assertEqual(set(keys), {'brand', 'range', 'section'})
+        # No `view` key any more (Phase 12A-2: web search is the only kind of result): an old view= is ignored.
+        self.assertNotIn("'view'", views)
+        self.assertNotIn('VIEWS', views)
         self.assertNotIn("'all'", views)
         # every get/set/has/delete/append call in views.js names its key literally, so the list above is complete
         self.assertEqual(re.findall(r"\.(?:get|set|has|delete|append)\(\s*(?!')\S", views), [])

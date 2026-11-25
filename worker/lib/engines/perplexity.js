@@ -1,7 +1,7 @@
 // Perplexity: its Agent API (POST /v1/responses). The old /chat/completions endpoint is retired. It searches the
 // web only when its web_search tool is sent (live, 2026-11-19: with no tools, perplexity/sonar answered from its own
-// knowledge with no search_results item and empty annotations). So plain mode sends no tools, and search mode
-// (Phase 7b, the SEARCH_DAYS weekdays like every engine) sends tools: [{ type: 'web_search' }] and keeps the sources.
+// knowledge with no search_results item and empty annotations). So plain mode (the owner's probe --plain only) sends
+// no tools, and search mode (every daily check, Phase 12A-2) sends tools: [{ type: 'web_search' }] and keeps the sources.
 // The model id needs its prefix ("perplexity/sonar"): the bare "sonar" is refused with 400.
 import { BLIND_SYSTEM } from '../anthropic.js';
 import {

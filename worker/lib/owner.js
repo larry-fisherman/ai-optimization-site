@@ -141,8 +141,9 @@ const helpItem = h => ({
 
 // GET /api/owner/account?id=<accountId>: the account's setup exactly as the token API shows it (admin.js
 // loadSetup: account, limits, engines, prompts used, active brands with their prompts and competitors), plus
-// spendUsd, lastCheckAt and setupBy, the last RECENT_DAYS days' checks counted by engine, mode (NULL counts as
-// plain) and status, its reports (newest month first, at most ACCOUNT_REPORTS_MAX, without their text), its last
+// spendUsd, lastCheckAt and setupBy, the last RECENT_DAYS days' web search checks counted by engine and status
+// (Phase 12A-2: rows with mode 'search' only; `earlierPlain` counts the window's older rows without web search,
+// mode 'plain' or NULL, which no reader shows), its reports (newest month first, at most ACCOUNT_REPORTS_MAX, without their text), its last
 // ACCOUNT_HELP_MAX help requests (newest first: { id, topic, message, createdAt, resolvedAt, resolvedBy }) and every
 // engine's label. 400 invalid_id, 404 account_not_found. D1 calls: 4 (session, account, setup batch, figures batch).
 export async function handleOwnerAccount(request, env, ctx, owner, deps = {}) {
@@ -156,9 +157,11 @@ export async function handleOwnerAccount(request, env, ctx, owner, deps = {}) {
     const account = await db.prepare('SELECT * FROM accounts WHERE id = ?').bind(id).first();
     if (!account) return fail('account_not_found', 404);
     const setup = await loadSetup(env, account);
-    const [checks, reports, spend, last, help] = await db.batch([
-      db.prepare(`SELECT engine, COALESCE(mode, 'plain') AS mode, status, COUNT(*) AS n FROM checks
-        WHERE account_id = ? AND run_date >= ? AND run_date <= ? GROUP BY engine, COALESCE(mode, 'plain'), status ORDER BY engine, mode, status`)
+    const [checks, plain, reports, spend, last, help] = await db.batch([
+      db.prepare(`SELECT engine, mode, status, COUNT(*) AS n FROM checks
+        WHERE account_id = ? AND run_date >= ? AND run_date <= ? AND mode = 'search' GROUP BY engine, status ORDER BY engine, status`)
+        .bind(id, from, to),
+      db.prepare(`SELECT COUNT(*) AS n FROM checks WHERE account_id = ? AND run_date >= ? AND run_date <= ? AND COALESCE(mode, 'plain') <> 'search'`)
         .bind(id, from, to),
       db.prepare(`SELECT r.id, r.month, r.status, r.error, r.brand_id, b.name, r.created_at, r.sent_at FROM reports r
         JOIN brands b ON b.id = r.brand_id WHERE r.account_id = ? ORDER BY r.month DESC, r.id DESC LIMIT ${ACCOUNT_REPORTS_MAX}`).bind(id),
@@ -173,7 +176,10 @@ export async function handleOwnerAccount(request, env, ctx, owner, deps = {}) {
         ...setup.account, spendUsd: usd(spend.results[0] && spend.results[0].micros), lastCheckAt: iso(last.results[0] && last.results[0].at),
         setupBy: account.setup_by ?? null,
       },
-      checks: { from, to, rows: checks.results.map(r => ({ engine: r.engine, mode: r.mode, status: r.status, n: r.n })) },
+      checks: {
+        from, to, rows: checks.results.map(r => ({ engine: r.engine, mode: r.mode, status: r.status, n: r.n })),
+        earlierPlain: (plain.results[0] && plain.results[0].n) || 0,
+      },
       reports: reports.results.map(r => ({
         id: r.id, month: r.month, status: r.status, error: r.error ?? null, brand: { id: r.brand_id, name: r.name },
         createdAt: iso(r.created_at), sentAt: iso(r.sent_at),

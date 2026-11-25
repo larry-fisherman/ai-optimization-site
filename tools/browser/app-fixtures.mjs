@@ -67,7 +67,11 @@ function rng(seed) {
 }
 const DAY = 86400000;
 const days = (from, to) => { const out = []; for (let t = Date.parse(from + 'T00:00:00Z'); t <= Date.parse(to + 'T00:00:00Z') && out.length < 400; t += DAY) out.push(new Date(t).toISOString().slice(0, 10)); return out; };
-const isSearch = (day, tier) => (tier === 'pro' ? [1, 3, 5] : [1, 5]).includes(new Date(day + 'T00:00:00Z').getUTCDay());
+// Every check uses live web search (Phase 12A-2). Days more than SWITCH_DAYS before the period's end stand for days
+// from before the switch, which had only checks without web search: the API leaves those rows out, so they read as
+// days with no checks.
+const SWITCH_DAYS = 21;
+const afterSwitch = (day, to) => Date.parse(day + 'T00:00:00Z') > Date.parse(to + 'T00:00:00Z') - SWITCH_DAYS * DAY;
 
 function account(state) {
   const tier = state === 'starter' ? 'starter' : state === 'pro' ? 'pro' : state === 'limit' ? 'enterprise' : 'growth';
@@ -141,43 +145,36 @@ function overview(state, q, ctx = {}) {
   const brand = brands.find(b => b.id === brandId);
   const empty = state === 'empty' || !setup;
   const daily = [];
-  const totals = new Map(engineIds.map(e => [e, { engine: e, categoryChecks: 0, named: 0, brandChecks: 0, recognised: 0, failed: 0, skipped: 0,
-    searchCategoryChecks: 0, searchNamed: 0, searchBrandChecks: 0, searchRecognised: 0, cited: 0, searchFailed: 0, searchSkipped: 0 }]));
+  const totals = new Map(engineIds.map(e => [e, { engine: e, categoryChecks: 0, named: 0, brandChecks: 0, recognised: 0, cited: 0, failed: 0, skipped: 0 }]));
   if (!empty && brand) {
     const r = rng(brandId * 97);
     const cats = brand.prompts.filter(p => p.kind === 'category').length;
     const bran = brand.prompts.length - cats;
     for (const day of days(from, to)) {
+      if (!afterSwitch(day, to)) continue;
       engineIds.forEach((e, i) => {
-        const search = isSearch(day, acct.tier);
         const failed = r() < 0.04 ? 1 : 0;
         const skipped = state === 'capped' && r() < 0.15 ? 1 : 0;
         const categoryChecks = Math.max(0, cats - failed - skipped);
-        const named = Math.min(categoryChecks, Math.floor(r() * (categoryChecks + 1) * (search ? 0.9 : 0.6) + (i === 0 ? 1 : 0)));
+        const named = Math.min(categoryChecks, Math.floor(r() * (categoryChecks + 1) * 0.9 + (i === 0 ? 1 : 0)));
         const brandChecks = bran;
         const recognised = r() < 0.8 ? brandChecks : 0;
-        const row = { day, engine: e, categoryChecks, named, brandChecks, recognised, failed, skipped,
-          searchCategoryChecks: search ? categoryChecks : 0, searchNamed: search ? named : 0, searchBrandChecks: search ? brandChecks : 0,
-          searchRecognised: search ? recognised : 0, cited: search ? Math.floor(r() * (categoryChecks + brandChecks + 1) * 0.5) : 0,
-          searchFailed: search ? failed : 0, searchSkipped: search ? skipped : 0 };
+        const row = { day, engine: e, categoryChecks, named, brandChecks, recognised,
+          cited: Math.floor(r() * (categoryChecks + brandChecks + 1) * 0.5), failed, skipped };
         daily.push(row);
         const t = totals.get(e);
         for (const k of Object.keys(t)) if (k !== 'engine') t[k] += row[k];
       });
     }
   }
-  const otherNames = empty ? { search: [], plain: [] } : {
-    search: [['Northside Books', 20, true], ['Anytown Accounts', 18, false], ['Tally & Co', 16, true], ['BrightBooks', 14, false], ['Ledgerly', 12, false], ['County Tax Partners', 10, false], ['Penny Lane Bookkeeping', 8, false]]
-      .map(([name, count, tracked]) => ({ name, count, tracked })),
-    plain: [['Northside Books', 20, true], ['Anytown Accounts', 18, false], ['Tally & Co', 16, true], ['BrightBooks', 14, false]]
-      .map(([name, count, tracked]) => ({ name, count, tracked })),
-  };
+  const otherNames = empty ? [] : [['Northside Books', 20, true], ['Anytown Accounts', 18, false], ['Tally & Co', 16, true], ['BrightBooks', 14, false], ['Ledgerly', 12, false], ['County Tax Partners', 10, false], ['Penny Lane Bookkeeping', 8, false]]
+    .map(([name, count, tracked]) => ({ name, count, tracked }));
   const [promptsAllowed, brandsAllowed] = LIMITS[acct.tier];
   return [200, {
     account: acct, setup, readOnly: state === 'readonly', costCapped: state === 'capped',
     lastCheckAt: empty ? null : new Date(Date.parse(to + 'T06:12:00Z')).toISOString(),
     window: { from, to }, namesWindow: { from: new Date(Math.max(Date.parse(from), Date.parse(to) - 30 * DAY)).toISOString().slice(0, 10), to, clipped: Date.parse(to) - Date.parse(from) > 30 * DAY },
-    brand: brand ? brand.id : null, engines: engineIds.map(e => ENGINES[e]), searchDays: acct.tier === 'pro' ? [1, 3, 5] : [1, 5],
+    brand: brand ? brand.id : null, engines: engineIds.map(e => ENGINES[e]),
     limits: { promptsUsed: setup ? brands.reduce((n, b) => n + b.prompts.length, 0) : 0, promptsAllowed, brandsUsed: setup ? brands.length : 0, brandsAllowed },
     brands: setup ? brands : [], daily, totals: [...totals.values()], otherNames,
     notes: empty || brandId !== 1 ? null : {
@@ -197,12 +194,11 @@ function prompts(state, q) {
     const p = BRANDS.flatMap(b => b.prompts.map(x => ({ ...x, brand: b.id }))).find(x => x.id === id);
     if (!p) return [404, { error: 'not_found' }];
     const day = q.get('day');
-    const search = isSearch(day, acct.tier);
     return [200, { prompt: p, day, engines: engineIds.map(e => ENGINES[e]), answers: engineIds.map((e, i) => ({
-      engine: e, status: i === 3 ? 'failed' : 'ok', error: null, model: i === 3 ? null : `${e}-model-example`, mode: search ? 'search' : 'plain',
+      engine: e, status: i === 3 ? 'failed' : 'ok', error: null, model: i === 3 ? null : `${e}-model-example`, mode: 'search',
       named: p.kind === 'category' ? i !== 1 : null, recognised: p.kind === 'brand' ? i !== 2 : null,
       answer: i === 3 ? null : 'For a small café in Anytown, three bookkeepers are often suggested:\n\n1. Northside Books, who work with many hospitality clients.\n2. Sample Ledger Co., a local firm offering bookkeeping and payroll.\n3. Anytown Accounts, for VAT returns.\n\nCheck each firm’s reviews and ask about fixed monthly fees.',
-      citations: search && i !== 3 ? [{ url: '', domain: 'sampleledger.example', title: 'Bookkeeping for cafés' }, { url: '', domain: 'directory.example', title: 'Accountants in Anytown' }] : [],
+      citations: i !== 3 ? [{ url: '', domain: 'sampleledger.example', title: 'Bookkeeping for cafés' }, { url: '', domain: 'directory.example', title: 'Accountants in Anytown' }] : [],
       otherNames: i === 3 ? [] : [{ name: 'Northside Books', tracked: true }, { name: 'Anytown Accounts', tracked: false }],
     })) }];
   }
@@ -211,21 +207,17 @@ function prompts(state, q) {
   const from = q.get('from'); const to = q.get('to');
   const w = { from: new Date(Math.max(Date.parse(from), Date.parse(to) - 30 * DAY)).toISOString().slice(0, 10), to, clipped: Date.parse(to) - Date.parse(from) > 30 * DAY };
   const r = rng(brandId * 13);
-  const latestDay = (search) => { const ds = days(w.from, w.to).filter(d => isSearch(d, acct.tier) === search); return ds[ds.length - 1] || null; };
+  const latestDay = w.to;
   const rows = [];
   const list = state === 'empty' ? [] : [...brand.prompts.map(p => ({ ...p, active: true })), ...(brandId === 1 ? [{ id: 16, kind: 'category', text: 'Cheap bookkeeping apps for a florist', active: false }] : [])];
   for (const p of list) for (const e of engineIds) {
-    const part = search => {
-      const checked = search ? 8 : 22;
-      const failed = e === 'gemini' && p.id === 13 ? checked : 0;
-      const ok = checked - failed;
-      const positive = Math.floor(r() * (ok + 1));
-      const d = latestDay(search);
-      return { checked: ok, positive, failed, skipped: 0, ...(search ? { cited: Math.floor(r() * (ok + 1) * 0.6) } : {}), latest: ok && d ? { day: d, positive: r() < 0.6 } : null };
-    };
-    const s = part(true); const pl = part(false);
-    rows.push({ promptId: p.id, engine: e, checked: s.checked + pl.checked, positive: s.positive + pl.positive, failed: s.failed + pl.failed, skipped: 0,
-      latest: s.latest, search: s, plain: pl });
+    // Web search checks only (Phase 12A-2): the days since the switch in the table's window.
+    const checked = Math.min(SWITCH_DAYS, days(w.from, w.to).length);
+    const failed = e === 'gemini' && p.id === 13 ? checked : 0;
+    const ok = checked - failed;
+    const positive = Math.floor(r() * (ok + 1));
+    rows.push({ promptId: p.id, engine: e, checked: ok, positive, cited: Math.floor(r() * (ok + 1) * 0.6), failed, skipped: 0,
+      latest: ok ? { day: latestDay, positive: r() < 0.6 } : null });
   }
   return [200, { window: w, brand: brandId, engines: engineIds.map(e => ENGINES[e]), prompts: list, rows }];
 }
@@ -407,9 +399,9 @@ function ownerAccount(id) {
   const engines = PLAN[a.tier];
   const rows = [];
   for (const e of engines) {
-    rows.push({ engine: e, mode: 'search', status: 'ok', n: e === 'gemini' ? 8 : 10 }, { engine: e, mode: 'plain', status: 'ok', n: 25 });
+    rows.push({ engine: e, mode: 'search', status: 'ok', n: e === 'gemini' ? 33 : 35 });
     if (e === 'gemini') rows.push({ engine: e, mode: 'search', status: 'failed', n: 2 });
-    if (a.status === 'past_due' && e === 'openai') rows.push({ engine: e, mode: 'plain', status: 'skipped', n: 5 });
+    if (a.status === 'past_due' && e === 'openai') rows.push({ engine: e, mode: 'search', status: 'skipped', n: 5 });
   }
   const help = a.id === 5
     ? [{ ...OWNER_HELP[1], resolvedAt: null, resolvedBy: null }, { id: 7, topic: 'questions', message: 'Can we add questions about short lets?', createdAt: isoAgo(20, 11, 0), resolvedAt: isoAgo(19, 15, 0), resolvedBy: 1 }]
@@ -420,7 +412,7 @@ function ownerAccount(id) {
       engines, promptsUsed: brands.reduce((n, b) => n + b.prompts.length, 0), setupAt: a.setupAt ? Date.parse(a.setupAt) : null, inactiveSince: a.status === 'canceled' ? Date.parse(isoAgo(21)) : null,
       spendUsd: a.spendUsd, lastCheckAt: a.lastCheckAt, setupBy: a.setupBy },
     brands,
-    checks: { from: isoAgo(6).slice(0, 10), to: isoAgo(0).slice(0, 10), rows },
+    checks: { from: isoAgo(6).slice(0, 10), to: isoAgo(0).slice(0, 10), rows, earlierPlain: a.id === 5 ? 40 : 0 },
     reports: OWNER_REPORTS.filter(r => r.account.id === a.id).map(({ account, ...r }) => r),
     help,
     engineLabels: Object.values(ENGINES).map(e => ({ id: e.id, label: e.label })),
@@ -431,7 +423,7 @@ function ownerToday(q) {
   const day = q.get('day') || isoAgo(0).slice(0, 10);
   return [200, { ok: true, day, subject: `Legible daily checks: ${day}`, checks: 412, lines: [
     `Daily checks for ${day} (UTC)`,
-    'Checks: 412 (ok 404, failed 6, skipped 2)',
+    'Checks: 412 (ok 404, failed 6, skipped 2), all with live web search; citations: 1,822; checks citing the brand\'s own site: 96',
     'Stored versus planned at the current setup: 412 of 420 (8 missing)',
     'Claude: 103 ok, 1 failed, 0 skipped, spend $0.84',
     'ChatGPT (via API): 102 ok, 2 failed, 1 skipped, spend $1.12',
@@ -440,10 +432,9 @@ function ownerToday(q) {
     'Dead letter (ran out of deliveries): 0',
     'Skipped by a cost cap: 0',
     'Skipped, engine not configured: 0',
+    'Skipped, engine cannot search (no_search): 0',
     'Spend: $4.62 (estimated from token counts; DAILY_SPEND_CAP_USD is $40.00)',
     'Other names found by AI: 380 checks; by the rule: 24 checks. Name-cleaning spend: $0.09 (part of the spend above)',
-    'Web search checks: 140 (ok 137); citations: 611; checks citing the brand\'s own site: 38',
-    'Web search spend: Perplexity $1.20, Claude $0.30 (part of the spend above)',
     'Rows in checks: 18,204',
     'Database size: 41.2 MB (D1 Free allows 500 MB per database)',
     'Estimated queue operations: 1,281 (3 x 427 messages: 412 checks, 9 fan-out pages, 6 retries). This is an estimate; the exact figure is in the Cloudflare dashboard under Queues.',

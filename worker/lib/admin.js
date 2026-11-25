@@ -386,8 +386,9 @@ export async function handleAdminAccount(request, env, ctx, deps = {}) {
 
 // POST /api/admin/probe { engine, prompt, search? }: asks one engine once and answers with what came back, its usage
 // and the estimated cost. Stores nothing and logs neither the prompt nor the answer. With search: true the engine is
-// asked in web search mode (Phase 7b), as the daily checks ask it on SEARCH_DAYS, and the answer adds mode,
-// citations and searches; the cost then includes the search fee. search must be true or false when given.
+// asked in web search mode, as every daily check asks it (Phase 12A-2), and the answer adds mode, citations and
+// searches; the cost then includes the search fee. search must be true or false when given. Without it the engine
+// is asked without search: an owner diagnostic only (tools/admin.mjs sends search: true unless --plain).
 // 200 { ok: false, error: 'unconfigured' } when the engine's key or model var is empty;
 // 502 { ok: false, error: '<engine>_<code>' } when the engine fails.
 export async function handleAdminProbe(request, env, ctx, deps = {}) {

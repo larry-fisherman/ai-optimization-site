@@ -224,8 +224,10 @@ export async function buildReport(env, brandId, month, context) {
 
 // Web search only (Phase 12A-2, wording item 12A2-02): one sentence on how each assistant is asked.
 export const MONTHLY_DISCLAIMER_SEARCH = 'How these results are made: each assistant is asked through its API with live web search, so its answers reflect what it finds online and may differ from what its own app shows a person. “Named” and “recognised” are simple text checks on each answer. These are observations of what the assistants answered this month, not a guarantee of what they will answer.';
-// The disclaimer of the reports built with Phase 7b's two kinds of result, kept for their stored drafts.
-export const MONTHLY_DISCLAIMER = 'How these results are made: each assistant is asked through its API. On Mondays and Fridays (UTC) it is asked with live web search, so its answers reflect what it finds online; on the other days it answers from its built-in knowledge. Either way, its answers may differ from what its own app shows a person. “Named” and “recognised” are simple text checks on each answer. These are observations of what the assistants answered this month, not a guarantee of what they will answer.';
+// The disclaimer of the reports built with Phase 7b's two kinds of result, kept for their unsent drafts. Their
+// schedule differed by plan and phase and is not in the snapshot, so it names no days (wording item 12A2-21; sent
+// reports are frozen text and unchanged).
+export const MONTHLY_DISCLAIMER = 'How these results are made: each assistant is asked through its API. Some checks asked it with live web search, so those answers reflect what it finds online; the others were answered from its built-in knowledge. Either way, its answers may differ from what its own app shows a person. “Named” and “recognised” are simple text checks on each answer. These are observations of what the assistants answered this month, not a guarantee of what they will answer.';
 // The disclaimer of the reports built before web search days, kept for their stored drafts.
 export const MONTHLY_DISCLAIMER_PLAIN = 'How these results are made: each AI assistant is asked through its API, without live web search, so its answers may differ from what the assistant’s own app shows. “Named” and “recognised” are simple text checks on each answer. These are observations of what the assistants answered this month, not a guarantee of what they will answer.';
 export const SEARCH_LABEL = 'With live web search';
@@ -395,7 +397,7 @@ const cellText = (kind, c) => {
   return `${m.mark} ${m.word}${m.days ? ` (${m.days})` : ''}${cited}${c.review ? `; Legible team review: ${c.review}` : ''}`;
 };
 export const LEGEND = '✓ on every day it was checked · ◐ on some days · ✗ on none of them · – no answer this month. Day counts are in brackets.';
-export const LEGEND_MODES = `✓ on every day it was checked · ◐ on some days · ✗ on none of them · – no answer this month. The large mark is the result ${SEARCH_LABEL.toLowerCase()} (Mondays and Fridays); the line beneath it is the result ${PLAIN_LABEL.toLowerCase()} (the other days).`;
+export const LEGEND_MODES = `✓ on every day it was checked · ◐ on some days · ✗ on none of them · – no answer this month. The large mark is the result ${SEARCH_LABEL.toLowerCase()}; the line beneath it is the result ${PLAIN_LABEL.toLowerCase()}.`;
 
 // A cell with web search data, as text: the search result first, then built-in knowledge.
 function modeCellText(kind, c) {

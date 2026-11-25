@@ -176,10 +176,10 @@ class Guardrails(unittest.TestCase):
         prod_db, stage_db = cfg['d1_databases'][0], staging['d1_databases'][0]
         self.assertNotEqual(prod_db['database_id'], stage_db['database_id'])
         self.assertNotEqual(prod_db['database_name'], stage_db['database_name'])
-        # Queues: one producer, a consumer for the run queue and one for its dead-letter queue, different names
-        # per environment, and the same two crons.
-        self.check_queues(cfg, 'legible-runs', 'legible-runs-dlq')
-        self.check_queues(staging, 'legible-runs-staging', 'legible-runs-dlq-staging')
+        # Queues: the run queue and (Phase 12A-2) the free preview's own queue, each with a consumer and a consumer for
+        # its dead-letter queue, different names per environment, and the same two crons.
+        self.check_queues(cfg, 'legible-runs', 'legible-runs-dlq', 'legible-audits', 'legible-audits-dlq')
+        self.check_queues(staging, 'legible-runs-staging', 'legible-runs-dlq-staging', 'legible-audits-staging', 'legible-audits-dlq-staging')
         self.assertEqual(cfg['triggers']['crons'], ['0 3 * * *', '0 6 * * *'])
         self.assertEqual(staging['triggers']['crons'], cfg['triggers']['crons'])
         self.assertEqual(cfg['vars']['TRACKING_ENABLED'], 'false')
@@ -189,12 +189,15 @@ class Guardrails(unittest.TestCase):
                       'RAW_RETENTION_DAYS', 'ROLLUP_RETENTION_DAYS', 'CANCELLED_RETENTION_DAYS', 'SUBSCRIPTION_RETENTION_DAYS'):
                 self.assertTrue(str(env_vars[k]).isdigit(), k)
 
-    def check_queues(self, cfg, queue, dlq):
+    def check_queues(self, cfg, queue, dlq, audits, audits_dlq):
         q = cfg['queues']
-        self.assertEqual(q['producers'], [{'binding': 'RUN_QUEUE', 'queue': queue}])
+        self.assertEqual(q['producers'], [{'binding': 'RUN_QUEUE', 'queue': queue}, {'binding': 'AUDIT_QUEUE', 'queue': audits}])
         consumers = {c['queue']: c for c in q['consumers']}
-        self.assertEqual(sorted(consumers), sorted([queue, dlq]))
-        self.assertEqual(len(q['consumers']), 2)
+        self.assertEqual(sorted(consumers), sorted([queue, dlq, audits, audits_dlq]))
+        self.assertEqual(len(q['consumers']), 4)
+        audit = consumers[audits]
+        self.assertEqual((audit['max_batch_size'], audit['max_retries'], audit['dead_letter_queue']), (1, 3, audits_dlq))
+        self.assertTrue(audit['dead_letter_queue'].endswith(('-dlq', '-dlq-staging')))
         run = consumers[queue]
         self.assertEqual(run['max_batch_size'], 1)
         self.assertEqual(run['max_retries'], 3)

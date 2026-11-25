@@ -47,5 +47,18 @@ export async function ask(env, prompt, fetchFn = fetch, { timeoutMs, search = fa
     .filter(b => b && b.type === 'web_search_tool_result' && Array.isArray(b.content)).flatMap(b => b.content);
   const raw = [...inline, ...results].map(c => ({ url: c && c.url, title: c && c.title }));
   const server = usage.server_tool_use || {};
-  return { ...out, citations: cleanCitations(raw), searches: searchCount(server.web_search_requests) };
+  // citedSources: the sources the answer actually cites, its text blocks' inline citations only (not every search
+  // result), for the Recognised rule. searched: from usage.server_tool_use.web_search_requests when usage gives it
+  // (above 0), else from the content: a server_tool_use or web_search_tool_result block means it searched, none
+  // means it did not.
+  const reported = usage.server_tool_use && Number.isFinite(server.web_search_requests);
+  const searchBlocks = (Array.isArray(data.content) ? data.content : [])
+    .some(b => b && (b.type === 'server_tool_use' || b.type === 'web_search_tool_result'));
+  return {
+    ...out,
+    citations: cleanCitations(raw),
+    citedSources: cleanCitations(inline.map(c => ({ url: c && c.url, title: c && c.title }))),
+    searches: searchCount(server.web_search_requests),
+    searched: reported ? server.web_search_requests > 0 : searchBlocks,
+  };
 }

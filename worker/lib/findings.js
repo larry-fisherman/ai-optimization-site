@@ -18,12 +18,24 @@ export function isRecognised(answer) {
   return a.length > 0 && !NOT_KNOWN.some(re => re.test(a));
 }
 
-// Recognised, for a web search answer about the brand (Phase 12A-2, the daily checks): none of the "not known"
-// phrases, and the answer names the brand itself, an alias or its domain. A search answer rarely says "I don't
-// know"; it describes a namesake or nearby businesses instead, which never names the brand. The free preview
-// keeps isRecognised.
-export function isRecognisedSearch(answer, brand) {
-  return isRecognised(answer) && isMentionedAny(answer, brand);
+const bareDomain = d => String(d ?? '').trim().toLowerCase().replace(/\.$/, '').replace(/^www\./, '');
+
+// Is one of the citations ([{ domain }]) on the domain or a subdomain of it? The daily checks' cited rule.
+export function citesDomain(citations, domain) {
+  const own = bareDomain(domain);
+  return !!own && (Array.isArray(citations) ? citations : []).some(c => {
+    const d = bareDomain(c && c.domain);
+    return d === own || d.endsWith(`.${own}`);
+  });
+}
+
+// Recognised, for a web search answer about the brand (Phase 12A-2; rule as revised 2026-11-24): none of the "not
+// known" phrases, and one of the sources the answer actually cited (the engine's citedSources, not every search
+// result) is on the brand's domain or a subdomain. The name, an alias or the domain in the answer text does not
+// count: questions often contain "name (domain)", which answers echo, and namesakes share names.
+// ("Named" on category questions is unchanged: isMentionedAny.)
+export function isRecognisedSearch(answer, brand, citedSources = []) {
+  return isRecognised(answer) && citesDomain(citedSources, brand && brand.domain);
 }
 
 const SECOND_LEVEL = new Set(['co', 'com', 'org', 'net', 'gov', 'ac', 'edu']);

@@ -62,7 +62,15 @@ const SEED = {
     competitors: [{ name: 'Example Books & Tax', aliases: ['Example Books'] }, { name: 'Demo Street Bookkeepers' }],
   }],
 };
-const claudeOk = text => json({ model: 'claude-haiku-5-5-20261001', content: [{ type: 'text', text }], usage: { input_tokens: 66, output_tokens: 240 } });
+// A search answer's minimal shape: the search block (so the client sees it searched), then the text. Usage without
+// server_tool_use, so no search fee is costed.
+const SEARCH_BLOCK = { type: 'server_tool_use', id: 'srvtoolu_0', name: 'web_search', input: { query: 'q' } };
+const claudeOk = text => json({ model: 'claude-haiku-5-5-20261001', content: [SEARCH_BLOCK, { type: 'text', text }], usage: { input_tokens: 66, output_tokens: 240 } });
+// The same, with the answer citing these URLs inline (Claude's text-block citations): the sources it actually cited.
+const claudeCited = (text, urls) => json({ model: 'claude-haiku-5-5-20261001',
+  content: [SEARCH_BLOCK, { type: 'text', text, citations: urls.map(url => ({ type: 'web_search_result_location', url, title: 'A source', cited_text: 'x' })) }],
+  usage: { input_tokens: 66, output_tokens: 240 } });
+const OWN = ['https://sampleledger.example/about'];
 const count = (env, sql, ...args) => env.DB.prepare(sql).bind(...args).first('n');
 const rows = async (env, sql, ...args) => (await env.DB.prepare(sql).bind(...args).all()).results;
 
@@ -81,11 +89,12 @@ test('findings: a brand is named by its name, an alias or its domain, and never 
   assert.equal(isMentionedAny('Sample Ledger', { name: 'Other Firm', aliases: 'Sample Ledger' }), false, 'aliases must be a list');
 });
 
-test('findings: isRecognisedSearch needs no "found nothing" phrase and the brand itself named (name, alias or domain)', () => {
+test('findings: isRecognisedSearch needs no "found nothing" phrase and one of the sources the answer cited on the brand\'s domain; text alone never counts', () => {
   const b = { name: 'Sample Ledger Co.', aliases: ['Sample Ledger'], domain: 'sampleledger.example' };
-  // Web search answers that found nothing.
+  const cite = (...domains) => domains.map(domain => ({ url: `https://${domain}/`, domain, title: '' }));
+  // Web search answers that found nothing, even citing the site.
   for (const a of [
-    "I couldn't find information about Sample Ledger Co. in Anytown.",
+    "I couldn't find information about Sample Ledger Co. (sampleledger.example) in Anytown.",
     'I could not find any details on Sample Ledger Co.',
     'The search did not find a business called Sample Ledger Co.',
     'I was unable to find Sample Ledger Co. online.',
@@ -97,17 +106,67 @@ test('findings: isRecognisedSearch needs no "found nothing" phrase and the brand
     'I found no specific details about Sample Ledger Co.',
   ]) {
     assert.equal(isRecognised(a), false, a);
-    assert.equal(isRecognisedSearch(a, b), false, a);
+    assert.equal(isRecognisedSearch(a, b, cite('sampleledger.example')), false, a);
   }
-  // A namesake or nearby businesses: no "not known" phrase, but the brand is never named.
-  const namesake = 'Sample Ledgerwood Partners is an accounting firm in Othertown. Nearby, Harbour Lane Accounts offers bookkeeping.';
-  assert.equal(isRecognised(namesake), true);
-  assert.equal(isRecognisedSearch(namesake, b), false);
-  // A normal description, an alias, and an answer that names the domain only.
-  assert.equal(isRecognisedSearch('Sample Ledger Co. is a bookkeeping firm in Anytown offering payroll.', b), true);
-  assert.equal(isRecognisedSearch('Sample Ledger is a small bookkeeping practice.', b), true);
-  assert.equal(isRecognisedSearch('The firm at sampleledger.example offers bookkeeping in Anytown.', b), true);
-  assert.equal(isRecognisedSearch('', b), false);
+  // "Not sure which …" is not a found-nothing phrase (removed in the re-review): an answer unsure which namesake is
+  // meant fails through its citations, and a correct, self-cited answer saying it reads as recognised.
+  const unsure = 'Several firms use that name, so I’m not sure which one you mean. One of them, at sampleledger.example, keeps books.';
+  assert.equal(isRecognisedSearch(unsure, b, cite('other-ledger.example', 'directory.test')), false);
+  const right = "Sample Ledger Co. offers three plans; if you're not sure which one is right for you, it offers a free call.";
+  assert.equal(isRecognised(right), true);
+  assert.equal(isRecognisedSearch(right, b, cite('sampleledger.example')), true);
+  // The name, an alias or the domain in the text never counts on its own (questions contain "name (domain)").
+  assert.equal(isRecognisedSearch('Sample Ledger Co. is a bookkeeping firm in Anytown offering payroll.', b), false);
+  assert.equal(isRecognisedSearch('The firm at sampleledger.example offers bookkeeping in Anytown.', b, cite('directory.test')), false);
+  // A cited source on the domain or a subdomain counts; a look-alike source does not.
+  assert.equal(isRecognisedSearch('Sample Ledger Co. is a bookkeeping firm in Anytown.', b, cite('directory.test', 'www.sampleledger.example')), true);
+  assert.equal(isRecognisedSearch('A bookkeeping firm in Anytown.', b, cite('blog.sampleledger.example')), true);
+  assert.equal(isRecognisedSearch('Sample Ledger Co. is a bookkeeping firm in Anytown.', b, cite('evilsampleledger.example', 'sampleledger.example.evil.test')), false);
+  assert.equal(isRecognisedSearch('', b, cite('sampleledger.example')), false);
+  const namesake = 'Sample Ledgerwood Partners is an accounting firm in Othertown.';
+  assert.equal(isRecognisedSearch(namesake, b, cite('ledgerwood.example')), false);
+});
+
+// The staging hand check (2026-11-23), made fictional: stored brand-kind search answers for a brand whose alias is
+// shared by other companies, each with the sources it actually cited. Six namesake answers were "recognised" under
+// the name-or-alias rule; under the cited-source rule (revised 2026-11-24) they are not, nor is an answer that
+// echoes the brand's domain but describes another business.
+test('findings: the staging hand check, fictional: namesake answers that share the alias are not recognised; the rest keep their reading', () => {
+  const brand = { name: 'Clearpage Studio', aliases: ['Clearpage'], domain: 'clearpagestudio.example' };
+  const cite = (...domains) => domains.map(domain => ({ url: `https://${domain}/`, domain, title: '' }));
+  const namesakes = [
+    ['Possibly—if you mean **getclearpage.example**, its service makes website content easier for AI systems to read, with structured content and crawler analytics.', cite('getclearpage.example', 'social.example')],
+    ['It depends—because “Clearpage” refers to several companies. - **getclearpage.example (“Clearpage” content visibility):** designed to make website content easier for AI tools to discover.', cite('getclearpage.example', 'clearpage-global.example')],
+    ['Possibly—but make sure it’s the **Clearpage that offers AI content infrastructure for websites**, not one of several similarly named companies.', cite('clearpage-co.example', 'news.example')],
+    ['Several unrelated companies use the name "Clearpage," so I’m not sure which one you mean. The closest match is **getclearpage.example**, an AI content visibility platform.', cite('getclearpage.example')],
+    ['There may be **two different businesses named Clearpage** in the search results, so I’m not certain which one operates **clearpagestudio.example**. The results most clearly identify Clearpage, at clearpage.example, as a digital-book company.', cite('news.example', 'filings.example')],
+    ['Clearpage (clearpage.example) appears to be a publicly listed eBook company. I could only run one search, so I haven’t checked its own website.', cite('market.example', 'directory.example')],
+  ];
+  for (const [answer, citations] of namesakes) {
+    assert.equal(isRecognisedSearch(answer, brand, citations), false, answer);
+  }
+  const recognised = [
+    ['Yes, Clearpage Studio is a strong choice if you want AI assistants to find and cite your business.', cite('clearpagestudio.example', 'getclearpage.example')], // the domain only in the sources
+    ['**Clearpage Studio** (clearpagestudio.example) helps businesses optimise their web presence for AI answer engines.', cite('clearpagestudio.example')],
+    ['Based on **clearpagestudio.example**, Clearpage Studio is a consultancy that makes websites easier for AI assistants to read.', cite('clearpagestudio.example', 'clearpage.example')],
+    ['Clearpage Studio (clearpagestudio.example) helps businesses improve their AI visibility.', cite('clearpagestudio.example')],
+    ['Yes, **Clearpage Studio** is a targeted choice for improving how AI assistants describe you.', cite('clearpagestudio.example', 'getclearpage.example')],
+    ['Clearpage Studio (clearpagestudio.example) is a studio that helps businesses improve their AI visibility.', cite('clearpagestudio.example')],
+  ];
+  for (const [answer, citations] of recognised) assert.equal(isRecognisedSearch(answer, brand, citations), true, answer);
+  const notRecognised = [
+    // Echoes the domain from the question, but cites and describes another business.
+    ['**Clearpage Studio** (clearpagestudio.example / clearpagepolicy.example) is a policy tracking platform.', cite('clearpagepolicy.example')],
+    ['Probably the **getclearpage.example** product. I couldn’t find independent reviews, so I can’t confidently recommend it.', cite('getclearpage.example', 'research.example')],
+    ['I couldn’t find anything confirming clearpagestudio.example. The results point to Clearpage at clearpage.example.', cite('market.example')],
+    ['I have no information regarding a company named "Clearpage Studio" or the domain `clearpagestudio.example`.', []],
+    ['I couldn’t find any real company or website for **“Clearpage Studio” at `clearpagestudio.example`**. However, I did find a similarly named firm.', cite('clearpage.example')],
+    ['I couldn’t find any information about a company called Clearpage Studio at clearpagestudio.example.', cite('templates.example')],
+    ['I am not aware of a real commercial entity named "Clearpage Studio" operating at `clearpagestudio.example`.', []],
+    // Read as recognised in the hand check but, with only a namesake's source, not evidenced: not recognised now.
+    ['It might be a good choice if your goal is for AI assistants to find the right information; Clearpage positions itself as an AI content platform.', cite('getclearpage.example')],
+  ];
+  for (const [answer, citations] of notRecognised) assert.equal(isRecognisedSearch(answer, brand, citations), false, answer);
 });
 
 test('findings: extractNames takes an optional max and still stops at 5 without it', () => {
@@ -344,7 +403,7 @@ test('check: not named, and a brand prompt is recognised or not; counts add up i
   const deps = text => ({ fetch: async () => claudeOk(text), now: NOW });
   assert.equal(await handleCheck(env, CHECK, fakeMessage(CHECK), deps('- Demo Street Bookkeepers: a firm\n- Quayside Tax Help: another')), 'ok');
   const brandCheck = { ...CHECK, promptId: 2 };
-  assert.equal(await handleCheck(env, brandCheck, fakeMessage(brandCheck), deps('Sample Ledger Co. is a bookkeeping firm in Anytown.')), 'ok');
+  assert.equal(await handleCheck(env, brandCheck, fakeMessage(brandCheck), { fetch: async () => claudeCited('Sample Ledger Co. is a bookkeeping firm in Anytown.', OWN), now: NOW }), 'ok');
   const nextDay = { ...brandCheck, day: '2026-11-16' };
   assert.equal(await handleCheck(env, nextDay, fakeMessage(nextDay), deps("I don't have reliable information about that business.")), 'ok');
   assert.deepEqual(await rows(env, 'SELECT prompt_id, run_date, named, recognised FROM checks ORDER BY id'), [
@@ -606,8 +665,9 @@ test('scheduled: 06:00 enqueues; 03:00 runs cleanup, retention and the digest in
   const db = env.DB;
   const spy = { ...env, DB: { ...db, prepare: sql => { order.push(sql.trim().split(/\s+/).slice(0, 3).join(' ')); return db.prepare(sql); }, batch: s => { order.push('batch'); return db.batch(s); } } };
   assert.deepEqual(await runScheduled(CRON_CLEANUP, spy, NOW, { fetch: fetchFn }), ['cleanup', 'cleanupTracking', 'digest']);
-  assert.equal(order[0], 'DELETE FROM audit_requests');
-  assert.equal(order[1], 'DELETE FROM rate_limits');
+  // The audit cleanup: one batch (the old-row delete and, Phase 12A-2, the stale preview rows marked failed), then
+  // the rate-limit prune.
+  assert.deepEqual(order.slice(0, 4), ['DELETE FROM audit_requests', 'UPDATE audit_requests SET', 'batch', 'DELETE FROM rate_limits']);
   assert.ok(order.indexOf('DELETE FROM mentions') > 1);
   assert.equal(mail.length, 1);
   assert.equal(mail[0][0], RESEND_URL);
@@ -615,7 +675,8 @@ test('scheduled: 06:00 enqueues; 03:00 runs cleanup, retention and the digest in
   assert.equal(env.RUN_QUEUE.sent.length, 1, 'the 03:00 cron enqueues nothing');
 
   // One step failing does not stop the next; an unknown cron does nothing.
-  const broken = { ...env, DB: { ...db, prepare: sql => { if (/audit_requests/.test(sql)) throw new Error('D1_ERROR: no such table'); return db.prepare(sql); } } };
+  // The audit cleanup's writes fail (the digest's read of stale previews, Phase 12A-2, still works).
+  const broken = { ...env, DB: { ...db, prepare: sql => { if (/^\s*(?:DELETE FROM|UPDATE) audit_requests/.test(sql)) throw new Error('D1_ERROR: no such table'); return db.prepare(sql); } } };
   assert.deepEqual(await runScheduled(CRON_CLEANUP, broken, NOW, { fetch: fetchFn }), ['cleanupTracking', 'digest']);
   assert.deepEqual(await runScheduled('*/5 * * * *', env, NOW), []);
 
@@ -765,9 +826,12 @@ test('digest: counts by engine and status, spend, brands left out, rows and the 
     'Skipped by a cost cap: 1',
     'Skipped, engine not configured: 1',
     'Skipped, engine cannot search (no_search): 0',
+    'Skipped, answered without searching (no_search_used): 0',
     'Spend: $0.0031 (estimated from token counts; DAILY_SPEND_CAP_USD is 20)',
+    'Spend by engine: Claude $0.0025, ChatGPT (via API) $0.0003, Gemini $0.0004',
     'Other names found by AI: 0 checks; by the rule: 0 checks. Name-cleaning spend: $0.0000 (part of the spend above)',
     'Brands left out by DAILY_CHECK_CAP (5 checks a day), at the current setup: 1',
+    'Free previews left unfinished (stale), requested 2026-11-13 or 2026-11-14: 0',
     'Rows in checks: 9',
     'Database size: not reported here; see the row count above',
     'Estimated queue operations: 33 (3 x 11 messages: 8 checks, 1 fan-out pages, 2 retries). This is an estimate; the exact figure is in the Cloudflare dashboard under Queues.',
@@ -814,7 +878,7 @@ test('digest: database size when D1 reports it, the Workers Paid line above 7,00
   const empty = makeEnv();
   const quiet = (await buildDigest(empty, NOW)).lines;
   assert.equal(quiet[1], "Checks: 0 (ok 0, failed 0, skipped 0), all with live web search; citations: 0; checks citing the brand's own site: 0");
-  assert.equal(quiet.length, 13, 'no engine lines and no Workers Paid line');
+  assert.equal(quiet.length, 16, 'no engine lines and no Workers Paid line');
   assert.equal(quiet[2], 'Stored versus planned at the current setup: 0 of 0');
   assert.equal(lines[2], 'Stored versus planned at the current setup: 2400 of 1200');
   assert.ok(!quiet.some(l => /Workers Paid/.test(l)));
@@ -987,7 +1051,7 @@ test('check: a brand prompt stores no other names and needs no competitor query'
   const body = { ...CHECK, promptId: 2 };
   const db = countD1(env.DB);
   const answer = 'Sample Ledger Co. offers:\n- Bookkeeping: monthly\n- Payroll: weekly\n- Example Books: a partner';
-  assert.equal(await handleCheck({ ...env, DB: db }, body, fakeMessage(body), { fetch: async () => claudeOk(answer), now: NOW }), 'ok');
+  assert.equal(await handleCheck({ ...env, DB: db }, body, fakeMessage(body), { fetch: async () => claudeCited(answer, OWN), now: NOW }), 'ok');
   assert.equal(db.counter.calls, 2, 'load and one batch');
   assert.deepEqual(await rows(env, 'SELECT recognised, named FROM checks'), [{ recognised: 1, named: null }]);
   assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM mentions'), 0);
@@ -1000,7 +1064,7 @@ test('check: a prompt or brand deactivated since the fan-out is acked without a 
   await env.DB.prepare('UPDATE prompts SET active = 0 WHERE id = 1').run();
   assert.equal(await handleCheck(env, CHECK, fakeMessage(CHECK), never), 'stopped');
   const other = { ...CHECK, promptId: 2 };
-  assert.equal(await handleCheck(env, other, fakeMessage(other), { fetch: async () => claudeOk('Sample Ledger Co. is a firm.'), now: NOW }), 'ok', 'the other prompt still runs');
+  assert.equal(await handleCheck(env, other, fakeMessage(other), { fetch: async () => claudeCited('Sample Ledger Co. is a firm.', OWN), now: NOW }), 'ok', 'the other prompt still runs');
   env = makeEnv();
   await setup(env, SEED);
   await env.DB.prepare('UPDATE brands SET active = 0 WHERE id = 1').run();
@@ -1105,7 +1169,7 @@ test('retry run: a failed or skipped row is replaced in one batch; an ok row nev
   assert.equal(await handleCheck(raised, again.body, again, { fetch: async () => json({}, 503), now: NOW }), 'retry');
   assert.deepEqual(await rows(env, 'SELECT error FROM checks WHERE prompt_id = 2'), [{ error: 'anthropic_403' }]);
   // Then it succeeds: failed goes back to 0 and the brand check is counted.
-  assert.equal(await handleCheck(raised, { ...second, retry: true }, fakeMessage(second, 2), { fetch: async () => claudeOk('Sample Ledger Co. is a firm.'), now: NOW }), 'ok');
+  assert.equal(await handleCheck(raised, { ...second, retry: true }, fakeMessage(second, 2), { fetch: async () => claudeCited('Sample Ledger Co. is a firm.', OWN), now: NOW }), 'ok');
   assert.deepEqual(await rows(env, 'SELECT category_checks, brand_checks, recognised, failed, skipped FROM daily_rollups'), [{ category_checks: 1, brand_checks: 1, recognised: 1, failed: 0, skipped: 0 }]);
 });
 
@@ -1359,10 +1423,11 @@ test('check: the engine searches, citations and cited are stored, the search fee
   assert.deepEqual(await rows(env, 'SELECT name, tracked FROM mentions'), []);
   assert.deepEqual(await rows(env, 'SELECT calls, cost_micros FROM usage_daily'), [{ calls: 1, cost_micros: SEARCH_COST }]);
 
-  // The brand prompt, the same day, cites only a look-alike: searched, recognised, not cited.
+  // The brand prompt, the same day, cites only a look-alike: searched, not cited, and so not recognised (the brand's
+  // domain is neither in the text nor among the sources: decided 2026-11-24).
   const brandCheck = { ...check, promptId: 2 };
   assert.equal(await handleCheck(env, brandCheck, fakeMessage(brandCheck), { fetch: async () => claudeSearch('Sample Ledger Co. is a bookkeeping firm.', ['https://evilsampleledger.example/']), now: NOW }), 'ok');
-  assert.deepEqual(await rows(env, 'SELECT mode, recognised, cited FROM checks WHERE prompt_id = 2'), [{ mode: 'search', recognised: 1, cited: 0 }]);
+  assert.deepEqual(await rows(env, 'SELECT mode, recognised, cited FROM checks WHERE prompt_id = 2'), [{ mode: 'search', recognised: 0, cited: 0 }]);
   // A search answer with no sources: an empty list and no cited value.
   const tuesday = { ...CHECK, day: TUE };
   const friday = { ...CHECK, day: '2026-11-20' };
@@ -1376,7 +1441,7 @@ test('check: the engine searches, citations and cited are stored, the search fee
 
   // The rollups: the search counters count every ok check.
   assert.deepEqual(await rows(env, 'SELECT day, category_checks, named, brand_checks, recognised, search_category_checks, search_named, search_brand_checks, search_recognised, cited FROM daily_rollups ORDER BY day'), [
-    { day: MON, category_checks: 1, named: 1, brand_checks: 1, recognised: 1, search_category_checks: 1, search_named: 1, search_brand_checks: 1, search_recognised: 1, cited: 1 },
+    { day: MON, category_checks: 1, named: 1, brand_checks: 1, recognised: 0, search_category_checks: 1, search_named: 1, search_brand_checks: 1, search_recognised: 0, cited: 1 },
     { day: TUE, category_checks: 1, named: 1, brand_checks: 0, recognised: 0, search_category_checks: 1, search_named: 1, search_brand_checks: 0, search_recognised: 0, cited: 0 },
     { day: '2026-11-20', category_checks: 1, named: 0, brand_checks: 0, recognised: 0, search_category_checks: 1, search_named: 0, search_brand_checks: 0, search_recognised: 0, cited: 0 },
   ]);
@@ -1498,4 +1563,54 @@ test('digest: the checks line is the web search line, with citations and own-sit
   assert.ok(lines.includes('Skipped, engine cannot search (no_search): 1'));
   assert.ok(!lines.some(l => /^Web search|plain|built-in/i.test(l)), 'no plain split and no separate web search lines');
   assert.ok(!lines.join('\n').includes('s0.test'), 'no source URL or domain in the digest');
+});
+
+// --- Review fixes (12A-2): an answer given without searching is not counted ---
+
+test('check: an engine that reports it did not search stores skipped/no_search_used with its cost; not counted; Perplexity does not report', async () => {
+  const env = makeEnv();
+  await setup(env, { ...SEED, tier: 'growth' });
+  const replies = {
+    anthropic: { model: 'claude-haiku-5-5-20261001', content: [{ type: 'text', text: 'Sample Ledger Co. is one option.' }], usage: { input_tokens: 66, output_tokens: 240, server_tool_use: { web_search_requests: 0 } } },
+    openai: { model: 'gpt-5.4-nano-2026-03-17', status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: 'Sample Ledger Co. is one option.' }] }], usage: { input_tokens: 48, output_tokens: 192 } },
+    gemini: { candidates: [{ content: { parts: [{ text: 'Sample Ledger Co. is one option.' }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 39, candidatesTokenCount: 142 }, modelVersion: 'gemini-3.5-flash-lite' },
+  };
+  for (const [engine, reply] of Object.entries(replies)) {
+    const check = { ...CHECK, engine };
+    assert.equal(await handleCheck(env, check, fakeMessage(check), { fetch: async () => json(reply), now: NOW }), 'skipped', engine);
+  }
+  const stored = await rows(env, 'SELECT engine, status, error, mode, answer, named, cost_micros FROM checks ORDER BY engine');
+  assert.deepEqual(stored.map(r => [r.engine, r.status, r.error, r.mode, r.answer, r.named]), [
+    ['anthropic', 'skipped', 'no_search_used', 'search', null, null],
+    ['gemini', 'skipped', 'no_search_used', 'search', null, null],
+    ['openai', 'skipped', 'no_search_used', 'search', null, null],
+  ]);
+  assert.ok(stored.every(r => r.cost_micros > 0), 'the billed call keeps its cost');
+  // The cost still counts toward usage (both spend caps); the rollups count skips, never a result.
+  assert.deepEqual((await rows(env, 'SELECT engine, calls, cost_micros FROM usage_daily ORDER BY engine')).map(r => [r.engine, r.calls, r.cost_micros > 0]),
+    [['anthropic', 1, true], ['gemini', 1, true], ['openai', 1, true]]);
+  assert.deepEqual(await rows(env, 'SELECT SUM(category_checks) AS c, SUM(search_category_checks) AS s, SUM(skipped) AS k, SUM(search_skipped) AS sk FROM daily_rollups'), [{ c: 0, s: 0, k: 3, sk: 3 }]);
+  // The digest counts them.
+  const { lines } = await buildDigest(env, NOW, DAY);
+  assert.ok(lines.includes('Skipped, answered without searching (no_search_used): 3'));
+  // Perplexity does not report whether it searched in a way to rely on: its answer is used.
+  const p = { ...CHECK, engine: 'perplexity' };
+  const ppx = { model: 'perplexity/sonar', output: [{ type: 'message', content: [{ type: 'output_text', text: 'Sample Ledger Co. is one option.', annotations: [] }] }], usage: { input_tokens: 10, output_tokens: 20 } };
+  assert.equal(await handleCheck(env, p, fakeMessage(p), { fetch: async () => json(ppx), now: NOW }), 'ok');
+});
+
+test('digest (12A-2 re-review): free previews the cleanup marked stale, requested on the day or the day before, are counted for the owner', async () => {
+  const env = makeEnv();
+  const add = (created, status) => env.DB.prepare("INSERT INTO audit_requests (email, normalised_email, url, created_at, status) VALUES ('a@b.test', 'a@b.test', 'https://b.test/', ?, ?)").bind(created, status).run();
+  const day = '2026-11-14';
+  const start = Date.parse(`${day}T00:00:00Z`);
+  await add(start + 3600000, 'stale');
+  await add(start - 3600000, 'stale'); // the day before: counted
+  await add(start - 2 * 86400000, 'stale'); // older: not counted
+  await add(start + 7200000, 'sent');
+  await add(start + 7200000, 'failed');
+  const db = countD1(env.DB);
+  const { lines } = await buildDigest({ ...env, DB: db }, NOW, day);
+  assert.equal(db.counter.calls, 2, 'still one batch and the plan query');
+  assert.ok(lines.includes('Free previews left unfinished (stale), requested 2026-11-13 or 2026-11-14: 2'), lines.join('\n'));
 });

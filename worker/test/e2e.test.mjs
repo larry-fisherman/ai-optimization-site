@@ -348,10 +348,13 @@ test('the 03:00 cron sends the owner a digest whose text shows the counts', asyn
     'Skipped by a cost cap: 0',
     'Skipped, engine not configured: 0',
     'Skipped, engine cannot search (no_search): 0',
+    'Skipped, answered without searching (no_search_used): 0',
     `Spend: ${spend(5 * (COST.anthropic + COST.openai + COST.gemini))} (estimated from token counts; DAILY_SPEND_CAP_USD is 3)`,
+    `Spend by engine: Claude ${spend(5 * COST.anthropic)}, ChatGPT (via API) ${spend(5 * COST.openai)}, Gemini ${spend(5 * COST.gemini)}`,
     // NAMES_MODEL is not set until the name-cleaning test at the end: the 12 category checks used the rule.
     'Other names found by AI: 0 checks; by the rule: 12 checks. Name-cleaning spend: $0.0000 (part of the spend above)',
     'Brands left out by DAILY_CHECK_CAP (60 checks a day), at the current setup: 0',
+    'Free previews left unfinished (stale), requested 2026-11-15 or 2026-11-16: 0',
     'Rows in checks: 75',
     'Database size: not reported here; see the row count above',
     'Estimated queue operations: 48 (3 x 16 messages: 15 checks, 1 fan-out pages, 0 retries). This is an estimate; the exact figure is in the Cloudflare dashboard under Queues.',
@@ -853,6 +856,8 @@ function searchReply(engine, text, index) {
           { web: { uri: 'https://vertexaisearch.cloud.google.com/grounding-api-redirect/1', title: 'directory.test' } },
           ...(brandPrompt ? [{ web: { uri: 'https://vertexaisearch.cloud.google.com/grounding-api-redirect/2', title: 'sampleledger.example' } }] : []),
         ],
+        // The text rests on every chunk (the sources it actually cites).
+        groundingSupports: [{ segment: { startIndex: 0, endIndex: text.length }, groundingChunkIndices: brandPrompt ? [0, 1] : [0] }],
       },
     }],
     usageMetadata: { promptTokenCount: 31, candidatesTokenCount: 251 }, modelVersion: 'gemini-3.5-flash-lite',

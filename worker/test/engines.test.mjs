@@ -531,7 +531,7 @@ test('search: each client sends its search tool, a longer ceiling where needed, 
 
 test('search: Claude joins its text blocks as they are, takes citations from them and then from the search results, and counts its searches', async () => {
   const out = await askAnthropic(ENV, PROMPT, async () => json(SEARCH.anthropic()), { search: true });
-  assert.deepEqual(Object.keys(out), ['answer', 'usage', 'model', 'pricedAs', 'citations', 'searches']);
+  assert.deepEqual(Object.keys(out), ['answer', 'usage', 'model', 'pricedAs', 'citations', 'citedSources', 'searches', 'searched']);
   assert.equal(out.answer, 'Here are some options. Sample Ledger Co. offers bookkeeping and Harbour Lane Accounts is nearby.');
   assert.deepEqual(out.citations, [
     { url: 'https://www.sampleledger.example/services', domain: 'sampleledger.example', title: 'Services | Sample Ledger Co.' },
@@ -678,4 +678,63 @@ test('probe: search: true asks in search mode and adds mode, citations and searc
     assert.equal((await bad.json()).error, 'invalid_search');
   }
   assert.equal(called, 0);
+});
+
+// --- Review fixes (12A-2): the sources an answer actually cites, and whether it searched at all ---
+
+test('citedSources: only the sources each answer actually cites, not every search result; searched where the engine reports it', async () => {
+  // Claude: its text blocks' inline citations only (not the search results); searched from usage.server_tool_use.
+  const claude = await askAnthropic(ENV, PROMPT, async () => json(SEARCH.anthropic()), { search: true });
+  assert.deepEqual(claude.citedSources.map(c => c.domain), ['sampleledger.example', 'directory.test']);
+  assert.ok(claude.citations.some(c => c.domain === 'other.test') && !claude.citedSources.some(c => c.domain === 'other.test'));
+  assert.equal(claude.searched, true);
+  const quiet = SEARCH.anthropic();
+  quiet.content = quiet.content.map(b => (b.type === 'text' ? { type: 'text', text: b.text } : b));
+  assert.deepEqual((await askAnthropic(ENV, PROMPT, async () => json(quiet), { search: true })).citedSources, [], 'search results alone are not cited');
+  const none = SEARCH.anthropic();
+  none.usage.server_tool_use = { web_search_requests: 0 };
+  assert.equal((await askAnthropic(ENV, PROMPT, async () => json(none), { search: true })).searched, false);
+  // usage without server_tool_use: the content decides, both ways.
+  const unreported = SEARCH.anthropic();
+  delete unreported.usage.server_tool_use;
+  assert.equal((await askAnthropic(ENV, PROMPT, async () => json(unreported), { search: true })).searched, true, 'search blocks: it searched');
+  const onlyResult = SEARCH.anthropic();
+  delete onlyResult.usage.server_tool_use;
+  onlyResult.content = onlyResult.content.filter(b => b.type !== 'server_tool_use');
+  assert.equal((await askAnthropic(ENV, PROMPT, async () => json(onlyResult), { search: true })).searched, true, 'a web_search_tool_result block alone');
+  const noBlocks = SEARCH.anthropic();
+  delete noBlocks.usage.server_tool_use;
+  noBlocks.content = noBlocks.content.filter(b => b.type !== 'server_tool_use' && b.type !== 'web_search_tool_result');
+  assert.equal((await askAnthropic(ENV, PROMPT, async () => json(noBlocks), { search: true })).searched, false, 'no search blocks: it did not search');
+  // ChatGPT: its url_citation annotations and inline links; no web_search_call means it did not search.
+  const gpt = await askOpenai(ENV, PROMPT, async () => json(SEARCH.openai()), { search: true });
+  assert.deepEqual(gpt.citedSources.map(c => c.domain), ['sampleledger.example', 'directory.test']);
+  assert.equal(gpt.searched, true);
+  const gptNone = SEARCH.openai();
+  gptNone.output = gptNone.output.filter(i => i.type !== 'web_search_call');
+  assert.equal((await askOpenai(ENV, PROMPT, async () => json(gptNone), { search: true })).searched, false);
+  // Gemini: only the chunks a grounding support points at; no search query means it did not search.
+  const gem = await askGemini(ENV, PROMPT, async () => json(SEARCH.gemini()), { search: true });
+  assert.deepEqual(gem.citations.map(c => c.domain), ['sampleledger.example', 'directory.test']);
+  assert.deepEqual(gem.citedSources.map(c => c.domain), ['sampleledger.example']);
+  assert.equal(gem.searched, true);
+  const gemNone = SEARCH.gemini();
+  delete gemNone.candidates[0].groundingMetadata;
+  const ungrounded = await askGemini(ENV, PROMPT, async () => json(gemNone), { search: true });
+  assert.deepEqual([ungrounded.searched, ungrounded.citedSources], [false, []]);
+  // Perplexity: annotations, top-level citations and inline links, never the search_results; it does not report
+  // whether it searched in a way to rely on, so searched is null.
+  const ppx = await askPerplexity(ENV, PROMPT, async () => json(SEARCH.perplexity()), { search: true });
+  assert.deepEqual(ppx.citations.map(c => c.domain), ['openbookkeeping.test', 'directory.test']);
+  assert.deepEqual(ppx.citedSources.map(c => c.domain), ['openbookkeeping.test']);
+  assert.equal(ppx.searched, null);
+  // Top-level citations count only where a [n] marker (1-based) in the answer points at them.
+  const marked = { model: 'perplexity/sonar', citations: ['https://first.test/', 'https://second.test/', 'https://third.test/'],
+    output: [{ type: 'message', content: [{ type: 'output_text', text: 'A firm in Anytown [2]. Another one [3][9].', annotations: [] }] }],
+    usage: { input_tokens: 10, output_tokens: 20 } };
+  const m = await askPerplexity(ENV, PROMPT, async () => json(marked), { search: true });
+  assert.deepEqual(m.citedSources.map(c => c.domain), ['second.test', 'third.test']);
+  assert.deepEqual(m.citations.map(c => c.domain), ['first.test', 'second.test', 'third.test'], 'stored citations unchanged');
+  const unmarked = { ...marked, output: [{ type: 'message', content: [{ type: 'output_text', text: 'A firm in Anytown.', annotations: [] }] }] };
+  assert.deepEqual((await askPerplexity(ENV, PROMPT, async () => json(unmarked), { search: true })).citedSources, [], 'no marker: none of the list');
 });

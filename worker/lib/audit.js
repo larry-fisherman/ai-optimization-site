@@ -1,6 +1,10 @@
-// POST /api/audit: validate, verify Turnstile, apply limits, store a pending row, and hand it to the run queue
-// (Phase 12A-2: the two questions are asked with live web search, which can take up to 45 seconds, longer than
-// waitUntil allows after the response). The queue consumer (handleAuditMessage) generates and emails the report.
+// POST /api/audit: validate, verify Turnstile, apply limits, store a pending row, and hand it to the preview queue
+// (AUDIT_QUEUE, its own queue so a preview never waits behind the 06:00 checks; Phase 12A-2: the two questions are
+// asked with live web search, which can take up to 45 seconds, longer than waitUntil allows after the response).
+// The queue consumer (handleAuditMessage) claims the row, generates and emails the report.
+// Row statuses: pending (queued), processing (claimed by a delivery), sent, failed, and stale: a row left processing
+// or pending, marked so by the nightly cleanup (worker/index.js). Every status but failed counts toward the limits;
+// a late final update still turns a stale row into sent or failed.
 import { jsonResponse } from './http.js';
 import { MAX_BODY_BYTES, parseEmail, validateUrl } from './validate.js';
 import { isDisposable } from './disposable.js';
@@ -10,7 +14,7 @@ import { hashIp, ipWithinLimit, emailCount, dailyCount, intVar } from './limits.
 import { fetchHomepage, pageDigest } from './fetchpage.js';
 import { extractProfile, homepageNote, questionA, questionB, domainName } from './anthropic.js';
 import { ask as askRunClaude } from './engines/anthropic.js';
-import { isRecognised, isMentioned, extractNames } from './findings.js';
+import { isRecognised, isMentioned, extractNames, citesDomain } from './findings.js';
 import { sendEmail } from './resend.js';
 import { renderReport, BOOKING_URL, escapeHtml } from './report.js';
 
@@ -23,6 +27,8 @@ const MSG = {
   turnstile_failed: 'We could not confirm you are human. Please try again.',
   ip_limit: 'Too many requests from your network. Please try again later.',
   daily_cap: 'We have reached today’s limit for free previews. Please try again tomorrow, or book a consultation.',
+  // Wording item 12A2-22: the request was stored but could not be handed to the preview queue.
+  preview_unavailable: 'Sorry, we couldn’t start your preview just now. Please try again in a few minutes.',
 };
 
 const clip = (s, n) => String(s ?? '').replace(/[\r\n]+/g, ' ').slice(0, n);
@@ -49,14 +55,7 @@ async function notifyOwner(env, deps, { email, url, status, findings }) {
 
 // Is the site among an answer's sources: a source's domain is the site's hostname (without www.) or a subdomain of
 // it, as the daily checks' cited rule. false with no sources.
-export function siteCited(citations, hostname) {
-  const bare = d => String(d ?? '').trim().toLowerCase().replace(/\.$/, '').replace(/^www\./, '');
-  const own = bare(hostname);
-  return !!own && (Array.isArray(citations) ? citations : []).some(c => {
-    const d = bare(c && c.domain);
-    return d === own || d.endsWith(`.${own}`);
-  });
-}
+export const siteCited = (citations, hostname) => citesDomain(citations, hostname);
 
 // One of the two questions, asked through the daily checks' Claude client with live web search (Phase 12A-2), on
 // ANTHROPIC_RUN_MODEL and with BLIND_SYSTEM, as a daily check asks it. { answer, citations }; throws when it fails
@@ -64,7 +63,13 @@ export function siteCited(citations, hostname) {
 async function askWithSearch(env, question, fetchFn) {
   const r = await askRunClaude(env, question, fetchFn, { search: true });
   if (!r) throw new Error('anthropic_unconfigured');
-  return { answer: r.answer, citations: Array.isArray(r.citations) ? r.citations : [] };
+  // An answer given without searching is not a web search answer: that part is unavailable.
+  if (r.searched === false) throw new Error('anthropic_no_search_used');
+  return {
+    answer: r.answer,
+    citations: Array.isArray(r.citations) ? r.citations : [],
+    citedSources: Array.isArray(r.citedSources) ? r.citedSources : [],
+  };
 }
 
 // Profile, the two questions (with live web search) and the homepage note. Parts that fail are reported as
@@ -100,9 +105,9 @@ export async function generateFindings(env, deps, url, digest) {
   const answerB = b ? b.answer : null;
   if (!answerA && !answerB && !note) throw new Error('all_model_calls_failed');
 
-  // A web search answer rarely says "I don't know"; it describes a namesake or nearby businesses instead, so
-  // recognised also needs the business named (its name or domain).
-  const recognised = answerA ? isRecognised(answerA) && isMentioned(answerA, profile.name, hostname) : false;
+  // The daily checks' rule (isRecognisedSearch, revised 2026-11-24): no "found nothing" phrase, and one of the
+  // sources the answer actually cited is on the site. The domain in the text does not count: the question names it.
+  const recognised = answerA ? isRecognised(answerA) && citesDomain(a.citedSources, hostname) : false;
   const mentioned = answerB ? isMentioned(answerB, profile.name, hostname) : false;
   const listed = answerB ? extractNames(answerB, { name: profile.name, hostname }) : [];
   const sourcesA = a ? a.citations : [];
@@ -116,7 +121,10 @@ export async function generateFindings(env, deps, url, digest) {
   };
 }
 
-// The report's work, run by the queue consumer (handleAuditMessage). Never throws.
+// The report's work, run by the queue consumer (handleAuditMessage) on a row it has claimed (status processing).
+// The final UPDATE only applies to that claimed row (processing, or stale if the cleanup got there first); if it
+// fails, the error is thrown so the delivery is retried rather than acked (a retry finds the row still processing
+// and stops; the nightly cleanup then marks it stale, which the digest reports).
 export async function processAudit(env, deps, { id, email, url }) {
   let status = 'failed';
   let report = null;
@@ -133,10 +141,11 @@ export async function processAudit(env, deps, { id, email, url }) {
     console.error('audit_failed', id, e.message);
   }
   try {
-    await env.DB.prepare('UPDATE audit_requests SET status = ?, report = ?, findings = ? WHERE id = ?')
+    await env.DB.prepare("UPDATE audit_requests SET status = ?, report = ?, findings = ? WHERE id = ? AND status IN ('processing', 'stale')")
       .bind(status, report, findings ? JSON.stringify(findings) : null, id).run();
   } catch (e) {
     console.error('audit_update_failed', id);
+    throw e;
   }
   await notifyOwner(env, deps, { email, url: url.href, status, findings });
 }
@@ -200,27 +209,57 @@ export async function handleAudit(request, env, ctx, deps = {}) {
   const id = ins?.meta?.last_row_id;
 
   // The report is made by the queue consumer: the message carries the row id only, never the email or the URL.
-  await env.RUN_QUEUE.send({ kind: 'audit', id });
+  // If the row has no id or the send fails, the row is marked failed (so it does not count toward the limits) and
+  // the visitor gets the usual JSON error.
+  let queued = false;
+  if (isId(id)) {
+    try {
+      await env.AUDIT_QUEUE.send({ kind: 'audit', id });
+      queued = true;
+    } catch (e) {
+      console.error('audit_enqueue_failed', id, String((e && e.message) || 'error').split(':')[0].slice(0, 60));
+    }
+  } else {
+    console.error('audit_enqueue_failed', 'no_id');
+  }
+  if (!queued) {
+    try {
+      const mark = isId(id)
+        ? env.DB.prepare("UPDATE audit_requests SET status = 'failed' WHERE id = ? AND status = 'pending'").bind(id)
+        : env.DB.prepare("UPDATE audit_requests SET status = 'failed' WHERE normalised_email = ? AND created_at = ? AND status = 'pending'").bind(email.normalised, deps.now);
+      await mark.run();
+    } catch (e) {
+      console.error('audit_mark_failed_failed');
+    }
+    return refusal('preview_unavailable', 503, 'failed: could not queue');
+  }
   return jsonResponse({ ok: true }, 202);
 }
 
 const isId = v => Number.isInteger(v) && v > 0;
 
-// One { kind: 'audit', id } message from the run queue: the pending row is loaded by id and its report made and
-// emailed (processAudit). Returns 'invalid', 'gone' (no such row), 'duplicate' (the row is no longer pending: a
-// second delivery) or the row's new status. A D1 error is thrown, so the queue retries it with the existing delays.
+// One { kind: 'audit', id } message from the preview queue. The row is claimed first, atomically (pending →
+// processing, only if exactly one row changed), so two deliveries of the same message never both email. Then its
+// report is made and emailed (processAudit). Returns 'invalid', 'gone' (no such row), 'duplicate' (the row is no
+// longer pending: another delivery has it or had it) or the row's new status. A D1 error is thrown, so the queue
+// retries it with the existing delays.
 export async function handleAuditMessage(env, body, deps = {}) {
   if (!isId(body && body.id)) {
     console.error('audit_invalid_message');
     return 'invalid';
   }
+  const claim = await env.DB.prepare("UPDATE audit_requests SET status = 'processing' WHERE id = ? AND status = 'pending'").bind(body.id).run();
+  if (!claim || !claim.meta || claim.meta.changes !== 1) {
+    const seen = await env.DB.prepare('SELECT status FROM audit_requests WHERE id = ?').bind(body.id).first();
+    if (seen && seen.status === 'processing') console.error('audit_already_processing', body.id);
+    return seen ? 'duplicate' : 'gone';
+  }
   const row = await env.DB.prepare('SELECT id, email, url, status FROM audit_requests WHERE id = ?').bind(body.id).first();
   if (!row) return 'gone';
-  if (row.status !== 'pending') return 'duplicate';
   let url;
   try { url = new URL(row.url); } catch { url = null; }
   if (!url) {
-    await env.DB.prepare("UPDATE audit_requests SET status = 'failed' WHERE id = ? AND status = 'pending'").bind(row.id).run();
+    await env.DB.prepare("UPDATE audit_requests SET status = 'failed' WHERE id = ? AND status = 'processing'").bind(row.id).run();
     return 'failed';
   }
   await processAudit(env, { fetch: deps.fetch || fetch, now: deps.now || Date.now() }, { id: row.id, email: row.email, url });
@@ -228,14 +267,14 @@ export async function handleAuditMessage(env, body, deps = {}) {
   return after ? after.status : 'gone';
 }
 
-// An audit message that ran out of deliveries: its row, if still pending, is marked failed (so it does not count
-// toward the requester's limit). Logged by id only.
+// An audit message that ran out of deliveries: its row, if still pending or processing, is marked failed (so it
+// does not count toward the requester's limit). Logged by id only.
 export async function handleAuditDeadLetter(env, body) {
   if (!isId(body && body.id)) {
     console.error('dead_letter_invalid_message');
     return 'invalid';
   }
-  await env.DB.prepare("UPDATE audit_requests SET status = 'failed' WHERE id = ? AND status = 'pending'").bind(body.id).run();
+  await env.DB.prepare("UPDATE audit_requests SET status = 'failed' WHERE id = ? AND status IN ('pending', 'processing')").bind(body.id).run();
   console.error('dead_letter', 'audit', body.id);
   return 'failed';
 }

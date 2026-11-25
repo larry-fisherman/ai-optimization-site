@@ -18,7 +18,7 @@ import {
   cardLines, notCountedLine, resultCell, namesList, SCHEDULE_LINE,
   isOwnDomain, sourceItems, cardSummary, tabIndexFor, pageTitle,
   SECTIONS, DEFAULT_SECTION, SECTION_LABELS, controlsFor, documentTitle, kpiCards, citedFigure, citedCell,
-  isPaused, questionGroups,
+  isPaused, questionGroups, RECOGNISED_RULE_FROM, recognisedRuleNote,
 } from '../../js/app/views.js';
 import { isPlainClick, drawerNext } from '../../js/app/shell.js';
 import { shortEmail, accountInitial, menuNext, EMAIL_MAX } from '../../js/app/account.js';
@@ -514,4 +514,28 @@ test('views (Phase 12A): a question over the plan\'s limit is paused; a removed 
   const prompts = [{ id: 1, checked: true }, { id: 2, checked: false }, { id: 3 }, { id: 4, checked: false }];
   assert.deepEqual(questionGroups(prompts), { checked: [{ id: 1, checked: true }, { id: 3 }], paused: [{ id: 2, checked: false }, { id: 4, checked: false }] });
   assert.deepEqual(questionGroups(undefined), { checked: [], paused: [] });
+});
+
+test('views (12A-2 review): the Recognised figure says the rule changed when the period starts before the change', () => {
+  const totals = [{ engine: 'anthropic', categoryChecks: 4, named: 2, brandChecks: 2, recognised: 1, cited: 1, failed: 0, skipped: 0 }];
+  assert.equal(RECOGNISED_RULE_FROM, '2026-11-24');
+  assert.equal(recognisedRuleNote(RECOGNISED_RULE_FROM), 'From 24 Nov 2026, an answer counts only if it cited your website.');
+  const before = Object.fromEntries(kpiCards(totals, { from: '2026-11-01', to: '2026-11-30' }).map(c => [c.id, c]));
+  assert.equal(before.recognised.rule, 'From 24 Nov 2026, an answer counts only if it cited your website.');
+  assert.ok(!('rule' in before.named) && !('rule' in before.cited), 'only on the Recognised figure');
+  for (const w of [{ from: '2026-11-24', to: '2026-11-30' }, { from: '2026-12-01', to: '2026-12-30' }, undefined]) {
+    assert.ok(!('rule' in kpiCards(totals, w).find(c => c.id === 'recognised')), JSON.stringify(w));
+  }
+});
+
+test('views (12A-2 re-review): a skipped cell shows its reason: answered without searching, cannot search, or paused', () => {
+  const base = { checked: 0, positive: 0, failed: 0, latest: null };
+  assert.deepEqual(resultCell({ ...base, skipped: 3, skippedNoSearchUsed: 3 }, 'category'),
+    { result: 'Not checked: the AI answered without searching', days: 'on 3 of 3 days', tone: 'problem', open: false, day: null, cited: '' });
+  assert.equal(resultCell({ ...base, skipped: 2, skippedNoSearch: 2 }, 'brand').result, 'Not checked: this AI can’t search');
+  assert.equal(resultCell({ ...base, skipped: 2 }, 'brand').result, 'Not checked: paused');
+  // The main reason wins; a failure still reads as a failure.
+  assert.equal(resultCell({ ...base, skipped: 3, skippedNoSearchUsed: 1 }, 'category').result, 'Not checked: paused');
+  assert.equal(resultCell({ ...base, skipped: 3, skippedNoSearchUsed: 2 }, 'category').result, 'Not checked: the AI answered without searching');
+  assert.equal(resultCell({ ...base, failed: 1, skipped: 1, skippedNoSearchUsed: 1 }, 'category').result, 'Check failed');
 });

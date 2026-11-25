@@ -567,7 +567,9 @@ test('renderMonthly: a Phase 7b draft (two kinds of result) renders as before: l
   assert.ok(mail.html.includes('>4 of 4 days<') && mail.html.includes('Your site cited on 3 days') && mail.html.includes('Built-in: ✓ 7 of 7 days'));
   assert.ok(mail.html.includes('No web search answer'));
   assert.ok(mail.text.includes(`Key: ${LEGEND_MODES}`));
-  assert.ok(mail.text.includes('The large mark is the result with live web search (Mondays and Fridays); the line beneath it is the result from built-in knowledge (the other days).'));
+  // Unsent drafts of this kind name no days (12A2-21): their schedule differed by plan and phase.
+  assert.ok(mail.text.includes('The large mark is the result with live web search; the line beneath it is the result from built-in knowledge.'));
+  for (const day of ['Mondays', 'Wednesdays', 'Fridays', 'Sundays', 'other days']) assert.ok(!mail.text.includes(day) && !mail.html.includes(day), day);
   // The days of each kind, the checks not counted for each kind, never added together.
   assert.ok(mail.html.includes('Checks ran on 11 days, from 20 Nov 2026 to 30 Nov 2026 (UTC): 4 days with live web search and 11 days from built-in knowledge.'));
   assert.ok(mail.text.includes('This summary covers Sample Ledger Co. for November 2026: checks ran on 11 days, from 20 Nov 2026 to 30 Nov 2026 (UTC): 4 days with live web search and 11 days from built-in knowledge.'));
@@ -591,7 +593,7 @@ test('renderMonthly: a Phase 7b draft (two kinds of result) renders as before: l
   assert.ok(mail.html.includes('Where your site was cited</h2>') && mail.html.includes('listed a page of sampleledger.example among their sources'));
   // The disclaimer for both modes; the ChatGPT footnote stays.
   assert.ok(mail.text.includes(`HOW THESE RESULTS ARE MADE\n${MONTHLY_DISCLAIMER}\nChatGPT results come from OpenAI’s API`));
-  assert.ok(MONTHLY_DISCLAIMER.includes('Mondays and Fridays') && MONTHLY_DISCLAIMER.includes('built-in knowledge') && !MONTHLY_DISCLAIMER.includes('without live web search'));
+  assert.ok(MONTHLY_DISCLAIMER.includes('Some checks asked it with live web search') && MONTHLY_DISCLAIMER.includes('built-in knowledge') && !MONTHLY_DISCLAIMER.includes('without live web search'));
   assert.ok(!mail.text.includes(MONTHLY_DISCLAIMER_PLAIN) && !mail.text.includes(MONTHLY_DISCLAIMER_SEARCH));
   for (const part of [mail.subject, mail.text, visible(mail.html)]) assert.doesNotMatch(part, /%|percent/i);
   for (const part of [mail.subject, mail.html, mail.text]) assert.doesNotMatch(part, /\$|verified|lucas|founder|guaranteed/i);

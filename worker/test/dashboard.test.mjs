@@ -268,8 +268,8 @@ test('prompts: one row per prompt and engine in plan order, counted in SQL; 3 D1
   assert.equal(res.status, 200);
   assert.equal(calls, 3);
   // Each row counts web search checks only (Phase 12A-2); world()'s checks are all search checks.
-  const modes = r => ({ cited: 0, ...r });
-  const none = { checked: 0, positive: 0, cited: 0, failed: 0, skipped: 0, latest: null };
+  const modes = r => ({ cited: 0, skippedNoSearchUsed: 0, skippedNoSearch: 0, ...r });
+  const none = { checked: 0, positive: 0, cited: 0, failed: 0, skipped: 0, skippedNoSearchUsed: 0, skippedNoSearch: 0, latest: null };
   assert.deepEqual(body, {
     window: { from: FROM, to: TO, clipped: false },
     brand: ids.brandA,
@@ -514,6 +514,8 @@ test('overview: search counters only, under the unprefixed names; plain-only day
   assert.deepEqual(body.daily.filter(d => d.day === '2026-11-17' || d.day === '2026-11-18'), []);
   // The cost-cap flag still reads the stored skips (the probe is unchanged).
   assert.equal(body.costCapped, true);
+  // The last check is the latest web search row: the plain 17th and NULL-mode 18th are later, but not checks here.
+  assert.equal(body.lastCheckAt, '2026-11-16T06:00:00.000Z');
   // An old SEARCH_DAYS var left in an environment changes nothing.
   const withVar = (await counted({ ...env, SEARCH_DAYS: '1,5' }, `/api/dashboard/overview?from=${FROM}&to=${TO}`, await signIn(env, ids.a))).body;
   assert.deepEqual(withVar.totals, body.totals);
@@ -526,11 +528,11 @@ test('prompts: every count is of web search checks only; a removed question chec
   const row = (p, e) => body.rows.find(r => r.promptId === p && r.engine === e);
   // The plain answer on the 17th is later, but the latest is the latest web search answer.
   assert.deepEqual(row(ids.p1, 'anthropic'), {
-    promptId: ids.p1, engine: 'anthropic', checked: 3, positive: 2, cited: 1, failed: 0, skipped: 1, latest: { day: '2026-11-16', positive: true },
+    promptId: ids.p1, engine: 'anthropic', checked: 3, positive: 2, cited: 1, failed: 0, skipped: 1, skippedNoSearchUsed: 0, skippedNoSearch: 0, latest: { day: '2026-11-16', positive: true },
   });
-  assert.deepEqual(row(ids.p1, 'openai'), { promptId: ids.p1, engine: 'openai', checked: 2, positive: 0, cited: 0, failed: 0, skipped: 0, latest: { day: '2026-11-16', positive: false } });
-  assert.deepEqual(row(ids.p2, 'anthropic'), { promptId: ids.p2, engine: 'anthropic', checked: 2, positive: 2, cited: 0, failed: 0, skipped: 0, latest: { day: '2026-11-16', positive: true } });
-  assert.deepEqual(row(ids.p2, 'gemini'), { promptId: ids.p2, engine: 'gemini', checked: 0, positive: 0, cited: 0, failed: 0, skipped: 0, latest: null });
+  assert.deepEqual(row(ids.p1, 'openai'), { promptId: ids.p1, engine: 'openai', checked: 2, positive: 0, cited: 0, failed: 0, skipped: 0, skippedNoSearchUsed: 0, skippedNoSearch: 0, latest: { day: '2026-11-16', positive: false } });
+  assert.deepEqual(row(ids.p2, 'anthropic'), { promptId: ids.p2, engine: 'anthropic', checked: 2, positive: 2, cited: 0, failed: 0, skipped: 0, skippedNoSearchUsed: 0, skippedNoSearch: 0, latest: { day: '2026-11-16', positive: true } });
+  assert.deepEqual(row(ids.p2, 'gemini'), { promptId: ids.p2, engine: 'gemini', checked: 0, positive: 0, cited: 0, failed: 0, skipped: 0, skippedNoSearchUsed: 0, skippedNoSearch: 0, latest: null });
   const gemini = row(ids.p1, 'gemini');
   assert.deepEqual([gemini.checked, gemini.failed, gemini.skipped], [1, 2, 1]);
   assert.ok(body.rows.every(r => !('search' in r) && !('plain' in r)));

@@ -122,9 +122,21 @@ export async function handleRequest(request, env, ctx) {
   return route.handler(request, env, ctx, session.account);
 }
 
+// Free preview rows left unfinished (Phase 12A-2, the preview queue, worker/lib/audit.js): still processing an hour
+// after the request, or still pending a day after it, they are marked stale. A stale row still counts toward the
+// requester's limits (only failed rows do not: an email may have gone out), the digest counts them for the owner,
+// and a late final update still lands it as sent or failed. In the same batch as the old-row delete, so the cleanup
+// is still two D1 calls. (Reclaiming a stale row needs a claimed_at column: deferred to migration 0012.)
+const STALE_PROCESSING_MS = 60 * 60 * 1000;
+const STALE_PENDING_MS = 24 * 60 * 60 * 1000;
+
 export async function cleanup(env, now = Date.now()) {
   const cutoff = now - RETENTION_MS;
-  await env.DB.prepare('DELETE FROM audit_requests WHERE created_at < ?').bind(cutoff).run();
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM audit_requests WHERE created_at < ?').bind(cutoff),
+    env.DB.prepare(`UPDATE audit_requests SET status = 'stale'
+      WHERE (status = 'processing' AND created_at < ?) OR (status = 'pending' AND created_at < ?)`).bind(now - STALE_PROCESSING_MS, now - STALE_PENDING_MS),
+  ]);
   await env.DB.prepare('DELETE FROM rate_limits WHERE window_start < ?').bind(now - 24 * 60 * 60 * 1000).run();
 }
 

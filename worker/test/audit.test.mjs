@@ -37,18 +37,39 @@ function fakeDb() {
         if (/^INSERT INTO audit_requests/.test(sql)) {
           const [email, normalised_email, url, created_at, ip_hash] = a;
           const id = state.nextId++;
+          if (state.noRowId) { state.rows.push({ id, email, normalised_email, url, created_at, status: 'pending', report: null, findings: null, ip_hash }); return { meta: {} }; }
           state.rows.push({ id, email, normalised_email, url, created_at, status: 'pending', report: null, findings: null, ip_hash });
           return { meta: { last_row_id: id } };
         }
-        if (/^UPDATE audit_requests SET status = 'failed' WHERE id = \? AND status = 'pending'/.test(sql)) {
+        if (state.failUpdate && /^UPDATE audit_requests SET status = \?/.test(sql)) throw new Error('D1_ERROR: update failed');
+        // The claim: pending -> processing, only for a pending row.
+        if (/^UPDATE audit_requests SET status = 'processing' WHERE id = \? AND status = 'pending'/.test(sql)) {
           const row = state.rows.find(r => r.id === a[0] && r.status === 'pending');
+          if (row) row.status = 'processing';
+          return { meta: { changes: row ? 1 : 0 } };
+        }
+        if (/^UPDATE audit_requests SET status = 'failed' WHERE id = \? AND status IN \('pending', 'processing'\)/.test(sql)) {
+          const row = state.rows.find(r => r.id === a[0] && (r.status === 'pending' || r.status === 'processing'));
           if (row) row.status = 'failed';
           return { meta: { changes: row ? 1 : 0 } };
         }
-        if (/^UPDATE audit_requests/.test(sql)) {
+        if (/^UPDATE audit_requests SET status = 'failed' WHERE id = \? AND status = '(pending|processing)'/.test(sql)) {
+          const want = /status = 'pending'/.test(sql) ? 'pending' : 'processing';
+          const row = state.rows.find(r => r.id === a[0] && r.status === want);
+          if (row) row.status = 'failed';
+          return { meta: { changes: row ? 1 : 0 } };
+        }
+        if (/^UPDATE audit_requests SET status = 'failed' WHERE normalised_email = \? AND created_at = \? AND status = 'pending'/.test(sql)) {
+          const rows = state.rows.filter(r => r.normalised_email === a[0] && r.created_at === a[1] && r.status === 'pending');
+          for (const row of rows) row.status = 'failed';
+          return { meta: { changes: rows.length } };
+        }
+        // The final update: only for the row this delivery claimed.
+        if (/^UPDATE audit_requests SET status = \?, report = \?, findings = \? WHERE id = \? AND status IN \('processing', 'stale'\)/.test(sql)) {
           const [status, report, findings, id] = a;
-          Object.assign(state.rows.find(r => r.id === id), { status, report, findings });
-          return { meta: {} };
+          const row = state.rows.find(r => r.id === id && (r.status === 'processing' || r.status === 'stale'));
+          if (row) Object.assign(row, { status, report, findings });
+          return { meta: { changes: row ? 1 : 0 } };
         }
         throw new Error('unexpected run: ' + sql);
       };
@@ -147,7 +168,7 @@ async function run(body, { db = fakeDb(), env = {}, fetchOpts, headers, now } = 
   const pending = [];
   const ctx = { waitUntil: p => pending.push(p) };
   const queue = fakeRunQueue();
-  const fullEnv = { ...ENV_BASE, ...env, DB: db, RUN_QUEUE: queue };
+  const fullEnv = { ...ENV_BASE, ...env, DB: db, AUDIT_QUEUE: queue };
   const fetchFn = fakeFetch(calls, fetchOpts);
   const res = await handleAudit(post(body, headers), fullEnv, ctx, { fetch: fetchFn, now });
   await Promise.all(pending);
@@ -553,11 +574,11 @@ test('model text is escaped in the emailed HTML end to end', async () => {
 
 // ---- Phase 12A-2: the preview's questions with live web search, run from the queue ----
 
-test('queue hand-off: the request stores a pending row and sends only { kind: audit, id }; nothing is generated until the consumer runs', async () => {
+test('queue hand-off: the request stores a pending row and sends only { kind: audit, id } to AUDIT_QUEUE; nothing is generated until the consumer runs', async () => {
   const db = fakeDb();
   const calls = [];
   const queue = fakeRunQueue();
-  const env = { ...ENV_BASE, DB: db, RUN_QUEUE: queue };
+  const env = { ...ENV_BASE, DB: db, AUDIT_QUEUE: queue };
   const pending = [];
   const res = await handleAudit(post(good()), env, { waitUntil: p => pending.push(p) }, { fetch: fakeFetch(calls) });
   await Promise.all(pending);
@@ -568,12 +589,12 @@ test('queue hand-off: the request stores a pending row and sends only { kind: au
   assert.equal(resendCalls(calls).length, 0);
   // The consumer, through the queue handler: the report is made and emailed, the row is sent; a second delivery does nothing.
   const message = fakeMessage(queue.sent[0]);
-  await handleQueue({ queue: 'legible-runs-staging', messages: [message] }, env, {}, { fetch: fakeFetch(calls) });
+  await handleQueue({ queue: 'legible-audits-staging', messages: [message] }, env, {}, { fetch: fakeFetch(calls) });
   assert.equal(message.acked, true);
   assert.equal(db.state.rows[0].status, 'sent');
   assert.equal(resendCalls(calls).length, 2);
   const again = fakeMessage(queue.sent[0]);
-  await handleQueue({ queue: 'legible-runs-staging', messages: [again] }, env, {}, { fetch: fakeFetch(calls) });
+  await handleQueue({ queue: 'legible-audits-staging', messages: [again] }, env, {}, { fetch: fakeFetch(calls) });
   assert.equal(again.acked, true);
   assert.equal(resendCalls(calls).length, 2, 'a duplicate delivery emails nothing');
   assert.equal(await handleAuditMessage(env, { kind: 'audit', id: 99 }, { fetch: fakeFetch(calls) }), 'gone');
@@ -583,17 +604,18 @@ test('queue hand-off: the request stores a pending row and sends only { kind: au
 test('queue: a D1 error loading the row is thrown and retried with the existing delays; the dead letter marks a pending row failed', async () => {
   const db = fakeDb();
   db.state.rows.push({ id: 1, email: 'a@acme.example.com', normalised_email: 'a@acme.example.com', url: 'https://acme.example.com/', created_at: 1, status: 'pending', report: null, findings: null });
-  const broken = { ...ENV_BASE, DB: { prepare: () => ({ bind: () => ({ first: async () => { throw new Error('D1_ERROR: a@acme.example.com'); } }) }) } };
+  const fail = async () => { throw new Error('D1_ERROR: a@acme.example.com'); };
+  const broken = { ...ENV_BASE, DB: { prepare: () => ({ bind: () => ({ first: fail, run: fail }) }) } };
   const logged = [];
   const realError = console.error;
   console.error = (...a) => logged.push(a.join(' '));
   try {
     const message = fakeMessage({ kind: 'audit', id: 1 }, 1);
-    await handleQueue({ queue: 'legible-runs-staging', messages: [message] }, broken, {}, {});
+    await handleQueue({ queue: 'legible-audits-staging', messages: [message] }, broken, {}, {});
     assert.deepEqual(message.retried, { delaySeconds: 60 });
     // The dead-letter consumer: the pending row becomes failed (so it does not count toward the limits).
     const dead = fakeMessage({ kind: 'audit', id: 1 });
-    await handleQueue({ queue: 'legible-runs-staging-dlq', messages: [dead] }, { ...ENV_BASE, DB: db }, {}, {});
+    await handleQueue({ queue: 'legible-audits-dlq-staging', messages: [dead] }, { ...ENV_BASE, DB: db }, {}, {});
     assert.equal(dead.acked, true);
     assert.equal(db.state.rows[0].status, 'failed');
     assert.equal(await handleAuditDeadLetter({ ...ENV_BASE, DB: db }, { kind: 'audit', id: 1 }), 'failed', 'an already failed row stays failed');
@@ -622,14 +644,18 @@ test('the email lists each answer’s sources as escaped text and says whether t
   assert.equal(siteCited([], 'acme.example.com'), false);
 });
 
-test('recognised needs the business named in the search answer, not only no "found nothing" phrase', async () => {
-  const namesake = 'Acmeville Partners is an accounting firm in another town; a nearby supplier sells widgets.';
-  const { db } = await run(good(), { fetchOpts: { answerA: namesake } });
-  assert.equal(JSON.parse(db.state.rows[0].findings).recognised, false);
-  const notFound = await run(good(), { fetchOpts: { answerA: "I couldn't find information about Acme (acme.example.com)." } });
-  assert.equal(JSON.parse(notFound.db.state.rows[0].findings).recognised, false);
-  const known = await run(good());
-  assert.equal(JSON.parse(known.db.state.rows[0].findings).recognised, true);
+test('recognised needs no "found nothing" phrase and one of the sources the answer cited on the website; the domain in the text never counts (revised 2026-11-24)', async () => {
+  const recognisedFor = async fetchOpts => JSON.parse((await run(good(), { fetchOpts })).db.state.rows[0].findings).recognised;
+  const other = { a: [{ url: 'https://directory.example/acme', title: 'A directory' }], b: [] };
+  // A namesake that shares the name, citing no page of the site: not recognised.
+  assert.equal(await recognisedFor({ answerA: 'Acme Widgets Ltd is a supplier in another town.', sources: other }), false);
+  // Found nothing, even citing the site: not recognised.
+  assert.equal(await recognisedFor({ answerA: "I couldn't find information about Acme (acme.example.com)." }), false);
+  // The domain echoed in the text (the question names it), no cited page of the site: not recognised.
+  assert.equal(await recognisedFor({ sources: other }), false);
+  // The site among the cited sources (under www.): recognised, with or without the domain in the text.
+  assert.equal(await recognisedFor({}), true);
+  assert.equal(await recognisedFor({ answerA: 'Acme makes widgets for small teams.' }), true);
 });
 
 test('with ANTHROPIC_RUN_MODEL unset the two questions are unavailable, and the report still goes out', async () => {
@@ -638,4 +664,114 @@ test('with ANTHROPIC_RUN_MODEL unset the two questions are unavailable, and the 
   assert.equal(row.status, 'sent');
   assert.deepEqual(JSON.parse(row.findings).unavailable, ['what Claude said about you', 'category recommendations']);
   assert.equal(claudeCalls(calls).length, 2, 'the extract and the note only');
+});
+
+// ---- Review fixes (12A-2): the hand-off, the claim, an answer given without searching ----
+
+test('hand-off failure: a send that throws marks the row failed (it does not count toward the limits) and answers JSON 503', async () => {
+  const db = fakeDb();
+  const calls = [];
+  const pending = [];
+  const env = { ...ENV_BASE, DB: db, AUDIT_QUEUE: { send: async () => { throw new Error('Queue send failed: limit'); } } };
+  const res = await handleAudit(post(good()), env, { waitUntil: p => pending.push(p) }, { fetch: fakeFetch(calls) });
+  await Promise.all(pending);
+  assert.equal(res.status, 503);
+  const body = await res.json();
+  assert.equal(body.error, 'preview_unavailable');
+  assert.equal(body.message, 'Sorry, we couldn’t start your preview just now. Please try again in a few minutes.');
+  assert.equal(db.state.rows[0].status, 'failed');
+  // The owner is told; the requester can try again (a failed row does not count).
+  assert.ok(resendCalls(calls).some(m => /could not queue/.test(m.subject)));
+  for (let i = 0; i < 2; i++) assert.equal((await run(good(), { db })).res.status, 202);
+  // A missing binding is the same.
+  const noQueue = fakeDb();
+  const r2 = await handleAudit(post(good()), { ...ENV_BASE, DB: noQueue }, { waitUntil() {} }, { fetch: fakeFetch([]) });
+  assert.equal(r2.status, 503);
+  assert.equal(noQueue.state.rows[0].status, 'failed');
+});
+
+test('hand-off failure: an insert with no row id marks the row failed and answers JSON 503; nothing is queued', async () => {
+  const db = fakeDb();
+  db.state.noRowId = true;
+  const queue = fakeRunQueue();
+  const res = await handleAudit(post(good()), { ...ENV_BASE, DB: db, AUDIT_QUEUE: queue }, { waitUntil() {} }, { fetch: fakeFetch([]) });
+  assert.equal(res.status, 503);
+  assert.equal((await res.json()).error, 'preview_unavailable');
+  assert.deepEqual(queue.sent, []);
+  assert.equal(db.state.rows[0].status, 'failed');
+});
+
+test('claim: two deliveries of the same message, at the same time, send one email; a failed final update is retried, not acked', async () => {
+  const db = fakeDb();
+  const calls = [];
+  const queue = fakeRunQueue();
+  const env = { ...ENV_BASE, DB: db, AUDIT_QUEUE: queue };
+  await handleAudit(post(good()), env, { waitUntil() {} }, { fetch: fakeFetch(calls) });
+  const [m1, m2] = [fakeMessage(queue.sent[0]), fakeMessage(queue.sent[0])];
+  await Promise.all([m1, m2].map(m => handleQueue({ queue: 'legible-audits', messages: [m] }, env, {}, { fetch: fakeFetch(calls) })));
+  assert.ok(m1.acked && m2.acked);
+  assert.equal(resendCalls(calls).filter(m => m.to[0] === 'Jo.Smith+news@Gmail.com').length, 1, 'one email to the requester');
+  assert.equal(db.state.rows[0].status, 'sent');
+  // The final update fails: the delivery is retried (not acked), and the retry does not email again.
+  const db2 = fakeDb();
+  const calls2 = [];
+  const q2 = fakeRunQueue();
+  const env2 = { ...ENV_BASE, DB: db2, AUDIT_QUEUE: q2 };
+  await handleAudit(post(good()), env2, { waitUntil() {} }, { fetch: fakeFetch(calls2) });
+  db2.state.failUpdate = true;
+  const first = fakeMessage(q2.sent[0], 1);
+  await handleQueue({ queue: 'legible-audits', messages: [first] }, env2, {}, { fetch: fakeFetch(calls2) });
+  assert.equal(first.acked, false);
+  assert.deepEqual(first.retried, { delaySeconds: 60 });
+  assert.equal(db2.state.rows[0].status, 'processing');
+  db2.state.failUpdate = false;
+  const second = fakeMessage(q2.sent[0], 2);
+  await handleQueue({ queue: 'legible-audits', messages: [second] }, env2, {}, { fetch: fakeFetch(calls2) });
+  assert.equal(second.acked, true);
+  assert.equal(resendCalls(calls2).filter(m => m.to[0] === 'Jo.Smith+news@Gmail.com').length, 1, 'no second email');
+  // The dead letter fails a processing row too.
+  assert.equal(await handleAuditDeadLetter(env2, { kind: 'audit', id: 1 }), 'failed');
+  assert.equal(db2.state.rows[0].status, 'failed');
+});
+
+test('an answer Claude gave without searching (web_search_requests 0) is unavailable, not used', async () => {
+  const calls = [];
+  const base = fakeFetch(calls);
+  const noSearch = async (url, init) => {
+    const res = await base(url, init);
+    if (url !== 'https://api.anthropic.com/v1/messages' || !Array.isArray(JSON.parse(init.body).tools)) return res;
+    const data = await res.json();
+    data.usage.server_tool_use = { web_search_requests: 0 };
+    return new Response(JSON.stringify(data), { status: 200 });
+  };
+  const db = fakeDb();
+  const queue = fakeRunQueue();
+  const env = { ...ENV_BASE, DB: db, AUDIT_QUEUE: queue };
+  await handleAudit(post(good()), env, { waitUntil() {} }, { fetch: noSearch });
+  await handleAuditMessage(env, queue.sent[0], { fetch: noSearch });
+  assert.equal(db.state.rows[0].status, 'sent');
+  assert.deepEqual(JSON.parse(db.state.rows[0].findings).unavailable, ['what Claude said about you', 'category recommendations']);
+});
+
+test('stale: a row the cleanup marked stale still counts toward the limits, and a late final update lands it as sent', async () => {
+  const db = fakeDb();
+  const calls = [];
+  const queue = fakeRunQueue();
+  const env = { ...ENV_BASE, DB: db, AUDIT_QUEUE: queue };
+  await handleAudit(post(good()), env, { waitUntil() {} }, { fetch: fakeFetch(calls) });
+  // Claimed, then the nightly cleanup marks it stale before the delivery finishes.
+  const fetchFn = fakeFetch(calls);
+  let marked = false;
+  const slow = async (url, init) => {
+    if (!marked && String(url) === 'https://api.resend.com/emails') { marked = true; db.state.rows[0].status = 'stale'; }
+    return fetchFn(url, init);
+  };
+  await handleAuditMessage(env, queue.sent[0], { fetch: slow });
+  assert.equal(db.state.rows[0].status, 'sent', 'the email went out, so the row lands as sent');
+  // A stale row counts toward the per-email limit (only failed rows do not).
+  const db2 = fakeDb();
+  db2.state.rows.push({ id: 1, email: 'x', normalised_email: 'josmith@gmail.com', url: 'https://acme.example.com/', created_at: 1, status: 'stale' },
+    { id: 2, email: 'x', normalised_email: 'josmith@gmail.com', url: 'https://acme.example.com/', created_at: 2, status: 'stale' });
+  db2.state.nextId = 3;
+  assert.equal((await run(good(), { db: db2 })).res.status, 429);
 });

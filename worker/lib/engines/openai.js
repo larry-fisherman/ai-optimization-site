@@ -55,6 +55,15 @@ export async function ask(env, prompt, fetchFn = fetch, { timeoutMs, search = fa
   if (!search) return out;
   const output = Array.isArray(data.output) ? data.output : [];
   const raw = [];
+  // The markdown links written inline in the answer text: cited too (for citedSources only).
+  const inline = [];
+  for (const item of output) {
+    for (const part of Array.isArray(item && item.content) ? item.content : []) {
+      if (part && part.type === 'output_text' && typeof part.text === 'string') {
+        for (const m of part.text.matchAll(/\[([^\]\n]*)\]\((https?:\/\/[^)\s]*)\)/g)) inline.push({ url: untagged(m[2]), title: m[1] });
+      }
+    }
+  }
   for (const item of output) {
     if (!item || item.type !== 'message' || !Array.isArray(item.content)) continue;
     for (const part of item.content) {
@@ -63,5 +72,12 @@ export async function ask(env, prompt, fetchFn = fetch, { timeoutMs, search = fa
       }
     }
   }
-  return { ...out, citations: cleanCitations(raw), searches: output.filter(item => item && item.type === 'web_search_call').length };
+  const searches = output.filter(item => item && item.type === 'web_search_call').length;
+  // citedSources: the message's url_citation annotations (the sources the answer cites, the same list as
+  // citations) and the markdown links written inline in its text. searched: the output lists every web_search_call,
+  // so none means no search (false).
+  return {
+    ...out, citations: cleanCitations(raw), citedSources: cleanCitations([...raw, ...inline]), searches,
+    searched: Array.isArray(data.output) ? searches > 0 : null,
+  };
 }

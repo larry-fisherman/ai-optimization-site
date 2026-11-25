@@ -50,6 +50,11 @@ export const OPTION_MAX = 60;
 // Web search only (Phase 12A-2): every check asks with live web search, so the page shows one kind of result, with
 // no view toggle and no "From built-in knowledge" label. The one line saying how checks run (wording item 12A2-01):
 export const SCHEDULE_LINE = 'Every check asks each assistant with live web search, every day.';
+// The day the Recognised rule changed (Phase 12A-2, 2026-11-24): from then an answer about the brand counts only when
+// one of the sources it cited is the brand's website. OWNER: set this to the day the change reached production.
+export const RECOGNISED_RULE_FROM = '2026-11-24';
+// The note on the Recognised figure when the period starts before that day (wording item 12A2-24).
+export const recognisedRuleNote = day => `From ${formatDay(day)}, an answer counts only if it cited your website.`;
 // The dashboard's sections (D20), in the sidebar's order; the default is the overview. `section` in the address is
 // one of these or reads as the default.
 export const SECTIONS = Object.freeze(['overview', 'results', 'sources', 'competitors', 'questions', 'reports', 'account', 'help']);
@@ -197,16 +202,18 @@ export function cardSummary(t) {
 }
 
 // The overview's first row (Phase 11B step 6): one figure for each kind of question, summed over the plan's
-// assistants, then how many search answers cited the customer's site. [{ id, title, value, of, note, notCounted }].
-// Counts only.
-export function kpiCards(totals) {
+// assistants, then how many search answers cited the customer's site. [{ id, title, value, of, note, notCounted,
+// rule? }]: `rule` (the Recognised card only) when `window.from` is before RECOGNISED_RULE_FROM. Counts only.
+export function kpiCards(totals, window) {
   const sum = { categoryChecks: 0, named: 0, brandChecks: 0, recognised: 0, failed: 0, skipped: 0, cited: 0 };
   for (const t of totals || []) for (const k of Object.keys(sum)) sum[k] += num(t[k]);
   const answers = sum.categoryChecks + sum.brandChecks;
   const of = (n, unit) => (n ? `of ${n} ${n === 1 ? unit : `${unit}s`}` : `no ${unit}s in this period`);
+  const before = !!window && typeof window.from === 'string' && window.from < RECOGNISED_RULE_FROM;
   return [
     { id: 'named', title: 'Named', value: String(sum.named), of: of(sum.categoryChecks, 'check'), note: 'Questions about your field.', notCounted: notCountedLine(sum) },
-    { id: 'recognised', title: 'Recognised', value: String(sum.recognised), of: of(sum.brandChecks, 'check'), note: 'Questions about your brand.', notCounted: notCountedLine(sum) },
+    { id: 'recognised', title: 'Recognised', value: String(sum.recognised), of: of(sum.brandChecks, 'check'), note: 'Questions about your brand.', notCounted: notCountedLine(sum),
+      ...(before ? { rule: recognisedRuleNote(RECOGNISED_RULE_FROM) } : {}) },
     { id: 'cited', title: 'Your site cited', value: String(sum.cited), of: of(answers, 'search answer'),
       note: 'Search answers that listed a page of your website as a source.', notCounted: '' },
   ];
@@ -280,8 +287,10 @@ export function countLines(t) {
 // One cell of the prompt by engine table. kind is the prompt's: 'category' (named) or 'brand' (recognised).
 // { result, days, tone, open }:
 // - with at least one ok check: the latest result and "N of M days named" (positive days of the days checked);
-// - with no ok check but failed or skipped ones: "Check failed" or "Not checked: paused" and on how many of the
-//   days with a row that happened;
+// - with no ok check but failed or skipped ones: "Check failed", or the main reason it was not checked (wording
+//   items 12A2-25, 12A2-26): "Not checked: the AI answered without searching" (no_search_used), "Not checked: this
+//   AI can't search" (no_search), else "Not checked: paused" (a spending limit, an engine switched off); and on how
+//   many of the days with a row that happened;
 // - with no rows at all: "No data".
 // `open` says whether the cell can open a day's answers (only when there is a latest ok day to open).
 export function cellText(row, kind) {
@@ -292,6 +301,13 @@ export function cellText(row, kind) {
   if (!total) return { result: 'No data', days: '', tone: 'none', open: false };
   if (!checked || !row.latest) {
     if (failed) return { result: 'Check failed', days: `failed on ${failed} of ${total} days`, tone: 'problem', open: false };
+    const noSearchUsed = Math.min((row && Number(row.skippedNoSearchUsed)) || 0, skipped);
+    const noSearch = Math.min((row && Number(row.skippedNoSearch)) || 0, skipped - noSearchUsed);
+    const other = skipped - noSearchUsed - noSearch;
+    if (noSearchUsed && noSearchUsed >= noSearch && noSearchUsed >= other) {
+      return { result: 'Not checked: the AI answered without searching', days: `on ${noSearchUsed} of ${total} days`, tone: 'problem', open: false };
+    }
+    if (noSearch && noSearch >= other) return { result: 'Not checked: this AI can’t search', days: `on ${noSearch} of ${total} days`, tone: 'problem', open: false };
     return { result: 'Not checked: paused', days: `paused on ${skipped} of ${total} days`, tone: 'problem', open: false };
   }
   const brand = kind === 'brand';
@@ -309,7 +325,8 @@ export function cellText(row, kind) {
 // With no check at all in the period: "No web search answer".
 export function resultCell(row, kind) {
   const r = row || {};
-  const c = cellText({ checked: num(r.checked), positive: num(r.positive), failed: num(r.failed), skipped: num(r.skipped), latest: r.latest || null }, kind);
+  const c = cellText({ checked: num(r.checked), positive: num(r.positive), failed: num(r.failed), skipped: num(r.skipped),
+    skippedNoSearchUsed: num(r.skippedNoSearchUsed), skippedNoSearch: num(r.skippedNoSearch), latest: r.latest || null }, kind);
   if (c.result === 'No data') return { result: 'No web search answer', days: 'in this period', tone: 'none', open: false, day: null, cited: '' };
   const cited = c.open && num(r.cited) ? `your site cited on ${num(r.cited) === 1 ? '1 day' : `${num(r.cited)} days`}` : '';
   return { ...c, day: c.open ? r.latest.day : null, cited };
@@ -889,6 +906,7 @@ export function initDashboard(root) {
     value.appendChild(make('span', 'kpi__of', ` ${k.of}`));
     card.appendChild(value);
     if (k.note) card.appendChild(make('p', 'kpi__note', k.note));
+    if (k.rule) card.appendChild(make('p', 'kpi__note', k.rule));
     if (k.notCounted) card.appendChild(make('p', 'kpi__missed', k.notCounted));
     return card;
   }
@@ -901,7 +919,7 @@ export function initDashboard(root) {
     }
     section(sec, readOnlyNote(data), true);
     const totals = inPlanOrder(data.totals, data.engines);
-    $('[data-app-kpis]').replaceChildren(...kpiCards(totals).map(k => figureCard(k)));
+    $('[data-app-kpis]').replaceChildren(...kpiCards(totals, data.window).map(k => figureCard(k)));
 
     $('[data-app-search-days]').textContent = SCHEDULE_LINE;
     $('[data-app-cards]').replaceChildren(...data.engines.map(engine => {

@@ -151,9 +151,10 @@ export async function handleOverview(request, env, ctx, account, deps = {}) {
             FROM mentions m JOIN checks c ON c.id = m.check_id
             WHERE m.brand_id = ? AND m.run_date >= ? AND m.run_date <= ? AND c.engine IN (${inEngines}) AND c.mode = 'search'
             GROUP BY m.name ORDER BY n DESC, m.name LIMIT ${TOP_OTHER_NAMES}`).bind(brand.id, names.from, names.to, ...engineIds),
-        // When the brand was last checked: the latest row of its latest day.
-        db.prepare(`SELECT MAX(created_at) AS at FROM checks WHERE brand_id = ? AND account_id = ?
-          AND run_date = (SELECT MAX(run_date) FROM checks WHERE brand_id = ? AND account_id = ?)`).bind(brand.id, account.id, brand.id, account.id),
+        // When the brand was last checked: the latest web search row of its latest day with one (Phase 12A-2: a day
+        // with only plain checks reads as no checks, so it is not the last check either).
+        db.prepare(`SELECT MAX(created_at) AS at FROM checks WHERE brand_id = ? AND account_id = ? AND mode = 'search'
+          AND run_date = (SELECT MAX(run_date) FROM checks WHERE brand_id = ? AND account_id = ? AND mode = 'search')`).bind(brand.id, account.id, brand.id, account.id),
         // Whether any check in the window was skipped by a cost cap. Only the days daily_rollups shows a skip are read.
         db.prepare(`SELECT EXISTS (SELECT 1 FROM checks WHERE brand_id = ? AND account_id = ? AND status = 'skipped' AND error = 'cost_cap'
             AND run_date IN (SELECT day FROM daily_rollups WHERE brand_id = ? AND engine IN (${inEngines}) AND day >= ? AND day <= ? AND skipped > 0)) AS capped`)
@@ -267,6 +268,8 @@ export async function handlePrompts(request, env, ctx, account, deps = {}) {
           SUM(status = 'ok' AND cited = 1) AS cited,
           SUM(status = 'failed') AS failed,
           SUM(status = 'skipped') AS skipped,
+          SUM(status = 'skipped' AND error = 'no_search_used') AS skipped_no_search_used,
+          SUM(status = 'skipped' AND error = 'no_search') AS skipped_no_search,
           MAX(CASE WHEN status = 'ok' THEN run_date || COALESCE(named, recognised, 0) END) AS latest
         FROM checks WHERE brand_id = ? AND account_id = ? AND run_date >= ? AND run_date <= ?
           AND engine IN (${inEngines}) AND mode = 'search'
@@ -295,6 +298,9 @@ export async function handlePrompts(request, env, ctx, account, deps = {}) {
           cited: r ? r.cited || 0 : 0,
           failed: r ? r.failed || 0 : 0,
           skipped: r ? r.skipped || 0 : 0,
+          // Of the skipped: answered without searching (no_search_used) and engine cannot search (no_search).
+          skippedNoSearchUsed: r ? r.skipped_no_search_used || 0 : 0,
+          skippedNoSearch: r ? r.skipped_no_search || 0 : 0,
           latest: latestOf(r && r.latest),
         });
       }

@@ -31,15 +31,19 @@ test('method handling and origin enforcement on routes', async () => {
   delete routes['/api/h'];
 });
 
-test('scheduled cleanup deletes old audit rows and prunes rate limits', async () => {
+test('scheduled cleanup deletes old audit rows, marks stale preview rows stale, and prunes rate limits', async () => {
   const calls = [];
-  const env = { DB: { prepare: (sql) => ({ bind: (...a) => ({ run: async () => calls.push([sql, a]) }) }) } };
+  const stmt = (sql, a) => ({ sql, a, run: async () => calls.push([[sql, a]]) });
+  const env = { DB: { prepare: sql => ({ bind: (...a) => stmt(sql, a) }), batch: async list => { calls.push(list.map(x => [x.sql, x.a])); return []; } } };
   const now = Date.UTC(2027, 0, 1);
   await cleanup(env, now);
-  assert.equal(calls.length, 2);
-  assert.match(calls[0][0], /DELETE FROM audit_requests/);
-  assert.ok(calls[0][1][0] < now - 360 * 86400000);
-  assert.match(calls[1][0], /DELETE FROM rate_limits/);
+  assert.equal(calls.length, 2, 'two D1 calls');
+  assert.match(calls[0][0][0], /DELETE FROM audit_requests/);
+  assert.ok(calls[0][0][1][0] < now - 360 * 86400000);
+  // Phase 12A-2: processing over an hour, pending over a day, become stale (they still count toward the limits).
+  assert.match(calls[0][1][0], /UPDATE audit_requests SET status = 'stale'/);
+  assert.deepEqual(calls[0][1][1], [now - 3600000, now - 86400000]);
+  assert.match(calls[1][0][0], /DELETE FROM rate_limits/);
 });
 
 test('the entry file exports only functions and handler objects (the Workers runtime refuses anything else)', async () => {

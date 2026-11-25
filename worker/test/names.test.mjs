@@ -174,7 +174,8 @@ function network(names) {
     assert.equal(body.system, BLIND_SYSTEM);
     calls.engine += 1;
     const text = body.messages[0].content.startsWith('What is') ? 'Sample Ledger Co. is a bookkeeping firm.' : ANSWER;
-    return json({ model: 'claude-haiku-5-5-20261001', content: [{ type: 'text', text }], usage: { input_tokens: 66, output_tokens: 240 } });
+    // A search answer (Phase 12A-2): the search block, then the text.
+    return json({ model: 'claude-haiku-5-5-20261001', content: [{ type: 'server_tool_use', id: 'srvtoolu_0', name: 'web_search', input: { query: 'q' } }, { type: 'text', text }], usage: { input_tokens: 66, output_tokens: 240 } });
   };
   return { calls, fetchFn };
 }

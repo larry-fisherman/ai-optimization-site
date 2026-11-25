@@ -34,6 +34,27 @@ function sources(data) {
   return [...cited, ...found].filter(Boolean);
 }
 
+// The sources the answer actually cites: the text's url annotations, the markdown links written inline in the
+// answer (the stored answer keeps only their text), and those top-level `citations` entries that a [n] marker in
+// the answer points at (1-based). With no marker, no entry of the top-level list counts. Never the search_results,
+// which are everything the search returned.
+function citedOnly(data) {
+  const out = [];
+  const markers = new Set();
+  for (const item of Array.isArray(data.output) ? data.output : []) {
+    for (const part of Array.isArray(item && item.content) ? item.content : []) {
+      for (const a of Array.isArray(part && part.annotations) ? part.annotations : []) out.push(asSource(a));
+      if (part && part.type === 'output_text' && typeof part.text === 'string') {
+        for (const m of part.text.matchAll(/\[([^\]\n]*)\]\((https?:\/\/[^)\s]*)\)/g)) out.push({ url: m[2], title: m[1] });
+        for (const m of part.text.matchAll(/\[(\d{1,3})\](?!\()/g)) markers.add(Number(m[1]));
+      }
+    }
+  }
+  const list = Array.isArray(data.citations) ? data.citations : [];
+  list.forEach((c, i) => { if (markers.has(i + 1)) out.push(asSource(c)); });
+  return out.filter(Boolean);
+}
+
 // The queries the search_results items list; 1 when none are listed (a search request searches at least once).
 function queryCount(data) {
   const n = (Array.isArray(data.output) ? data.output : [])
@@ -73,5 +94,6 @@ export async function ask(env, prompt, fetchFn = fetch, { timeoutMs, search = fa
     pricedAs: pricedModel(model, data.model),
   };
   if (!search) return out;
-  return { ...out, citations: cleanCitations(sources(data)), searches: queryCount(data) };
+  // searched: Perplexity does not report a search count it can be held to (queryCount assumes 1), so null.
+  return { ...out, citations: cleanCitations(sources(data)), citedSources: cleanCitations(citedOnly(data)), searches: queryCount(data), searched: null };
 }

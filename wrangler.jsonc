@@ -19,10 +19,13 @@
 	// reads the dead-letter queue and records those checks as failed. retry_delay (seconds) is the default wait before
 	// a redelivery; the Worker also sets its own delay on each retry. See worker/lib/pipeline.js.
 	"queues": {
-		"producers": [{ "binding": "RUN_QUEUE", "queue": "legible-runs" }],
+		// AUDIT_QUEUE (Phase 12A-2): the free preview's own queue, so a preview never waits behind the 06:00 checks.
+		"producers": [{ "binding": "RUN_QUEUE", "queue": "legible-runs" }, { "binding": "AUDIT_QUEUE", "queue": "legible-audits" }],
 		"consumers": [
 			{ "queue": "legible-runs", "max_batch_size": 1, "max_retries": 3, "max_concurrency": 2, "retry_delay": 60, "dead_letter_queue": "legible-runs-dlq" },
-			{ "queue": "legible-runs-dlq", "max_batch_size": 1, "max_retries": 3, "retry_delay": 60 }
+			{ "queue": "legible-runs-dlq", "max_batch_size": 1, "max_retries": 3, "retry_delay": 60 },
+			{ "queue": "legible-audits", "max_batch_size": 1, "max_retries": 3, "max_concurrency": 5, "retry_delay": 60, "dead_letter_queue": "legible-audits-dlq" },
+			{ "queue": "legible-audits-dlq", "max_batch_size": 1, "max_retries": 3, "retry_delay": 60 }
 		]
 	},
 	// 03:00 UTC: cleanup, retention and the owner's digest. 06:00 UTC: enqueue the day's checks.
@@ -114,10 +117,13 @@
 			// Daily checks run on a queue: the 06:00 cron enqueues, one message is one check. The second consumer
 			// reads the dead-letter queue and records those checks as failed. retry_delay as in production.
 			"queues": {
-				"producers": [{ "binding": "RUN_QUEUE", "queue": "legible-runs-staging" }],
+				// AUDIT_QUEUE (Phase 12A-2): the free preview's own queue, so a preview never waits behind the 06:00 checks.
+				"producers": [{ "binding": "RUN_QUEUE", "queue": "legible-runs-staging" }, { "binding": "AUDIT_QUEUE", "queue": "legible-audits-staging" }],
 				"consumers": [
 					{ "queue": "legible-runs-staging", "max_batch_size": 1, "max_retries": 3, "max_concurrency": 2, "retry_delay": 60, "dead_letter_queue": "legible-runs-dlq-staging" },
-					{ "queue": "legible-runs-dlq-staging", "max_batch_size": 1, "max_retries": 3, "retry_delay": 60 }
+					{ "queue": "legible-runs-dlq-staging", "max_batch_size": 1, "max_retries": 3, "retry_delay": 60 },
+					{ "queue": "legible-audits-staging", "max_batch_size": 1, "max_retries": 3, "max_concurrency": 5, "retry_delay": 60, "dead_letter_queue": "legible-audits-dlq-staging" },
+					{ "queue": "legible-audits-dlq-staging", "max_batch_size": 1, "max_retries": 3, "retry_delay": 60 }
 				]
 			},
 			// 03:00 UTC: cleanup, retention and the owner's digest. 06:00 UTC: enqueue the day's checks.

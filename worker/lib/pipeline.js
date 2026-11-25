@@ -249,7 +249,8 @@ async function storeCheck(env, row, engine, day, outcome, now, replace = null) {
   for (const m of outcome.mentions || []) {
     statements.push(db.prepare(INSERT_MENTION).bind(row.prompt_id, engine, day, row.brand_id, day, m.name, m.tracked ? 1 : 0));
   }
-  if (ok) statements.push(db.prepare(UPSERT_USAGE).bind(row.account_id, engine, day, outcome.costMicros ?? 0));
+  // A billed call counts toward usage (and both spend caps) even when its answer is not used (no_search_used).
+  if (ok || (outcome.costMicros ?? 0) > 0) statements.push(db.prepare(UPSERT_USAGE).bind(row.account_id, engine, day, outcome.costMicros ?? 0));
   statements.push(db.prepare(UPSERT_ROLLUP).bind(
     row.brand_id, engine, day,
     ok && category ? 1 : 0, ok && category && outcome.named ? 1 : 0,
@@ -347,6 +348,11 @@ export async function handleCheck(env, body, message, deps = {}) {
   const latencyMs = Date.now() - started;
   const engineCost = estimateCostMicros(engine, result.pricedAs || result.model, result.usage, result.searches);
   const citations = Array.isArray(result.citations) ? result.citations : [];
+  // An answer the engine reports it gave without searching (searched === false) is not a web search answer: it is
+  // stored skipped (no_search_used) with its cost, never counted as a result.
+  if (result.searched === false) {
+    return store({ status: 'skipped', error: 'no_search_used', model: result.model, latencyMs, costMicros: engineCost });
+  }
 
   // A category answer's other names: one call to NAMES_MODEL (names.js), falling back to the list-line rule. It
   // never fails or retries the check. Its cost goes into the check's cost and so into usage_daily for this engine,
@@ -358,7 +364,7 @@ export async function handleCheck(env, body, message, deps = {}) {
     model: result.model,
     answer: result.answer,
     named: category ? (isMentionedAny(result.answer, brand) ? 1 : 0) : null,
-    recognised: category ? null : (isRecognisedSearch(result.answer, brand) ? 1 : 0),
+    recognised: category ? null : (isRecognisedSearch(result.answer, brand, Array.isArray(result.citedSources) ? result.citedSources : []) ? 1 : 0),
     latencyMs,
     costMicros: engineCost + (found ? found.costMicros : 0),
     namesSource: found ? found.source : null,
@@ -430,7 +436,8 @@ const megabytes = bytes => `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 // Returns { day, subject, lines, checks } (checks: the rows stored for that day).
 export async function buildDigest(env, now = Date.now(), day = dayOf(now - DAY_MS)) {
   const db = env.DB;
-  const [byStatus, pages, total, spend, names, searched] = await db.batch([
+  const dayStart = Date.parse(`${day}T00:00:00Z`);
+  const [byStatus, pages, total, spend, names, searched, stale] = await db.batch([
     db.prepare('SELECT engine, status, error, COUNT(*) AS n FROM checks WHERE run_date = ? GROUP BY engine, status, error').bind(day),
     // Whole-number division: the page size is written into the SQL, because a bound number would make it a real.
     db.prepare(`SELECT COALESCE(SUM((n + ${FANOUT_PAGE - 1}) / ${FANOUT_PAGE}), 0) AS pages FROM (SELECT COUNT(DISTINCT prompt_id) AS n FROM checks WHERE run_date = ? GROUP BY brand_id)`)
@@ -444,6 +451,10 @@ export async function buildDigest(env, now = Date.now(), day = dayOf(now - DAY_M
     db.prepare(`SELECT engine, COUNT(*) AS n, SUM(status = 'ok') AS ok, SUM(status = 'failed') AS failed, SUM(status = 'skipped') AS skipped,
         COALESCE(SUM(json_array_length(citations_json)), 0) AS citations, COALESCE(SUM(cited = 1), 0) AS cited
       FROM checks WHERE run_date = ? AND mode = 'search' GROUP BY engine`).bind(day),
+    // Free previews the cleanup marked stale (left processing or pending; worker/index.js), requested on the day or
+    // the day before: no report was recorded, so the owner may follow up by hand.
+    db.prepare("SELECT COUNT(*) AS n FROM audit_requests WHERE status = 'stale' AND created_at >= ? AND created_at < ?")
+      .bind(dayStart - DAY_MS, dayStart + DAY_MS),
   ]);
   let leftOut = null;
   let planned = null;
@@ -462,6 +473,7 @@ export async function buildDigest(env, now = Date.now(), day = dayOf(now - DAY_M
   const costCap = count(null, r => r.status === 'skipped' && r.error === 'cost_cap');
   const unconfigured = count(null, r => r.status === 'skipped' && r.error === 'unconfigured');
   const noSearch = count(null, r => r.status === 'skipped' && r.error === 'no_search');
+  const noSearchUsed = count(null, r => r.status === 'skipped' && r.error === 'no_search_used');
 
   // The checks line is the web search line (Phase 12A-2: every check uses web search; there is no plain split).
   const sum = key => searched.results.reduce((t, r) => t + (Number(r[key]) || 0), 0);
@@ -487,17 +499,24 @@ export async function buildDigest(env, now = Date.now(), day = dayOf(now - DAY_M
   lines.push(`Skipped by a cost cap: ${costCap}`);
   lines.push(`Skipped, engine not configured: ${unconfigured}`);
   lines.push(`Skipped, engine cannot search (no_search): ${noSearch}`);
+  lines.push(`Skipped, answered without searching (no_search_used): ${noSearchUsed}`);
   lines.push(`Spend: ${dollars(spendTotal)} (estimated from token counts; DAILY_SPEND_CAP_USD is ${capOf(env.DAILY_SPEND_CAP_USD)})`);
   // Above DAILY_SPEND_WARN of the daily cap: a warning, before checks start being skipped by it.
   const dayCap = capOf(env.DAILY_SPEND_CAP_USD);
   if (dayCap > 0 && spendTotal / 1e6 > DAILY_SPEND_WARN * dayCap) {
     lines.push(`Spend is ${Math.round((spendTotal / 1e6 / dayCap) * 100)}% of the DAILY_SPEND_CAP_USD: above ${Math.round(DAILY_SPEND_WARN * 100)}%. At the cap, the day's remaining checks are skipped (cost_cap).`);
   }
+  // Spend by engine on one line (every check is a web search check), from the same usage rows: no extra query.
+  const byEngine = [...known, ...[...new Set(spend.results.map(r => r.engine))].filter(id => !known.includes(id)).sort()]
+    .map(id => spend.results.find(r => r.engine === id)).filter(Boolean)
+    .map(r => `${engineById(r.engine) ? engineById(r.engine).label : r.engine} ${dollars(r.micros)}`);
+  lines.push(`Spend by engine: ${byEngine.length ? byEngine.join(', ') : 'none'}`);
   const n = names.results[0] || {};
   lines.push(`Other names found by AI: ${n.ai || 0} checks; by the rule: ${n.rule || 0} checks. Name-cleaning spend: ${dollars(n.micros)} (part of the spend above)`);
   lines.push(leftOut === null
     ? 'Brands left out by DAILY_CHECK_CAP: not available'
     : `Brands left out by DAILY_CHECK_CAP (${Math.floor(capOf(env.DAILY_CHECK_CAP))} checks a day), at the current setup: ${leftOut}`);
+  lines.push(`Free previews left unfinished (stale), requested ${dayOf(dayStart - DAY_MS)} or ${day}: ${(stale.results[0] && stale.results[0].n) || 0}`);
   lines.push(`Rows in checks: ${total.results[0] ? total.results[0].n : 0}`);
   // D1 reports the database size with each result; where it does not, only the row count above is given.
   const size = [total, byStatus].map(r => r && r.meta && r.meta.size_after).find(v => Number.isFinite(v) && v > 0);

@@ -46,5 +46,17 @@ export async function ask(env, prompt, fetchFn = fetch, { timeoutMs, search = fa
   const raw = (Array.isArray(grounding.groundingChunks) ? grounding.groundingChunks : [])
     .map(chunk => (chunk && chunk.web ? { url: chunk.web.uri, title: chunk.web.title } : null)).filter(Boolean);
   const queries = Array.isArray(grounding.webSearchQueries) ? grounding.webSearchQueries.length : 0;
-  return { ...out, citations: cleanCitations(raw, { domainFromTitle: true }), searches: queries };
+  // citedSources: the grounding chunks a groundingSupports entry points at (the sources the text actually rests
+  // on), not every chunk retrieved. searched: no grounding metadata or no search query means no search (false).
+  const chunks = Array.isArray(grounding.groundingChunks) ? grounding.groundingChunks : [];
+  const used = new Set((Array.isArray(grounding.groundingSupports) ? grounding.groundingSupports : [])
+    .flatMap(s => (s && Array.isArray(s.groundingChunkIndices) ? s.groundingChunkIndices : [])));
+  const usedRaw = chunks.filter((chunk, i) => used.has(i) && chunk && chunk.web).map(chunk => ({ url: chunk.web.uri, title: chunk.web.title }));
+  return {
+    ...out,
+    citations: cleanCitations(raw, { domainFromTitle: true }),
+    citedSources: cleanCitations(usedRaw, { domainFromTitle: true }),
+    searches: queries,
+    searched: queries > 0,
+  };
 }

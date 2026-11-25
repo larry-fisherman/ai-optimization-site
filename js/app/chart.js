@@ -3,7 +3,9 @@
 // textContent, sized by viewBox, coloured by class (css/dashboard.css .chart__*): no style attributes, no
 // HTML strings, no animation. The same numbers go in a table beside it (views.js), so the chart itself is one
 // image with a summary label. Every check is a web search check (Phase 12A-2): the daily rows hold web search
-// counts only, so there is one kind of bar and no day marker.
+// counts only, so there is one kind of bar and no day marker. A plan checked on some weekdays only (Phase 12A-3,
+// Starter: the overview's checkDays) leaves its other days off the x-axis, so they never look like missed checks;
+// the table lists them as "Not a check day". A day with stored results always shows, whatever its weekday.
 //
 // The data preparation (chartPoints, chartSummary, chartGeometry) is pure and exported for the Node tests in
 // worker/test/app-chart-views.test.mjs; historyChart needs a browser DOM.
@@ -34,11 +36,38 @@ export function daysBetween(from, to) {
   return out;
 }
 
-// One point per day of the window: { day, named, notNamed, checks } summed over the chosen engines (all the
-// rows' engines when `engineIds` is empty). Days with no rows are zeros, so the bars keep their dates.
-export function chartPoints(daily, window, engineIds = []) {
+// The overview's checkDays as a clean list of UTC weekdays (0 Sunday to 6 Saturday), or null for every day (also
+// for anything that is not a non-empty list of such numbers).
+export function cleanCheckDays(checkDays) {
+  if (!Array.isArray(checkDays) || !checkDays.length) return null;
+  if (!checkDays.every(d => Number.isInteger(d) && d >= 0 && d <= 6)) return null;
+  const days = [...new Set(checkDays)].sort((a, b) => a - b);
+  return days.length === 7 ? null : days;
+}
+const weekdayOf = day => new Date(day + 'T00:00:00Z').getUTCDay();
+
+// Weekday names for the wording: "Mondays, Wednesdays and Fridays" (plural) and "Monday, Wednesday or Friday".
+const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+export const checkDaysWords = days => joinList(days.map(d => `${WEEKDAYS[d]}s`));
+export const checkDayOr = days => (days.length < 2 ? WEEKDAYS[days[0]] || ''
+  : `${days.slice(0, -1).map(d => WEEKDAYS[d]).join(', ')} or ${WEEKDAYS[days[days.length - 1]]}`);
+
+// The days the chart and its table cover, each { day, off }: every day of the window, with `off` true for a day
+// that is not one of `checkDays` and has no row in `daily` for the chosen engines (Phase 12A-3).
+function windowDays(daily, window, engineIds, checkDays) {
+  const days = cleanCheckDays(checkDays);
   const keep = engineIds.length ? new Set(engineIds) : null;
-  const byDay = new Map(daysBetween(window.from, window.to).map(day => [day, { day, named: 0, notNamed: 0, checks: 0 }]));
+  const had = new Set((daily || []).filter(r => !keep || keep.has(r.engine)).map(r => r.day));
+  return daysBetween(window.from, window.to).map(day => ({ day, off: !!days && !days.includes(weekdayOf(day)) && !had.has(day) }));
+}
+
+// One point per day of the window: { day, named, notNamed, checks } summed over the chosen engines (all the
+// rows' engines when `engineIds` is empty). Days with no rows are zeros, so the bars keep their dates. With
+// `checkDays` (Phase 12A-3), a day that is not a check day and has no rows is left out.
+export function chartPoints(daily, window, engineIds = [], checkDays = null) {
+  const keep = engineIds.length ? new Set(engineIds) : null;
+  const byDay = new Map(windowDays(daily, window, engineIds, checkDays).filter(d => !d.off)
+    .map(({ day }) => [day, { day, named: 0, notNamed: 0, checks: 0 }]));
   for (const row of daily || []) {
     if (keep && !keep.has(row.engine)) continue;
     const point = byDay.get(row.day);
@@ -52,14 +81,20 @@ export function chartPoints(daily, window, engineIds = []) {
   return [...byDay.values()];
 }
 
-// The chart's numbers, one row per day: { day, kind: 'search' | null, named, notNamed, checks }, kind null (and
-// zeros) for a day with no category check, which the table shows as "No checks". The rows are web search counts
-// (the overview's daily rows, Phase 12A-2), so a day from before the switch that had only checks without web search
-// reads as a day with no checks.
-export function chartKindRows(daily, window, engineIds = []) {
-  return chartPoints(daily, window, engineIds).map(p => (p.checks > 0
-    ? { day: p.day, kind: 'search', named: p.named, notNamed: p.notNamed, checks: p.checks }
-    : { day: p.day, kind: null, named: 0, notNamed: 0, checks: 0 }));
+// The chart's numbers, one row per day of the window: { day, kind: 'search' | 'off' | null, named, notNamed, checks },
+// kind null (and zeros) for a day with no category check, which the table shows as "No checks", and kind 'off' for a
+// day that is not a check day of the plan (Phase 12A-3), which the table shows as "Not a check day". The rows are web
+// search counts (the overview's daily rows, Phase 12A-2), so a day from before the switch that had only checks
+// without web search reads as a day with no checks.
+export function chartKindRows(daily, window, engineIds = [], checkDays = null) {
+  const points = new Map(chartPoints(daily, window, engineIds, checkDays).map(p => [p.day, p]));
+  return windowDays(daily, window, engineIds, checkDays).map(({ day, off }) => {
+    if (off) return { day, kind: 'off', named: 0, notNamed: 0, checks: 0 };
+    const p = points.get(day);
+    return p.checks > 0
+      ? { day, kind: 'search', named: p.named, notNamed: p.notNamed, checks: p.checks }
+      : { day, kind: null, named: 0, notNamed: 0, checks: 0 };
+  });
 }
 
 // The totals of chartKindRows: { search: { named, checks, days } }.
@@ -75,14 +110,19 @@ export function chartKindTotals(rows) {
 }
 
 // The chart's accessible name: what it shows, for which engines and dates, and the totals (chartKindTotals), as
-// counts.
-export function chartSummary(points, engineLabels, kinds = chartKindTotals([])) {
+// counts. With `checkDays` (Phase 12A-3), it says which days the chart shows (wording item 12A3-03). The dates are
+// the selected `window` when given (so they match the period line even when the first or last day is not drawn),
+// else the first and last point.
+export function chartSummary(points, engineLabels, kinds = chartKindTotals([]), checkDays = null, window = null) {
   const who = engineLabels.length ? joinList(engineLabels) : 'no AI assistants';
-  const span = points.length ? `${formatDay(points[0].day)} to ${formatDay(points[points.length - 1].day)}` : 'no dates';
+  const span = window && formatDay(window.from) && formatDay(window.to) ? `${formatDay(window.from)} to ${formatDay(window.to)}`
+    : points.length ? `${formatDay(points[0].day)} to ${formatDay(points[points.length - 1].day)}` : 'no dates';
   const days = n => (n === 1 ? '1 day' : `${n} days`);
   const s = kinds.search;
   const totals = s.checks ? `Named in ${s.named} of ${s.checks} checks on ${days(s.days)}.` : 'No checks in this period.';
-  return `Bar chart of checks of questions about your field per day, named and not named, ${span}, ${who}. ${totals} The same numbers are in the table below the chart.`;
+  const only = cleanCheckDays(checkDays);
+  const shown = only ? ` Only check days are shown: ${checkDaysWords(only)}.` : '';
+  return `Bar chart of checks of questions about your field per day, named and not named, ${span}, ${who}. ${totals}${shown} The same numbers are in the table below the chart.`;
 }
 
 // "A", "A and B", "A, B and C".
@@ -161,14 +201,14 @@ function label(text, x, y, anchor, baseline) {
 }
 
 // The <svg>. `days` are chartPoints() output; `engines` the labels of the engines included; `kinds` the totals
-// (chartKindTotals()).
-export function historyChart(days, engines, kinds = chartKindTotals([])) {
+// (chartKindTotals()); `checkDays` the overview's (Phase 12A-3) and `window` the selected dates, for the label.
+export function historyChart(days, engines, kinds = chartKindTotals([]), checkDays = null, window = null) {
   const g = chartGeometry(days);
   const svg = el('svg');
   svg.setAttribute('class', 'chart');
   svg.setAttribute('viewBox', `0 0 ${VIEW.width} ${VIEW.height}`);
   svg.setAttribute('role', 'img');
-  svg.setAttribute('aria-label', chartSummary(days, engines, kinds));
+  svg.setAttribute('aria-label', chartSummary(days, engines, kinds, checkDays, window));
   svg.setAttribute('focusable', 'false');
   const art = el('g');
   art.setAttribute('aria-hidden', 'true');

@@ -234,7 +234,7 @@
           </section>
           <section class="view" id="view-questions" aria-labelledby="page-title" data-view="questions" hidden>
             <div class="card view__part" data-app-prompts>
-              <h2 class="card__title">The questions we check every day</h2>
+              <h2 class="card__title" data-app-prompts-title>The questions we check every day</h2>
               <p class="dash__state" role="status" aria-live="polite" data-section-state></p>
               <div class="skel" aria-hidden="true" data-section-skeleton>
                 <div class="skel__line skel__line--short"></div><div class="skel__line"></div><div class="skel__line"></div><div class="skel__line"></div>
@@ -325,7 +325,7 @@
             <div class="dash__stack view__part">
               <div class="card">
                 <h2 class="card__title">How the checks work</h2>
-                <p class="dash__note dash__note--body">Every day, each question on your plan is put to each AI assistant on your plan through its API, with live web search: the assistants look things up online and list their sources. Each answer is checked for your business name, the other names you gave and your website address. An answer to a question about your field names you when it gives your business name; an answer to a question about your business recognises you when it found your business and cited your website as a source.</p>
+                <p class="dash__note dash__note--body" data-app-how-checks>Every day, each question on your plan is put to each AI assistant on your plan through its API, with live web search: the assistants look things up online and list their sources. Each answer is checked for your business name, the other names you gave and your website address. An answer to a question about your field names you when it gives your business name; an answer to a question about your business recognises you when it found your business and cited your website as a source.</p>
                 <p><a class="link-arrow" href="/methodology#plans">How the checks work, in full</a></p>
               </div>
               <div class="card">
@@ -387,7 +387,7 @@
               </div>
 
               <div class="wizard__step" data-wizard-step="2" hidden>
-                <p class="wizard__text">Choose the questions to put to the AI assistants every day. Edit any of them, or add your own. Questions about your field show whether the assistants name you; questions about your business show whether they recognise you.</p>
+                <p class="wizard__text" data-wizard-questions-text>Choose the questions to put to the AI assistants every day. Edit any of them, or add your own. Questions about your field show whether the assistants name you; questions about your business show whether they recognise you.</p>
                 <p class="meter meter--wide" data-wizard-used></p>
                 <p class="dash__state" role="status" aria-live="polite" data-wizard-suggest-state></p>
                 <div class="skel" aria-hidden="true" data-wizard-skeleton>

@@ -1,7 +1,7 @@
 // The monthly summary: one report per brand and month, built once from the month's stored checks (when its draft
 // is made) and rendered with the team's notes as they are when it is previewed or sent. Nothing here calls a
 // model. This module imports nothing from pipeline.js or retention.js (pipeline.js imports it).
-import { canRun, enginesFor, RUN_STATUSES } from './plans.js';
+import { canRun, enginesFor, RUN_STATUSES, checkDaysFor, weekdaysAnd } from './plans.js';
 import { engineById } from './engines/index.js';
 import { escapeHtml } from './report.js';
 import { sendEmail } from './resend.js';
@@ -94,7 +94,17 @@ export async function queryReport(env, context, month) {
   const inE = marks(engines);
   const { from, to } = monthRange(month);
   const b = context.brand_id;
-  const [rollups, days, cells, prompts, names, notes] = await db.batch([
+  // Phase 12A-3: the plan's check days (Starter), or null. The sentence naming them is kept only when every web search
+  // check stored this month (answered, failed or skipped) fell on one of them, so a month that ran on other days too
+  // (before the schedule, or before a change to Starter) never reads "Checked on Mondays, …" under a daily period.
+  const checkDays = checkDaysFor(env, context.tier);
+  const offDays = checkDays
+    ? db.prepare(`SELECT COUNT(DISTINCT day) AS n FROM daily_rollups
+        WHERE brand_id = ? AND engine IN (${inE}) AND day >= ? AND day <= ?
+          AND search_category_checks + search_brand_checks + search_failed + search_skipped > 0
+          AND CAST(strftime('%w', day) AS INTEGER) NOT IN (${marks(checkDays)})`).bind(b, ...engines, from, to, ...checkDays)
+    : db.prepare('SELECT 0 AS n');
+  const [rollups, days, cells, prompts, names, notes, off] = await db.batch([
     db.prepare(`SELECT engine, SUM(search_category_checks) AS category_checks, SUM(search_named) AS named,
         SUM(search_brand_checks) AS brand_checks, SUM(search_recognised) AS recognised, SUM(cited) AS cited,
         SUM(search_failed) AS failed, SUM(search_skipped) AS skipped FROM daily_rollups
@@ -113,9 +123,13 @@ export async function queryReport(env, context, month) {
         WHERE m.brand_id = ? AND m.run_date >= ? AND m.run_date <= ? AND c.engine IN (${inE}) AND c.mode = 'search'
         GROUP BY m.name ORDER BY n DESC, m.name LIMIT ${TOP_NAMES}`).bind(b, from, to, ...engines),
     db.prepare(NOTES_SQL).bind(b, month),
+    offDays,
   ]);
   return {
     context, engines, month,
+    // The account's check days when its plan is not checked every day (Phase 12A-3: Starter) and every check of the
+    // month fell on one of them, else null.
+    checkDays: checkDays && !((off.results[0] && off.results[0].n) > 0) ? checkDays : null,
     rollups: rollups.results, days: days.results[0] || null, cells: cells.results,
     prompts: prompts.results, names: names.results, notes: notes.results,
   };
@@ -142,7 +156,9 @@ export function cellResult(kind, checked, positive) {
 // It is what data_json stores: { month, monthLabel, brand, period, engines, totals, rows, otherNames, searchOnly }.
 // Web search only (Phase 12A-2): every count is of web search answers; each total has cited beside its counts, each
 // cell has cited, otherNames is one list, and searchOnly is true. Snapshots stored before keep their own shape and
-// render as they did: Phase 7b's two kinds (hasModes), or the earliest flat one.
+// render as they did: Phase 7b's two kinds (hasModes), or the earliest flat one. Phase 12A-3: a plan that is not
+// checked every day (Starter) also stores its checkDays (UTC weekdays, 0 Sunday) as they were when the snapshot was
+// built; a plan checked every day stores none, so its snapshot is as before.
 export function assembleReport(input) {
   const { context, month } = input;
   const days = input.days;
@@ -177,6 +193,7 @@ export function assembleReport(input) {
     rows,
     otherNames: input.names.map(n => ({ name: n.name, count: n.n, tracked: n.tracked === 1 })),
     searchOnly: true,
+    ...(validCheckDays(input.checkDays) ? { checkDays: [...input.checkDays] } : {}),
   };
 }
 
@@ -352,10 +369,20 @@ export function notCountedModes(t) {
   }).filter(Boolean);
 }
 
-// The period line: the days covered and, with the two kinds shown, how many of them had each kind of answer.
+// Check days (Phase 12A-3): a snapshot's checkDays, a non-empty list of distinct UTC weekdays (0 Sunday to 6
+// Saturday) that is not every day.
+export const validCheckDays = days => Array.isArray(days) && days.length > 0 && days.length < 7
+  && days.every(d => Number.isInteger(d) && d >= 0 && d <= 6) && new Set(days).size === days.length;
+// The monthly sentence for a plan checked on some days only (wording item 12A3-04): "Checked on Mondays, Wednesdays
+// and Fridays." The days are the snapshot's, so a report reads as its plan did that month.
+export const checkDaysSentence = days => `Checked on ${weekdaysAnd(days)}.`;
+
+// The period line: the days covered and, with the two kinds shown, how many of them had each kind of answer. A
+// snapshot with checkDays (Phase 12A-3, Starter) adds the one sentence naming them.
 export function periodLine(data) {
   const p = data.period;
   const base = `Checks ran on ${plural(p.days, 'day', 'days')}, from ${dayLabel(p.first)} to ${dayLabel(p.last)} (UTC)`;
+  if (validCheckDays(data.checkDays)) return `${base}. ${checkDaysSentence(data.checkDays)}`;
   if (!showsModes(data) || typeof p.searchDays !== 'number') return `${base}.`;
   return `${base}: ${plural(p.searchDays, 'day', 'days')} ${SEARCH_LABEL.toLowerCase()} and ${plural(p.plainDays || 0, 'day', 'days')} ${PLAIN_LABEL.toLowerCase()}.`;
 }

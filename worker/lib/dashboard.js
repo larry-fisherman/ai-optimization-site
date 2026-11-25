@@ -22,7 +22,7 @@
 // million); on D1 Free (5 million rows read a day, shared with the checks) a few Pro loads could use the day's
 // allowance, so Paid is required before Pro customers. Dates are UTC days, YYYY-MM-DD. Nothing is written.
 import { jsonResponse } from './http.js';
-import { canRun, limitsFor, enginesFor, promptWithinLimit, checkedPromptIds } from './plans.js';
+import { canRun, limitsFor, enginesFor, promptWithinLimit, checkedPromptIds, checkDaysFor } from './plans.js';
 import { engineById } from './engines/index.js';
 import { dayOf, isDay } from './pipeline.js';
 
@@ -196,6 +196,9 @@ export async function handleOverview(request, env, ctx, account, deps = {}) {
       namesWindow: names,
       brand: brand ? brand.id : null,
       engines,
+      // Phase 12A-3: the UTC weekdays the account's plan is checked on (0 Sunday; Starter [1, 3, 5]), or null when it
+      // is checked every day. From config, for wording and the chart's axis only: every count above comes from stored rows.
+      checkDays: checkDaysFor(env, account.tier),
       limits: {
         promptsUsed: prompts.length,
         promptsAllowed: limits ? limits.prompts : 0,

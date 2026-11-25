@@ -1,13 +1,13 @@
 // Plan limits, the engines each plan asks (in display order) and what an account's status allows.
 
-// prompts: checked daily, a total across all of the account's brands. engines: how many engines the plan asks.
+// prompts: checked on each check day (checkDaysFor), a total across all of the account's brands. engines: how many engines the plan asks.
 // brands: brands on the plan. competitors: per brand.
 export const COMPETITORS_PER_BRAND = 10;
-// Phase 12A (owner, 2026-11-23): Growth 20 and Pro 45 questions. Phase 12A-2: Starter 10 (the planner's default for
-// O-Q11, which the owner may change), so every plan keeps a 40% margin or better with live web search on every check
-// every day. Engine counts change in Phase 12D.
+// Phase 12A (owner, 2026-11-23): Growth 20 and Pro 45 questions. Phase 12A-3 (owner, O-Q12, 2026-11-24): Starter 15,
+// checked on Mondays, Wednesdays and Fridays only (checkDaysFor), so every plan keeps a 40% margin or better with
+// live web search on every check. Engine counts change in Phase 12D.
 export const PLAN_LIMITS = Object.freeze({
-  starter: Object.freeze({ prompts: 10, engines: 3, brands: 1, competitors: COMPETITORS_PER_BRAND }),
+  starter: Object.freeze({ prompts: 15, engines: 3, brands: 1, competitors: COMPETITORS_PER_BRAND }),
   growth: Object.freeze({ prompts: 20, engines: 4, brands: 3, competitors: COMPETITORS_PER_BRAND }),
   pro: Object.freeze({ prompts: 45, engines: 4, brands: 10, competitors: COMPETITORS_PER_BRAND }),
 });
@@ -97,6 +97,56 @@ export function enginesFor(env, account) {
   const tier = account.tier === 'enterprise' ? 'pro' : account.tier;
   const ids = String((env && env[`ENGINES_${tier.toUpperCase()}`]) || '').split(',').map(s => s.trim()).filter(Boolean);
   return [...new Set(ids)].slice(0, limits.engines);
+}
+
+// Check days (Phase 12A-3, owner decision O-Q12): Starter accounts are checked on some UTC weekdays only, set by
+// CHECK_DAYS_STARTER ("1,3,5": Monday, Wednesday and Friday, as getUTCDay() numbers, 0 Sunday to 6 Saturday).
+// Every check is still a web search check; on the other days a Starter account is not checked at all. Growth, Pro
+// and Enterprise are checked every day (no var). Strict, as the old search-days parser: each item is one digit 0 to
+// 6 (spaces around commas allowed); anything else makes the whole value invalid.
+export const CHECK_DAYS_VARS = Object.freeze({ starter: 'CHECK_DAYS_STARTER' });
+
+function strictWeekdays(value) {
+  const s = String(value ?? '').trim();
+  if (!s) return [];
+  const items = s.split(',').map(x => x.trim());
+  if (!items.every(x => /^[0-6]$/.test(x))) return null;
+  return [...new Set(items.map(Number))].sort((a, b) => a - b);
+}
+
+// The UTC weekdays an account of this tier is checked on, as a sorted list, or null for every day. A tier without a
+// var is checked every day. An empty or invalid var means every day too, and is logged by the var's name (never its
+// value), so a broken var never stops an account's checks. The log is written once per isolate for each var setting
+// (checkDaysFor runs per brand and per read), not on every call.
+const loggedCheckDays = new Set();
+export function checkDaysFor(env, tier) {
+  const name = Object.hasOwn(CHECK_DAYS_VARS, tier) ? CHECK_DAYS_VARS[tier] : null;
+  if (!name) return null;
+  const value = env ? env[name] : undefined;
+  const days = strictWeekdays(value);
+  if (!days || !days.length) {
+    const key = `${name}\u0000${String(value)}`;
+    if (!loggedCheckDays.has(key)) {
+      loggedCheckDays.add(key);
+      console.error('check_days_every_day', name);
+    }
+    return null;
+  }
+  return days.length === 7 ? null : days;
+}
+
+// Check days in words, for customer text (Phase 12A-3): [1, 3, 5] -> "Mondays, Wednesdays and Fridays" (weekdaysAnd)
+// and "Monday, Wednesday or Friday" (weekdayOr). js/app/chart.js words them the same way for the dashboard.
+const WEEKDAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+const sortedDays = days => [...days].sort((a, b) => a - b).map(d => WEEKDAY_NAMES[d]);
+const joinWith = (items, last) => (items.length < 2 ? items.join('') : `${items.slice(0, -1).join(', ')} ${last} ${items.at(-1)}`);
+export const weekdaysAnd = days => joinWith(sortedDays(days).map(d => `${d}s`), 'and');
+export const weekdayOr = days => joinWith(sortedDays(days), 'or');
+
+// Is `day` (YYYY-MM-DD, UTC) one of this tier's check days?
+export function isCheckDay(env, tier, day) {
+  const days = checkDaysFor(env, tier);
+  return !days || days.includes(new Date(`${day}T00:00:00Z`).getUTCDay());
 }
 
 // Prompts are counted across every brand on the account.

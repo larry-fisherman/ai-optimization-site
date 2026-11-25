@@ -66,16 +66,19 @@
 		"SUGGEST_MODEL": "claude-haiku-5-5",
 		// Daily checks. TRACKING_ENABLED is the switch: anything but "true" enqueues nothing (production: off until go-live).
 		"TRACKING_ENABLED": "false",
-		// Every check asks its engine with live web search and keeps the citations, on every plan and every day
-		// (Phase 12A-2): there is no schedule var and no check without web search.
+		// Every check asks its engine with live web search and keeps the citations, on every plan
+		// (Phase 12A-2): there is no check without web search.
+		// Starter accounts are checked on these UTC weekdays only (Phase 12A-3, O-Q12: Monday, Wednesday and Friday; 0 is
+		// Sunday). Empty or invalid means every day (logged). Growth, Pro and Enterprise are checked every day.
+		"CHECK_DAYS_STARTER": "1,3,5",
 		// Checks enqueued per day across all accounts (Workers Free: about 10,000 queue operations a day, 3 per check).
 		"DAILY_CHECK_CAP": "2000",
 		// OWNER: confirm. API spend caps in US dollars: per account per month by plan, and per day across all accounts.
-		// A check over a cap is recorded as skipped (cost_cap). An empty or invalid value counts as 0. Phase 12A-2
-		// (2026-11-23): about 1.3 times the estimated spend with live web search on every check every day (Starter 10
-		// questions, about $36 a month; Growth 20, about $81; Pro 45, about $183; estimates, see README). A search
-		// check costs about $0.012 to $0.015.
-		"COST_CAP_USD_STARTER": "47",
+		// A check over a cap is recorded as skipped (cost_cap). An empty or invalid value counts as 0. About 1.3 times
+		// the estimated spend with live web search on every check (Phase 12A-3, O-Q12: Starter 15 questions on Mondays,
+		// Wednesdays and Fridays, about $23 a month; Growth 20 every day, about $81; Pro 45 every day, about $183;
+		// estimates, see README). A search check costs about $0.012 to $0.015.
+		"COST_CAP_USD_STARTER": "30",
 		"COST_CAP_USD_GROWTH": "105",
 		"COST_CAP_USD_PRO": "240",
 		"DAILY_SPEND_CAP_USD": "100",
@@ -163,13 +166,15 @@
 				"SUGGEST_MODEL": "claude-haiku-5-5",
 				// Daily checks. TRACKING_ENABLED is the switch: anything but "true" enqueues nothing.
 				"TRACKING_ENABLED": "true",
-				// Every check uses live web search, every day (Phase 12A-2), as in production.
+				// Every check uses live web search (Phase 12A-2), as in production.
+				// Starter accounts are checked on these UTC weekdays only (Phase 12A-3), as in production.
+				"CHECK_DAYS_STARTER": "1,3,5",
 				// Checks enqueued per day across all accounts (Workers Free: about 10,000 queue operations a day, 3 per check).
 				"DAILY_CHECK_CAP": "60",
 				// OWNER: confirm. API spend caps in US dollars: per account per month by plan, and per day across all accounts.
 				// A check over a cap is recorded as skipped (cost_cap). An empty or invalid value counts as 0. The plan caps
 				// match production (Phase 12A); the daily cap is staging's own.
-				"COST_CAP_USD_STARTER": "47",
+				"COST_CAP_USD_STARTER": "30",
 				"COST_CAP_USD_GROWTH": "105",
 				"COST_CAP_USD_PRO": "240",
 				"DAILY_SPEND_CAP_USD": "3",

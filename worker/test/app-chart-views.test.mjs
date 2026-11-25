@@ -9,7 +9,7 @@
 // dashboard, for the browser checks).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chartPoints, chartSummary, chartGeometry, daysBetween, joinList, VIEW, chartKindRows, chartKindTotals, SEGMENT_GAP } from '../../js/app/chart.js';
+import { chartPoints, chartSummary, chartGeometry, daysBetween, joinList, VIEW, chartKindRows, chartKindTotals, SEGMENT_GAP, cleanCheckDays } from '../../js/app/chart.js';
 import {
   stateFromParams, stateQuery, rangeDates, todayUtc, formatDay, formatTime, planLabel, engineLabel, inPlanOrder,
   countLines, cellText, answerResult, kindLabel, usageLines, namesNote, mentionCount, gridWindowNote, lastCheckLine,
@@ -19,7 +19,9 @@ import {
   isOwnDomain, sourceItems, cardSummary, tabIndexFor, pageTitle,
   SECTIONS, DEFAULT_SECTION, SECTION_LABELS, controlsFor, documentTitle, kpiCards, citedFigure, citedCell,
   isPaused, questionGroups, RECOGNISED_RULE_FROM, recognisedRuleNote,
+  scheduleLine, questionsTitle, checkedLabel, howChecksText, firstResultsLine, emptyPeriodLine, NOT_A_CHECK_DAY, readOnlyBannerText,
 } from '../../js/app/views.js';
+import { setupScheduleText } from '../../js/app/setup-data.js';
 import { isPlainClick, drawerNext } from '../../js/app/shell.js';
 import { shortEmail, accountInitial, menuNext, EMAIL_MAX } from '../../js/app/account.js';
 
@@ -353,6 +355,74 @@ test('chart: the table has one row per day, and a day with no checks says so; no
   assert.ok(rows.every(r => r.kind !== 'plain'));
   assert.deepEqual(chartKindTotals(rows), { search: { named: 4, checks: 8, days: 2 } });
   assert.deepEqual(chartKindRows(daily, window, ['openai']).filter(r => r.kind), [{ day: '2026-11-16', kind: 'search', named: 0, notNamed: 3, checks: 3 }]);
+});
+
+test('chart (Phase 12A-3): a plan checked Mon/Wed/Fri leaves its other days off the chart and the table says "Not a check day"; a day with results always shows', () => {
+  // 16 to 22 November 2026: Monday to Sunday. Tuesday the 17th has an old result (from before the schedule).
+  const daily = [
+    { day: '2026-11-16', engine: 'anthropic', categoryChecks: 3, named: 2 },
+    { day: '2026-11-17', engine: 'anthropic', categoryChecks: 1, named: 1 },
+    { day: '2026-11-20', engine: 'anthropic', categoryChecks: 2, named: 0 },
+  ];
+  const window = { from: '2026-11-16', to: '2026-11-22' };
+  const days = [1, 3, 5];
+  // The chart: check days and days with results only, so no gap reads as a missed check.
+  assert.deepEqual(chartPoints(daily, window, [], days).map(p => p.day), ['2026-11-16', '2026-11-17', '2026-11-18', '2026-11-20']);
+  const rows = chartKindRows(daily, window, [], days);
+  assert.deepEqual(rows.map(r => [r.day, r.kind]), [
+    ['2026-11-16', 'search'], ['2026-11-17', 'search'], ['2026-11-18', null], ['2026-11-19', 'off'],
+    ['2026-11-20', 'search'], ['2026-11-21', 'off'], ['2026-11-22', 'off'],
+  ]);
+  // Wednesday the 18th was a check day with no result: still "No checks". Rates count check days only.
+  assert.deepEqual(chartKindTotals(rows), { search: { named: 3, checks: 6, days: 3 } });
+  assert.equal(NOT_A_CHECK_DAY, 'Not a check day');
+  const banner = 'Daily checks are paused because your subscription is not active. The results stay.';
+  assert.equal(readOnlyBannerText(banner, null), banner);
+  assert.equal(readOnlyBannerText(banner, days), 'Checks are paused because your subscription is not active. The results stay.');
+  // Every day (Growth, Pro, Enterprise; or no checkDays): every day of the window, as before.
+  for (const every of [null, undefined, [], [0, 1, 2, 3, 4, 5, 6], ['1'], [7]]) {
+    assert.equal(chartPoints(daily, window, [], every).length, 7, JSON.stringify(every));
+    assert.ok(chartKindRows(daily, window, [], every).every(r => r.kind !== 'off'));
+    assert.equal(cleanCheckDays(every), null);
+  }
+  assert.deepEqual(cleanCheckDays([5, 1, 3, 1]), [1, 3, 5]);
+  // The label says which days are shown.
+  const points = chartPoints(daily, window, [], days);
+  // The dates are the selected window (16 to 22 Nov), not the first and last drawn day (16 to 20 Nov).
+  assert.equal(chartSummary(points, ['Claude'], chartKindTotals(rows), days, window),
+    'Bar chart of checks of questions about your field per day, named and not named, 16 Nov 2026 to 22 Nov 2026, Claude. Named in 3 of 6 checks on 3 days. Only check days are shown: Mondays, Wednesdays and Fridays. The same numbers are in the table below the chart.');
+  // A window with no check day and no rows still names its dates.
+  const weekend = { from: '2026-11-21', to: '2026-11-22' };
+  assert.deepEqual(chartPoints([], weekend, [], days), []);
+  assert.ok(chartSummary([], ['Claude'], chartKindTotals([]), days, weekend).includes('21 Nov 2026 to 22 Nov 2026'));
+  assert.ok(!chartSummary(points, ['Claude'], chartKindTotals(rows)).includes('check days'));
+});
+
+test('views (Phase 12A-3): when checks run, worded with the plan\'s check days; every day keeps the approved lines', () => {
+  const days = [1, 3, 5];
+  assert.equal(scheduleLine(null), SCHEDULE_LINE);
+  assert.equal(scheduleLine(days), 'Every check asks each assistant with live web search, on Mondays, Wednesdays and Fridays.');
+  assert.equal(questionsTitle(null), 'The questions we check every day');
+  assert.equal(questionsTitle(days), 'The questions we check on Mondays, Wednesdays and Fridays');
+  assert.equal(checkedLabel(null), 'Questions checked every day');
+  assert.equal(checkedLabel(days), 'Questions checked on Mondays, Wednesdays and Fridays');
+  assert.equal(howChecksText('Every day, each question is put.', null), 'Every day, each question is put.');
+  assert.equal(howChecksText('Every day, each question is put.', days), 'On Mondays, Wednesdays and Fridays, each question is put.');
+  assert.equal(firstResultsLine(null), 'Your first results will appear after the next daily check.');
+  assert.equal(firstResultsLine(days), 'Your first results will appear after the next check, at 06:00 UTC on the next Monday, Wednesday or Friday.');
+  assert.equal(emptyPeriodLine(null), 'No checks in this period yet. Results appear after the first daily checks have run; try a longer period if you expected some.');
+  assert.equal(emptyPeriodLine(days), 'No checks in this period yet. Results appear after the first checks have run (on Mondays, Wednesdays and Fridays); try a longer period if you expected some.');
+  const every = setupScheduleText(null);
+  assert.equal(every.start, 'Your first checks run at the next daily run (06:00 UTC), and results appear here after it.');
+  assert.equal(every.tick('about your field', 2), 'Check this question every day (about your field, question 2)');
+  const starter = setupScheduleText(days);
+  assert.equal(starter.lede, 'Tell us about your business and choose the questions to put to the AI assistants on Mondays, Wednesdays and Fridays. It takes a few minutes.');
+  assert.equal(starter.start, 'Your first checks run at 06:00 UTC on the next Monday, Wednesday or Friday, and results appear here after them.');
+  assert.equal(starter.saved, 'Saved. Your changes apply from the next check, on a Monday, Wednesday or Friday.');
+  for (const text of [scheduleLine(days), questionsTitle(days), checkedLabel(days), firstResultsLine(days), emptyPeriodLine(days),
+    starter.lede, starter.questions, starter.tick('x', 1), starter.start, starter.rule, starter.brandAdded, starter.saved]) {
+    assert.ok(!/every day|daily/i.test(text), text);
+  }
 });
 
 test('views: the other names come as one list with its empty state', () => {

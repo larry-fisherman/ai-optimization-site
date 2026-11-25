@@ -390,7 +390,7 @@ test('accounts: every account with plan, status, setup, brands, prompts used and
   const [second, first] = out.accounts;
   assert.deepEqual(first, {
     id: 1, email: 'customer@brand.test', customerId: null, tier: 'starter', status: 'active', setup: true, setupAt: new Date(NOW).toISOString(),
-    setupBy: 'token', brands: 1, promptsUsed: 2, promptsAllowed: 10, lastCheckAt: `${today}T06:00:00.000Z`,
+    setupBy: 'token', brands: 1, promptsUsed: 2, promptsAllowed: 15, lastCheckAt: `${today}T06:00:00.000Z`,
     spendUsd: 0.25, projectedUsd: projectedUsd(250004, NOW), planPriceUsd: 69,
     latestReport: { month: LAST_MONTH, status: 'draft' }, helpOpen: 0,
   });
@@ -440,7 +440,7 @@ test('account: setup, spend, last check, the last 7 days of web search checks by
   const out = await res.json();
   assert.equal(out.account.email, 'customer@brand.test');
   assert.deepEqual(out.account.engines, ['anthropic', 'openai', 'gemini']);
-  assert.deepEqual([out.account.promptsUsed, out.account.limits.prompts], [2, 10]);
+  assert.deepEqual([out.account.promptsUsed, out.account.limits.prompts], [2, 15]);
   assert.equal(out.account.lastCheckAt, `${today}T06:00:00.000Z`);
   assert.equal(typeof out.account.spendUsd, 'number');
   assert.deepEqual(out.brands.map(b => [b.name, b.domain, b.aliases, b.prompts.map(p => p.kind), b.competitors.map(c => c.name)]),

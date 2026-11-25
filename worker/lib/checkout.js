@@ -6,7 +6,7 @@ import { escapeHtml } from './report.js';
 import {
   TIERS, isTier, tierConfig, checkoutParams, stripePost, verifyStripeSignature, CHECKOUT_URL_PREFIX,
 } from './stripe.js';
-import { ACCOUNT_STATUSES, RUN_STATUSES, canRun } from './plans.js';
+import { ACCOUNT_STATUSES, RUN_STATUSES, canRun, checkDaysFor, weekdayOr } from './plans.js';
 import { accountEmailKey } from './validate.js';
 import { createLoginToken, sessionSecret, sessionTtlDays, LOGIN_PATH, OWNER_PATH, DEFAULT_SESSION_TTL_DAYS } from './auth.js';
 import { C, FONT, dashboardUrl, emailHtml, textFooter, h1, p, button, fallbackLink, link as emailLink } from './email-layout.js';
@@ -115,15 +115,20 @@ const TIER_MARKS = marks(TIER_LIST);
 
 // The welcome email, in the shared layout (email-layout.js). Wording approved by the owner (11D, O29). Every
 // value is escaped in the HTML part. `days` is SESSION_TTL_DAYS as in force; the link lives WELCOME_LINK_MINUTES.
+// `checkDays` is the plan's check days when it is not checked every day (Phase 12A-3, Starter; checkDaysFor), which
+// words the setup paragraph's start (wording item 12A3-17); null keeps the approved every-day wording.
 export const WELCOME_WHY = 'You’re receiving this because you subscribed to a Legible plan.';
-export function renderWelcomeEmail(link, loginPage, tier, { days = DEFAULT_SESSION_TTL_DAYS, dashboard = dashboardUrl() } = {}) {
+export function renderWelcomeEmail(link, loginPage, tier, { days = DEFAULT_SESSION_TTL_DAYS, dashboard = dashboardUrl(), checkDays = null } = {}) {
   const hours = WELCOME_LINK_MINUTES / 60;
   const stayFor = days === 1 ? '1 day' : `${days} days`;
   const thanks = `Thank you for subscribing to the Legible ${planName(tier)} plan.`;
   const open = `Use the button below to open your dashboard. This link signs you in on this device, and you’ll stay signed in for ${stayFor}.`;
   const noPassword = 'There’s no password to remember. If you’re signed out later, or use another device, enter your email on the sign-in page and we’ll send you a fresh link:';
   const once = `This link is valid for ${hours === 1 ? '1 hour' : `${hours} hours`}, and it works until then, so don’t forward this email: anyone with the link can sign in.`;
-  const setup = 'When you open your dashboard, a short setup asks about your business and suggests questions to check. It takes a few minutes. Your daily checks start at the next daily run (06:00 UTC) after you finish. If you’d like help at any step, choose Get help from Legible in the dashboard.';
+  const start = Array.isArray(checkDays) && checkDays.length
+    ? `Your checks start at the next run on a ${weekdayOr(checkDays)} (06:00 UTC) after you finish.`
+    : 'Your daily checks start at the next daily run (06:00 UTC) after you finish.';
+  const setup = `When you open your dashboard, a short setup asks about your business and suggests questions to check. It takes a few minutes. ${start} If you’d like help at any step, choose Get help from Legible in the dashboard.`;
   const text = ['Welcome to Legible', '', thanks, '', open.replace('the button below', 'the link below'), '', link, '', once, '', noPassword, loginPage, '', setup, '', ...textFooter({ why: WELCOME_WHY, dashboard })].join('\n');
   const body = [
     h1('Welcome to Legible'),
@@ -145,7 +150,7 @@ export async function sendWelcome(env, account, origin, now, fetchFn) {
   if (!sessionSecret(env)) return 'not sent: sign-in is not configured (SESSION_SECRET)';
   try {
     const token = await createLoginToken(env, account.id, WELCOME_LINK_MINUTES, now);
-    const mail = renderWelcomeEmail(`${origin}${LOGIN_PATH}#t=${token}`, `${origin}${LOGIN_PATH}`, account.tier, { days: sessionTtlDays(env), dashboard: dashboardUrl(env) });
+    const mail = renderWelcomeEmail(`${origin}${LOGIN_PATH}#t=${token}`, `${origin}${LOGIN_PATH}`, account.tier, { days: sessionTtlDays(env), dashboard: dashboardUrl(env), checkDays: checkDaysFor(env, account.tier) });
     await sendEmail(env, { to: account.email, subject: mail.subject, html: mail.html, text: mail.text }, fetchFn);
     return 'sent';
   } catch (e) {

@@ -15,8 +15,10 @@
 // Web search only (Phase 12A-2): every check, on every plan and every day, asks its engine with live web search
 // and keeps the answer's citations (Claude, ChatGPT, Perplexity and Gemini alike). An engine that cannot search is
 // stored skipped (no_search) without a call; a failed search is stored failed. Nothing is ever asked without search.
+// Starter accounts are checked on their check days only (CHECK_DAYS_STARTER, Phase 12A-3): on another day the
+// fan-out sends nothing for them. Growth, Pro and Enterprise are checked every day.
 // Nothing here logs a prompt, an answer or a key.
-import { RUN_STATUSES, canRun, limitsFor, enginesFor, capOf, costCapUsd, promptWithinLimit } from './plans.js';
+import { RUN_STATUSES, canRun, limitsFor, enginesFor, capOf, costCapUsd, promptWithinLimit, isCheckDay } from './plans.js';
 import { ENGINES, ENGINE_IDS, engineById, configured } from './engines/index.js';
 import { estimateCostMicros } from './engines/pricing.js';
 import { isMentionedAny, isRecognisedSearch, extractNames } from './findings.js';
@@ -90,7 +92,10 @@ const PLAN_SQL = `SELECT a.id AS account_id, a.tier, a.limits_json, b.id AS bran
 // are left out. DAILY_CHECK_CAP is per day: with a `day`, the checks already stored for that day come off the
 // allowance, so the cron plus a manual trigger cannot do the day's work twice over the cap. Without a `day`
 // (the digest) the whole cap is the allowance: the plan "at the current setup". One D1 call either way.
-export async function planDaily(env, day) {
+// `checkDay` (Phase 12A-3, defaults to `day`): the run date whose weekday decides which brands are checked. A brand
+// whose plan is not checked that day (Starter outside CHECK_DAYS_STARTER) plans nothing and takes none of the
+// allowance, as handleFanout sends nothing for it. Without a checkDay every brand is planned.
+export async function planDaily(env, day, { checkDay = day } = {}) {
   const db = env.DB;
   const cap = Math.floor(capOf(env.DAILY_CHECK_CAP));
   const plan = db.prepare(PLAN_SQL).bind(...RUN_STATUSES);
@@ -115,6 +120,7 @@ export async function planDaily(env, day) {
     const limits = limitsFor(r);
     const allowed = limits ? Math.max(0, Math.min(r.prompts, limits.prompts - seen)) : 0;
     seen += r.prompts;
+    if (checkDay && !isCheckDay(env, r.tier, checkDay)) continue;
     const checks = allowed * enginesFor(env, r).length;
     if (!checks) continue;
     if (full || planned + checks > allowance) {
@@ -135,7 +141,7 @@ export async function planDaily(env, day) {
 export async function enqueueDaily(env, now = Date.now(), day = dayOf(now), { retry = false } = {}) {
   const flag = retry ? { retry: true } : {};
   if (env.TRACKING_ENABLED !== 'true') return { enabled: false, day, brands: 0, leftOut: 0, checksPlanned: 0, ...flag };
-  const plan = await planDaily(env, retry ? undefined : day);
+  const plan = await planDaily(env, retry ? undefined : day, { checkDay: day });
   await sendAll(env.RUN_QUEUE, plan.included.map(b => ({ kind: 'fanout', brandId: b.brandId, day, after: 0, ...flag })));
   // Counts only. The digest works the left-out figure out again from the same query.
   console.log('daily_enqueued', day, plan.included.length, plan.leftOut.length, plan.planned);
@@ -166,6 +172,11 @@ export async function handleFanout(env, body) {
   }
   const rows = (await env.DB.prepare(FANOUT_SQL).bind(brandId, brandId, brandId, after, brandId, after).all()).results;
   if (!rows.length || !canRun(rows[0].status)) return { checks: 0, next: false };
+  // Starter is checked on its check days only (Phase 12A-3): on another day nothing is sent, so no row and no cost.
+  if (!isCheckDay(env, rows[0].tier, day)) {
+    console.log('fanout_not_check_day', brandId, day);
+    return { checks: 0, next: false };
+  }
   const limits = limitsFor(rows[0]);
   const engines = enginesFor(env, rows[0]);
   if (!limits || !engines.length) return { checks: 0, next: false };
@@ -459,7 +470,8 @@ export async function buildDigest(env, now = Date.now(), day = dayOf(now - DAY_M
   let leftOut = null;
   let planned = null;
   try {
-    const plan = await planDaily(env);
+    // The plan for the digested day's weekday (Phase 12A-3), so a Starter brand off its check days is not "missing".
+    const plan = await planDaily(env, undefined, { checkDay: day });
     leftOut = plan.leftOut.length;
     planned = plan.planned;
   } catch (e) {

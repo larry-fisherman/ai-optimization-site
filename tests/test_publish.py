@@ -265,9 +265,13 @@ class Guardrails(unittest.TestCase):
             self.assertEqual(env_vars['NAMES_MODEL'], 'claude-haiku-5-5')
             # Every check uses live web search (Phase 12A-2): no search-days schedule var of any kind remains.
             self.assertEqual([k for k in env_vars if k.startswith('SEARCH_DAYS')], [])
-            # Spend caps per account per month by plan (Phase 12A-2: Starter 10 questions with web search every day;
-            # about 1.3 times the estimated spend).
-            self.assertEqual([env_vars[k] for k in ('COST_CAP_USD_STARTER', 'COST_CAP_USD_GROWTH', 'COST_CAP_USD_PRO')], ['47', '105', '240'])
+            # Starter is checked on Mondays, Wednesdays and Fridays only (Phase 12A-3, O-Q12); no other tier has a
+            # check-days var (Growth, Pro and Enterprise are checked every day).
+            self.assertEqual(env_vars['CHECK_DAYS_STARTER'], '1,3,5')
+            self.assertEqual([k for k in env_vars if k.startswith('CHECK_DAYS')], ['CHECK_DAYS_STARTER'])
+            # Spend caps per account per month by plan (Phase 12A-3: Starter 15 questions with web search on three days
+            # a week; about 1.3 times the estimated spend).
+            self.assertEqual([env_vars[k] for k in ('COST_CAP_USD_STARTER', 'COST_CAP_USD_GROWTH', 'COST_CAP_USD_PRO')], ['30', '105', '240'])
         # The daily spend cap across all accounts: each environment its own.
         self.assertEqual(prod['DAILY_SPEND_CAP_USD'], '100')
         self.assertEqual(staging['DAILY_SPEND_CAP_USD'], '3')

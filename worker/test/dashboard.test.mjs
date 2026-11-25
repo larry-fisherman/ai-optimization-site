@@ -17,6 +17,7 @@ const ENV = {
   ENGINES_GROWTH: 'anthropic,openai,perplexity,gemini',
   ENGINES_PRO: 'anthropic,openai,perplexity,gemini',
   SESSION_SECRET: 'fake-session-secret', SESSION_TTL_DAYS: '30',
+  CHECK_DAYS_STARTER: '1,3,5',
 };
 const ENGINE_LIST = {
   starter: [
@@ -172,7 +173,9 @@ test('overview: the shape, engines in plan order, counts from daily_rollups, oth
     namesWindow: { from: FROM, to: TO, clipped: false },
     brand: ids.brandA,
     engines: ENGINE_LIST.starter,
-    limits: { promptsUsed: 3, promptsAllowed: 10, brandsUsed: 2, brandsAllowed: 1 },
+    // Phase 12A-3: Starter is checked on Mondays, Wednesdays and Fridays.
+    checkDays: [1, 3, 5],
+    limits: { promptsUsed: 3, promptsAllowed: 15, brandsUsed: 2, brandsAllowed: 1 },
     brands: [
       { id: ids.brandA, name: 'Sample Ledger Co', domain: 'sampleledgerco.example', competitors: ['Example Books'], prompts: [
         { id: ids.p1, kind: 'category', text: 'Which bookkeepers would you recommend in Anytown?', checked: true },
@@ -243,6 +246,7 @@ test('overview: an account not set up yet, with no brands: setup false, empty li
   assert.equal(body.brand, null);
   assert.deepEqual(body.engines, ENGINE_LIST.growth);
   assert.deepEqual(body.limits, { promptsUsed: 0, promptsAllowed: 20, brandsUsed: 0, brandsAllowed: 3 });
+  assert.equal(body.checkDays, null, 'Growth is checked every day (Phase 12A-3)');
   assert.deepEqual([body.brands, body.daily, body.totals, body.otherNames, body.lastCheckAt, body.costCapped], [[], [], [], [], null, false]);
 });
 

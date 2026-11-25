@@ -311,6 +311,87 @@ test('fan-out: a Starter brand sends no perplexity messages; engines follow the 
   assert.equal(env.RUN_QUEUE.sends, 0);
 });
 
+test('fan-out: Starter is fanned out on its check days only (Mon/Wed/Fri); Growth every day (Phase 12A-3)', async () => {
+  const env = makeEnv({ CHECK_DAYS_STARTER: '1,3,5' });
+  await setup(env, { email: 's@brand.test', tier: 'starter', brands: [brand('starter.example', 15)] });
+  await setup(env, { email: 'g@brand.test', tier: 'growth', brands: [brand('growth.example', 20)] });
+  const logs = [];
+  const log = console.log;
+  console.log = (...a) => logs.push(a);
+  let tuesday;
+  try {
+    tuesday = await handleFanout(env, { kind: 'fanout', brandId: 1, day: '2026-11-17', after: 0 });
+  } finally { console.log = log; }
+  // Tuesday: no message, so no check row and no cost; the run log notes it.
+  assert.deepEqual(tuesday, { checks: 0, next: false });
+  assert.equal(env.RUN_QUEUE.sent.length, 0);
+  assert.deepEqual(logs, [['fanout_not_check_day', 1, '2026-11-17']]);
+  // Monday and Wednesday: all 15 questions on the plan's 3 engines.
+  for (const day of ['2026-11-16', '2026-11-18']) {
+    assert.deepEqual(await handleFanout(env, { kind: 'fanout', brandId: 1, day, after: 0 }), { checks: 45, next: false }, day);
+    assert.equal(env.RUN_QUEUE.sent.splice(0).length, 45, day);
+  }
+  // Growth on a Tuesday is fanned out: 20 questions on 4 engines.
+  assert.deepEqual(await handleFanout(env, { kind: 'fanout', brandId: 2, day: '2026-11-17', after: 0 }), { checks: 80, next: false });
+  assert.equal(env.RUN_QUEUE.sent.splice(0).length, 80);
+  assert.equal(env.DB.sqlite.prepare('SELECT COUNT(*) AS n FROM checks').get().n, 0);
+});
+
+test('planDaily (Phase 12A-3): on a Tuesday a Starter brand plans nothing and takes no cap, so the Growth brand behind it is planned in full', async () => {
+  // A cap of 100: Starter 15 x 3 = 45 and Growth 20 x 4 = 80 do not both fit, so on a check day Growth is left out.
+  const env = makeEnv({ CHECK_DAYS_STARTER: '1,3,5', DAILY_CHECK_CAP: '100' });
+  await setup(env, { email: 's@brand.test', tier: 'starter', brands: [brand('starter.example', 15)] }, NOW - 2000);
+  await setup(env, { email: 'g@brand.test', tier: 'growth', brands: [brand('growth.example', 20)] }, NOW - 1000);
+  const monday = await planDaily(env, '2026-11-16');
+  assert.deepEqual([monday.included, monday.leftOut, monday.planned], [[{ brandId: 1, checks: 45 }], [2], 45]);
+  const tuesday = await planDaily(env, '2026-11-17');
+  assert.deepEqual([tuesday.included, tuesday.leftOut, tuesday.planned], [[{ brandId: 2, checks: 80 }], [], 80]);
+  // The cron on a Tuesday sends no fan-out for the Starter brand, and counts only the checks that will run.
+  const out = await enqueueDaily(env, Date.UTC(2026, 10, 17, 6, 0, 0));
+  assert.deepEqual(out, { enabled: true, day: '2026-11-17', brands: 1, leftOut: 0, checksPlanned: 80 });
+  assert.deepEqual(env.RUN_QUEUE.sent, [{ kind: 'fanout', brandId: 2, day: '2026-11-17', after: 0 }]);
+  // The digest's plan for a Tuesday (no day, so the whole cap) counts the same.
+  assert.equal((await planDaily(env, undefined, { checkDay: '2026-11-17' })).planned, 80);
+});
+
+test('check days (Phase 12A-3): the digest on a Tuesday, a --retry run on a Tuesday and an owner trigger across a check-day boundary', async () => {
+  const env = makeEnv({ CHECK_DAYS_STARTER: '1,3,5', DAILY_CHECK_CAP: '200' });
+  await setup(env, { email: 's@brand.test', tier: 'starter', brands: [brand('starter.example', 15)] }, NOW - 2000); // 45 checks
+  await setup(env, { email: 'g@brand.test', tier: 'growth', brands: [brand('growth.example', 20)] }, NOW - 1000); // 80 checks
+  // Tuesday 17 November: the Growth brand's 80 checks are stored; the Starter brand has none and is not missing.
+  for (let p = 16; p <= 35; p++) {
+    for (const engine of ['anthropic', 'openai', 'perplexity', 'gemini']) {
+      await env.DB.prepare("INSERT INTO checks (account_id, brand_id, prompt_id, engine, run_date, status, mode, created_at) VALUES (2, 2, ?, ?, '2026-11-17', 'ok', 'search', 0)").bind(p, engine).run();
+    }
+  }
+  const tuesday = (await buildDigest(env, Date.UTC(2026, 10, 18, 3, 0, 0), '2026-11-17')).lines;
+  assert.ok(tuesday.includes('Stored versus planned at the current setup: 80 of 80'), tuesday.join('\n'));
+  // On Monday the same setup plans the Starter brand's 45 too.
+  const monday = (await buildDigest(env, Date.UTC(2026, 10, 17, 3, 0, 0), '2026-11-16')).lines;
+  assert.ok(monday.includes('Stored versus planned at the current setup: 0 of 125 (125 missing)'), monday.join('\n'));
+
+  // A --retry run on a Tuesday plans and sends only the Growth brand.
+  const retry = await enqueueDaily(env, Date.UTC(2026, 10, 17, 9, 0, 0), '2026-11-17', { retry: true });
+  assert.deepEqual(retry, { enabled: true, day: '2026-11-17', brands: 1, leftOut: 0, checksPlanned: 80, retry: true });
+  assert.deepEqual(env.RUN_QUEUE.sent.splice(0), [{ kind: 'fanout', brandId: 2, day: '2026-11-17', after: 0, retry: true }]);
+
+  // The owner's trigger on Tuesday 17 November for yesterday (Monday, a check day) plans both brands; for today
+  // (Tuesday) only Growth. On Wednesday 18 November for yesterday (Tuesday) only Growth again.
+  const trigger = async (now, day) => (await handleAdminTrigger(triggerReq({ job: 'daily', ...(day ? { day } : {}) }), env, {}, { now })).json();
+  const tue = Date.UTC(2026, 10, 17, 9, 0, 0);
+  assert.deepEqual(await trigger(tue, '2026-11-16'), { ok: true, job: 'daily', enabled: true, day: '2026-11-16', brands: 2, leftOut: 0, checksPlanned: 125 });
+  assert.deepEqual(env.RUN_QUEUE.sent.splice(0).map(m => m.brandId), [1, 2]);
+  const today = await trigger(tue);
+  assert.deepEqual([today.day, today.brands, today.checksPlanned], ['2026-11-17', 1, 80], 'Growth only (120 of the cap left after the 80 stored)');
+  assert.deepEqual(env.RUN_QUEUE.sent.splice(0).map(m => m.brandId), [2]);
+  const wed = Date.UTC(2026, 10, 18, 9, 0, 0);
+  const back = await trigger(wed, '2026-11-17');
+  assert.deepEqual([back.day, back.brands], ['2026-11-17', 1]);
+  assert.deepEqual(env.RUN_QUEUE.sent.splice(0).map(m => m.brandId), [2]);
+  const fanned = await handleFanout(env, { kind: 'fanout', brandId: 1, day: '2026-11-17', after: 0 });
+  assert.deepEqual(fanned, { checks: 0, next: false }, 'a stray Starter fan-out for a Tuesday sends nothing');
+});
+
 test('fan-out: prompts beyond the account-wide limit are not sent, counted across brands', async () => {
   const env = makeEnv();
   // Set up with a limit of 60 in total (Growth allows 20). A lowered limit (as after a downgrade) leaves the later prompts out.
@@ -1090,7 +1171,7 @@ test('check: costCapUsd in the account limits overrides the tier cap', async () 
   // Lowered below the spend: skipped.
   const lowered = await setup(env, { ...SEED, limits: { costCapUsd: 16 } });
   assert.deepEqual(lowered.account.limitsOverride, { costCapUsd: 16 });
-  assert.deepEqual(lowered.account.limits, { prompts: 10, engines: 3, brands: 1, competitors: 10 });
+  assert.deepEqual(lowered.account.limits, { prompts: 15, engines: 3, brands: 1, competitors: 10 });
   const second = { ...CHECK, promptId: 2 };
   assert.equal(await handleCheck(env, second, fakeMessage(second), never), 'skipped');
   // Setup refuses a cap that is not a number of at least 0.

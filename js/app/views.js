@@ -40,7 +40,7 @@ import { mountAccountMenu } from './account.js';
 import { initShell } from './shell.js';
 import { initSetup } from './setup.js';
 import { PAUSED_TEXT } from './setup-data.js';
-import { chartKindRows, chartKindTotals, chartPoints, formatDay, historyChart, joinList } from './chart.js';
+import { chartKindRows, chartKindTotals, chartPoints, formatDay, historyChart, joinList, cleanCheckDays, checkDaysWords, checkDayOr } from './chart.js';
 
 export { formatDay };
 export const PLANS = Object.freeze({ starter: 'Starter', growth: 'Growth', pro: 'Pro', enterprise: 'Enterprise' });
@@ -50,6 +50,41 @@ export const OPTION_MAX = 60;
 // Web search only (Phase 12A-2): every check asks with live web search, so the page shows one kind of result, with
 // no view toggle and no "From built-in knowledge" label. The one line saying how checks run (wording item 12A2-01):
 export const SCHEDULE_LINE = 'Every check asks each assistant with live web search, every day.';
+// Phase 12A-3: a plan checked on some weekdays only (Starter; the overview's checkDays, UTC weekdays) is worded with
+// those days (wording items 12A3-01 and 12A3-05 to 12A3-09). checkDays null (every day) keeps each approved line.
+export const scheduleLine = checkDays => {
+  const days = cleanCheckDays(checkDays);
+  return days ? `Every check asks each assistant with live web search, on ${checkDaysWords(days)}.` : SCHEDULE_LINE;
+};
+export const questionsTitle = checkDays => {
+  const days = cleanCheckDays(checkDays);
+  return days ? `The questions we check on ${checkDaysWords(days)}` : 'The questions we check every day';
+};
+export const checkedLabel = checkDays => {
+  const days = cleanCheckDays(checkDays);
+  return days ? `Questions checked on ${checkDaysWords(days)}` : 'Questions checked every day';
+};
+// Help's "how checks work" paragraph opens with "Every day, " (dashboard.html); a plan with check days names them.
+export const howChecksText = (text, checkDays) => {
+  const days = cleanCheckDays(checkDays);
+  return days && text.startsWith('Every day, ') ? `On ${checkDaysWords(days)}, ${text.slice('Every day, '.length)}` : text;
+};
+export const firstResultsLine = checkDays => {
+  const days = cleanCheckDays(checkDays);
+  return days ? `Your first results will appear after the next check, at 06:00 UTC on the next ${checkDayOr(days)}.` : FIRST_RESULTS;
+};
+export const emptyPeriodLine = checkDays => {
+  const days = cleanCheckDays(checkDays);
+  return days
+    ? `No checks in this period yet. Results appear after the first checks have run (on ${checkDaysWords(days)}); try a longer period if you expected some.`
+    : EMPTY_PERIOD;
+};
+// The read-only banner (dashboard.html) opens with "Daily checks are paused"; a plan with check days says "Checks are
+// paused" (wording item 12A3-18), the rest unchanged.
+export const readOnlyBannerText = (text, checkDays) => (cleanCheckDays(checkDays) && text.startsWith('Daily checks are paused')
+  ? `Checks are paused${text.slice('Daily checks are paused'.length)}` : text);
+// The chart table's cell for a day that is not one of the plan's check days (wording item 12A3-02).
+export const NOT_A_CHECK_DAY = 'Not a check day';
 // The day the Recognised rule changed (Phase 12A-2, 2026-11-24): from then an answer about the brand counts only when
 // one of the sources it cited is the brand's website. OWNER: set this to the day the change reached production.
 export const RECOGNISED_RULE_FROM = '2026-11-24';
@@ -71,6 +106,7 @@ const GRID_FAILED = 'Sorry, the results table didn’t load. Refresh the page to
 const DRILL_FAILED = 'Sorry, the answers didn’t load. Try again, or refresh the page.';
 const SETUP_TITLE = 'Set up your dashboard';
 const FIRST_RESULTS = 'Your first results will appear after the next daily check.';
+const EMPTY_PERIOD = 'No checks in this period yet. Results appear after the first daily checks have run; try a longer period if you expected some.';
 
 // ---------- pure helpers ----------
 
@@ -539,6 +575,10 @@ export function initDashboard(root) {
   let drillOpener = null;
   let drillByUser = false;
   let shown = null; // the overview answer on screen, with its outcome and dates: { data, outcome, from, to }
+  // Help's "how checks work" paragraph as the page wrote it (every day), worded again per plan (howChecksText).
+  const HOW_CHECKS = $('[data-app-how-checks]').textContent;
+  // The read-only banner as the page wrote it, worded again per plan (readOnlyBannerText).
+  const READ_ONLY_BANNER = $('[data-app-readonly]').textContent;
   let grid = { key: null, data: null, loading: false }; // the prompts answer for the brand and dates on screen
   let reportsAsked = false;
   let me = null; // GET /api/auth/me's answer
@@ -571,6 +611,8 @@ export function initDashboard(root) {
   // The guided setup, the question editor and "Get help from Legible" (Phase 11A-2).
   const setupCtl = initSetup(root, {
     isOwnerView: () => ownerView,
+    // The plan's check days (Phase 12A-3), from the overview on screen: null (every day) until it has loaded.
+    checkDays: () => (shown && shown.data ? cleanCheckDays(shown.data.checkDays) : null),
     announce: text => { status.textContent = text; },
     // The first setup is saved: the dashboard opens on Overview, waiting for the first daily check.
     onSetupDone: () => {
@@ -579,7 +621,7 @@ export function initDashboard(root) {
       writeState(state);
       load().then(() => {
         title.focus();
-        status.textContent = 'Your setup is saved. ' + FIRST_RESULTS;
+        status.textContent = 'Your setup is saved. ' + firstResultsLine(shown && shown.data.checkDays);
       });
     },
     // A save in the editor: the overview's lists (brands, questions, competitors) are read again.
@@ -805,6 +847,10 @@ export function initDashboard(root) {
     if (!pageGate.isCurrent(ticket)) return;
     const data = res.data;
     shown = { data, outcome, from, to };
+    // The words that say when checks run (Phase 12A-3): the plan's check days, or the every-day text as written.
+    $('[data-app-prompts-title]').textContent = questionsTitle(data.checkDays);
+    $('[data-app-how-checks]').textContent = howChecksText(HOW_CHECKS, data.checkDays);
+    $('[data-app-readonly]').textContent = readOnlyBannerText(READ_ONLY_BANNER, data.checkDays);
     try {
       error.hidden = true;
       dash.hidden = false;
@@ -892,7 +938,6 @@ export function initDashboard(root) {
 
   const readOnlyNote = data => (data.readOnly ? 'Checks are paused while your subscription is not active: these are the results collected before.' : '');
   const isEmpty = data => !data.daily.length && data.totals.every(t => !t.categoryChecks && !t.brandChecks && !t.failed && !t.skipped);
-  const EMPTY_PERIOD = 'No checks in this period yet. Results appear after the first daily checks have run; try a longer period if you expected some.';
 
   // A figure card: a title, the value with its "of M" beside it, a supporting line and, when some checks were not
   // counted, a line saying so. Counts only.
@@ -914,14 +959,14 @@ export function initDashboard(root) {
   function renderOverview(data) {
     const sec = parts.overview;
     if (isEmpty(data)) {
-      section(sec, data.lastCheckAt ? EMPTY_PERIOD : FIRST_RESULTS, false, 'empty');
+      section(sec, data.lastCheckAt ? emptyPeriodLine(data.checkDays) : firstResultsLine(data.checkDays), false, 'empty');
       return;
     }
     section(sec, readOnlyNote(data), true);
     const totals = inPlanOrder(data.totals, data.engines);
     $('[data-app-kpis]').replaceChildren(...kpiCards(totals, data.window).map(k => figureCard(k)));
 
-    $('[data-app-search-days]').textContent = SCHEDULE_LINE;
+    $('[data-app-search-days]').textContent = scheduleLine(data.checkDays);
     $('[data-app-cards]').replaceChildren(...data.engines.map(engine => {
       const card = make('article', 'dash__card');
       card.appendChild(make('h3', 'dash__card-title', engineLabel(engine)));
@@ -996,7 +1041,7 @@ export function initDashboard(root) {
   function renderSources(data) {
     const sec = parts.sources;
     if (isEmpty(data)) {
-      section(sec, EMPTY_PERIOD, false, 'empty');
+      section(sec, emptyPeriodLine(data.checkDays), false, 'empty');
       return;
     }
     section(sec, readOnlyNote(data), true);
@@ -1092,19 +1137,21 @@ export function initDashboard(root) {
   }
 
   function drawChart(data, ids) {
-    const points = chartPoints(data.daily, data.window, ids);
-    const kindRows = chartKindRows(data.daily, data.window, ids);
+    // Phase 12A-3: a plan checked on some weekdays only leaves its other days off the chart, and the table says
+    // "Not a check day" for them, so they never read as missed checks.
+    const points = chartPoints(data.daily, data.window, ids, data.checkDays);
+    const kindRows = chartKindRows(data.daily, data.window, ids, data.checkDays);
     const shownEngines = data.engines.filter(e => !ids.length || ids.includes(e.id)).map(e => engineLabel(e));
-    $('[data-app-chart]').replaceChildren(historyChart(points, shownEngines, chartKindTotals(kindRows)));
+    $('[data-app-chart]').replaceChildren(historyChart(points, shownEngines, chartKindTotals(kindRows), data.checkDays, data.window));
     // The table: one row per day; a day with no checks (a day before the switch with only checks without web search
-    // included) says so.
+    // included) says so, and so does a day that is not a check day.
     $('[data-app-chart-rows]').replaceChildren(...kindRows.map(r => {
       const tr = make('tr');
       const th = make('th', '', formatDay(r.day));
       th.scope = 'row';
       tr.appendChild(th);
-      if (!r.kind) {
-        const td = make('td', '', 'No checks');
+      if (r.kind !== 'search') {
+        const td = make('td', '', r.kind === 'off' ? NOT_A_CHECK_DAY : 'No checks');
         td.colSpan = 3;
         tr.appendChild(td);
         return tr;
@@ -1446,7 +1493,7 @@ export function initDashboard(root) {
         return list;
       };
       if (groups.checked.length || !groups.paused.length) {
-        box.appendChild(make('p', 'dash__brand-label', groups.checked.length ? 'Questions checked every day' : 'No questions for this brand yet.'));
+        box.appendChild(make('p', 'dash__brand-label', groups.checked.length ? checkedLabel(data.checkDays) : 'No questions for this brand yet.'));
         if (groups.checked.length) box.appendChild(questionList(groups.checked));
       }
       if (groups.paused.length) {

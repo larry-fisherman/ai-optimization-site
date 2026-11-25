@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createD1, migrationFiles } from './_d1.mjs';
 import {
   PLAN_LIMITS, limitsFor, enginesFor, canRun, canRead, countPrompts, overLimit, parseLimits, costCapUsd,
+  checkDaysFor, isCheckDay,
 } from '../lib/plans.js';
 import { requireAdmin, handleAdminAccounts, handleAdminAccount, setupAccount } from '../lib/admin.js';
 import { countD1 } from './_queue.mjs';
@@ -85,7 +86,7 @@ test('the D1 fake: first, all, run and a batch that rolls back as one', async ()
 // --- Plan limits (worker/lib/plans.js) ---
 
 test('plan limits and engines per tier, in the var order', () => {
-  assert.deepEqual(PLAN_LIMITS.starter, { prompts: 10, engines: 3, brands: 1, competitors: 10 });
+  assert.deepEqual(PLAN_LIMITS.starter, { prompts: 15, engines: 3, brands: 1, competitors: 10 });
   assert.deepEqual(PLAN_LIMITS.growth, { prompts: 20, engines: 4, brands: 3, competitors: 10 });
   assert.deepEqual(PLAN_LIMITS.pro, { prompts: 45, engines: 4, brands: 10, competitors: 10 });
   assert.deepEqual(enginesFor(ENGINE_VARS, { tier: 'starter' }), ['anthropic', 'openai', 'gemini']);
@@ -107,6 +108,36 @@ test('plan limits and engines per tier, in the var order', () => {
   for (const json of ['{"prompts":1000,"brands":25,"competitors":10}', '{"prompts":1000,"engines":2,"brands":25,"competitors":10}']) {
     assert.deepEqual(enginesFor(ENGINE_VARS, { tier: 'enterprise', limits_json: json }), ['anthropic', 'openai', 'perplexity', 'gemini'], json);
   }
+});
+
+test('checkDaysFor (Phase 12A-3): Starter reads CHECK_DAYS_STARTER strictly; empty or invalid means every day, logged once by name only', () => {
+  const errors = [];
+  const original = console.error;
+  console.error = (...a) => errors.push(a);
+  try {
+    assert.deepEqual(checkDaysFor({ CHECK_DAYS_STARTER: '1,3,5' }, 'starter'), [1, 3, 5]);
+    assert.deepEqual(checkDaysFor({ CHECK_DAYS_STARTER: ' 5 , 1 ,3,1' }, 'starter'), [1, 3, 5]);
+    assert.deepEqual(checkDaysFor({ CHECK_DAYS_STARTER: '0' }, 'starter'), [0]);
+    // Growth, Pro, Enterprise and unknown tiers have no var: every day, nothing logged.
+    for (const tier of ['growth', 'pro', 'enterprise', 'platinum', undefined]) assert.equal(checkDaysFor({ CHECK_DAYS_STARTER: '1,3,5' }, tier), null, String(tier));
+    // All seven days is every day, and is not a misconfiguration.
+    assert.equal(checkDaysFor({ CHECK_DAYS_STARTER: '0,1,2,3,4,5,6' }, 'starter'), null);
+    assert.deepEqual(errors, []);
+    const bad = ['1,,3', '1,3,5,', '7', 'mon', ' ', '', '1;3', '-1', '1.0'];
+    for (const value of bad) {
+      for (let i = 0; i < 3; i++) assert.equal(checkDaysFor({ CHECK_DAYS_STARTER: value }, 'starter'), null, JSON.stringify(value));
+      assert.equal(isCheckDay({ CHECK_DAYS_STARTER: value }, 'starter', '2026-11-17'), true, 'a Tuesday is a check day when the var is broken');
+    }
+    assert.equal(checkDaysFor({}, 'starter'), null, 'unset');
+    // One log per setting, however often it is read, naming the var and never its value.
+    assert.equal(errors.length, bad.length + 1);
+    for (const e of errors) assert.deepEqual(e, ['check_days_every_day', 'CHECK_DAYS_STARTER']);
+  } finally {
+    console.error = original;
+  }
+  assert.equal(isCheckDay({ CHECK_DAYS_STARTER: '1,3,5' }, 'starter', '2026-11-17'), false);
+  assert.equal(isCheckDay({ CHECK_DAYS_STARTER: '1,3,5' }, 'starter', '2026-11-18'), true);
+  assert.equal(isCheckDay({ CHECK_DAYS_STARTER: '1,3,5' }, 'growth', '2026-11-17'), true);
 });
 
 test('limitsFor honours limits_json and ignores a broken one', () => {
@@ -326,7 +357,7 @@ test('admin: setup creates the account through the router without an Origin head
   assert.equal(out.account.tier, 'starter');
   assert.equal(out.account.status, 'active');
   assert.equal(out.account.customerId, null);
-  assert.deepEqual(out.account.limits, { prompts: 10, engines: 3, brands: 1, competitors: 10 });
+  assert.deepEqual(out.account.limits, { prompts: 15, engines: 3, brands: 1, competitors: 10 });
   assert.equal(out.account.limitsOverride, null);
   assert.deepEqual(out.account.engines, ['anthropic', 'openai', 'gemini']);
   assert.equal(out.account.promptsUsed, 5);
@@ -420,7 +451,7 @@ test('admin: a setup over the plan limit is refused with the limit named and not
   tooMany.brands[0].prompts = prompts(16, 'a');
   let res = await setup(env, tooMany);
   assert.equal(res.status, 400);
-  assert.deepEqual(await res.json(), { ok: false, error: 'over_limit', limit: 'prompts', allowed: 10, got: 16, tier: 'starter' });
+  assert.deepEqual(await res.json(), { ok: false, error: 'over_limit', limit: 'prompts', allowed: 15, got: 16, tier: 'starter' });
 
   const twoBrands = seed();
   twoBrands.brands.push({ name: 'Second Brand', domain: 'second.example' });
@@ -714,7 +745,7 @@ test('admin: tier is needed only to create, and a Stripe-linked tier changes onl
   assert.equal((await setup(env, { ...many, email: 'paid@brand.test' })).status, 200);
   await setup(env, { ...seed(), email: 'small@brand.test' });
   assert.deepEqual(await (await setup(env, { ...many, email: 'small@brand.test' })).json(),
-    { ok: false, error: 'over_limit', limit: 'prompts', allowed: 10, got: 16, tier: 'starter' });
+    { ok: false, error: 'over_limit', limit: 'prompts', allowed: 15, got: 16, tier: 'starter' });
 });
 
 test('admin: inactive_since is set when the status stops being runnable, kept, and cleared when it runs again', async () => {

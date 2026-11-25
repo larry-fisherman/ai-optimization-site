@@ -35,7 +35,7 @@ const env = {
   ADMIN_API_TOKEN: 'fake-admin-token',
   TRACKING_ENABLED: 'true',
   DAILY_CHECK_CAP: '60',
-  COST_CAP_USD_STARTER: '47', COST_CAP_USD_GROWTH: '105', COST_CAP_USD_PRO: '240',
+  COST_CAP_USD_STARTER: '30', COST_CAP_USD_GROWTH: '105', COST_CAP_USD_PRO: '240',
   DAILY_SPEND_CAP_USD: '3',
   RAW_RETENTION_DAYS: '90', ROLLUP_RETENTION_DAYS: '730', CANCELLED_RETENTION_DAYS: '30',
   OWNER_NOTIFY_EMAIL: 'owner@legible.test', RESEND_API_KEY: 'fake-resend-key',
@@ -267,7 +267,7 @@ test('day 4: a zero cost cap writes skipped rows with cost_cap and asks no engin
   env.COST_CAP_USD_STARTER = '0';
   await daily('2026-11-19');
   const run = await drain(worker, env, env.RUN_QUEUE);
-  env.COST_CAP_USD_STARTER = '47';
+  env.COST_CAP_USD_STARTER = '30';
   assert.equal(run.deliveries, 16);
   assert.equal(net.calls.length, callsBefore);
   assert.deepEqual(await all("SELECT status, error, COUNT(*) AS n FROM checks WHERE run_date = '2026-11-19' GROUP BY status, error"), [{ status: 'skipped', error: 'cost_cap', n: 15 }]);
@@ -970,7 +970,7 @@ test('owner area: sign in from the emailed link, the accounts list, an account, 
     res = await visit('/api/owner/accounts', { cookie: owner });
     const list = await res.json();
     const seed = list.accounts.find(a => a.email === SEED.email);
-    assert.deepEqual([seed.id, seed.tier, seed.status, seed.setup, seed.promptsUsed, seed.promptsAllowed], [1, 'starter', 'active', true, 5, 10]);
+    assert.deepEqual([seed.id, seed.tier, seed.status, seed.setup, seed.promptsUsed, seed.promptsAllowed], [1, 'starter', 'active', true, 5, 15]);
     assert.deepEqual(seed.latestReport, { month: '2027-01', status: 'sent' });
     assert.equal(seed.lastCheckAt, new Date(await n("SELECT MAX(created_at) AS n FROM checks WHERE account_id = 1 AND run_date = '2027-02-09'")).toISOString(), 'the last check, on 9 February');
     assert.equal(typeof seed.spendUsd, 'number');
@@ -1062,7 +1062,7 @@ test('self-serve: a new customer sets up alone with suggestions, the run checks 
 
     // 2. The setup reads as not set up.
     let setup = await read('/api/dashboard/setup', cookie);
-    assert.deepEqual([setup.status, setup.body.setup, setup.body.version, setup.body.brands, setup.body.limits.prompts], [200, false, null, [], 10]);
+    assert.deepEqual([setup.status, setup.body.setup, setup.body.version, setup.body.brands, setup.body.limits.prompts], [200, false, null, [], 15]);
 
     // 3. Suggestions: the templates and the stubbed model's two; its cost is in usage_daily under anthropic.
     const details = { name: 'Selfserve Books', domain: 'selfservebooks.example', category: 'bookkeeper', location: 'Anytown' };

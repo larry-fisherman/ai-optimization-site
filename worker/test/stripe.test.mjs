@@ -292,6 +292,24 @@ test('the welcome email escapes its values', () => {
   assert.ok(mail.text.startsWith('Welcome to Legible\n\nThank you for subscribing to the Legible Pro plan.'));
   assert.ok(mail.text.includes('you’ll stay signed in for 7 days'), 'the session length follows SESSION_TTL_DAYS');
   assert.ok(mail.html.includes('href="https://site.test/dashboard"'));
+  assert.ok(mail.text.includes('Your daily checks start at the next daily run (06:00 UTC) after you finish.'));
+  // Phase 12A-3: a plan checked on some days only (Starter) says when its checks start (wording item 12A3-17).
+  const starter = renderWelcomeEmail('https://site.test/login#t=x', 'https://site.test/login', 'starter', { checkDays: [1, 3, 5] });
+  assert.ok(starter.text.includes('Your checks start at the next run on a Monday, Wednesday or Friday (06:00 UTC) after you finish.'));
+  assert.ok(!/daily/.test(starter.text));
+});
+
+test('a Starter checkout through the webhook sends the welcome naming its check days (Phase 12A-3, 12A3-17); Growth keeps the daily wording', async () => {
+  const w = stripeWorld({ CHECK_DAYS_STARTER: '1,3,5' });
+  assert.equal((await w.send('checkout.session.completed', checkout('cus_S', 'starter@legible.test', 'starter'))).status, 200);
+  const [welcome] = customer(w.net, 'starter@legible.test');
+  assert.ok(welcome.text.includes('Thank you for subscribing to the Legible Starter plan.'));
+  assert.ok(welcome.text.includes('Your checks start at the next run on a Monday, Wednesday or Friday (06:00 UTC) after you finish.'));
+  assert.ok(welcome.html.includes('Your checks start at the next run on a Monday, Wednesday or Friday (06:00 UTC) after you finish.'));
+  assert.ok(!/daily/i.test(welcome.text.split('\n').filter(l => l.startsWith('When you open your dashboard')).join('')));
+  await w.send('checkout.session.completed', checkout('cus_G', 'growth@legible.test', 'growth'));
+  const [growth] = customer(w.net, 'growth@legible.test');
+  assert.ok(growth.text.includes('Your daily checks start at the next daily run (06:00 UTC) after you finish.'));
 });
 
 test('a replay sends nothing and creates nothing; no email in the event: no account and no welcome, the owner is told', async () => {

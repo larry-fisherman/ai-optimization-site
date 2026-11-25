@@ -21,7 +21,7 @@ import {
   customerModel, copyModel, sameModel, emptyBrand, emptyCompetitor, promptCount, domainOf, brandNameOf,
   setupRequest, chosenPrompts, wizardStepProblems, editorProblems, mergeSuggestions, keepChoices,
   questionsUsedText, lastChangedText, changeRequestText, saveErrorText,
-  helpRequest, helpProblem, helpCountText, helpErrorText, PAUSED_TEXT,
+  helpRequest, helpProblem, helpCountText, helpErrorText, PAUSED_TEXT, setupScheduleText,
 } from './setup-data.js';
 
 const STEP_TITLES = Object.freeze(['Your business', 'Questions to check', 'Competitors (optional)', 'Check and start']);
@@ -111,6 +111,8 @@ export function initSetup(root, hooks) {
   }
 
   const suggest = body => api('/api/dashboard/suggest', { method: 'POST', body });
+  // When checks run, in the setup's words (Phase 12A-3): the plan's check days come from the overview on screen.
+  const schedule = () => setupScheduleText(hooks.checkDays ? hooks.checkDays() : null);
 
   // ---------------------------------------------------------------- the guided setup
 
@@ -170,9 +172,12 @@ export function initSetup(root, hooks) {
       }
       wz.state.textContent = '';
     }
+    const words = schedule();
     wz.lede.textContent = mode === 'add'
       ? 'Add another brand to check. Its questions count towards your plan’s questions across all your brands.'
-      : 'Tell us about your business and choose the questions to put to the AI assistants every day. It takes a few minutes.';
+      : words.lede;
+    $('[data-wizard-questions-text]').textContent = words.questions;
+    $('[data-wizard-start-note]').textContent = words.start;
     wz.cancel.hidden = mode !== 'add';
     $('[data-wizard-competitor-max]').textContent = String(data.limits.competitors || 10);
     goTo(1, false);
@@ -285,7 +290,7 @@ export function initSetup(root, hooks) {
       box.type = 'checkbox';
       box.id = uid('c');
       box.checked = choice.selected;
-      const tickLabel = make('label', 'visually-hidden', `Check this question every day (${CUSTOMER_KIND_LABELS[choice.kind].toLowerCase()}, question ${n})`);
+      const tickLabel = make('label', 'visually-hidden', schedule().tick(CUSTOMER_KIND_LABELS[choice.kind].toLowerCase(), n));
       tickLabel.htmlFor = box.id;
       const body = make('div', 'choice__body');
       const text = make('textarea', 'field__input field__input--text choice__text');
@@ -481,7 +486,7 @@ export function initSetup(root, hooks) {
       if (mode === 'add') {
         editor.saved = null;
         await showEditor();
-        editor.saveState.textContent = 'Brand added. Its questions are checked from the next daily check.';
+        editor.saveState.textContent = schedule().brandAdded;
         hooks.onSaved();
       } else {
         hooks.onSetupDone();
@@ -537,6 +542,7 @@ export function initSetup(root, hooks) {
   // person leaves the section and comes back.
   async function showEditor() {
     editor.box.hidden = false;
+    $('.editor__rule').textContent = schedule().rule;
     if (!editor.saved || !data) {
       editor.box.classList.add('is-loading');
       editor.state.classList.remove('dash__state--error');
@@ -879,7 +885,7 @@ export function initSetup(root, hooks) {
       data = null;
       editor.saveState.textContent = '';
       await showEditor();
-      editor.saveState.textContent = 'Saved. Your changes apply from the next daily check.';
+      editor.saveState.textContent = schedule().saved;
       hooks.onSaved();
       return;
     }

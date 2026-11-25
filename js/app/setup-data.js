@@ -8,6 +8,7 @@
 // worker/test/setup-data.test.mjs and owner-app.test.mjs can run them. This file is in the `no_api` list of
 // tests/test_site.py. The checks mirror worker/lib/validate.js, plans.js and self-serve.js for quick feedback only:
 // the Worker checks everything again, and its answer is the one that counts.
+import { cleanCheckDays, checkDaysWords, checkDayOr } from './chart.js';
 
 export const PROMPT_KINDS = Object.freeze(['category', 'brand']);
 export const MAX_NAME = 80;
@@ -43,6 +44,35 @@ export function setupModel(data) {
 
 // A question beyond the plan's question limit (Phase 12A): kept, but not checked until the account is within it.
 export const PAUSED_TEXT = 'Paused: over your plan’s limit';
+
+// The setup's words for when checks run (Phase 12A-3). `checkDays` is the overview's: null (every day: Growth, Pro
+// and Enterprise) gives the approved every-day wording unchanged; a list of UTC weekdays (Starter, [1, 3, 5]) gives
+// wording items 12A3-10 to 12A3-16, which name those days.
+export function setupScheduleText(checkDays) {
+  const days = cleanCheckDays(checkDays);
+  if (!days) {
+    return {
+      lede: 'Tell us about your business and choose the questions to put to the AI assistants every day. It takes a few minutes.',
+      questions: 'Choose the questions to put to the AI assistants every day. Edit any of them, or add your own. Questions about your field show whether the assistants name you; questions about your business show whether they recognise you.',
+      tick: (kind, n) => `Check this question every day (${kind}, question ${n})`,
+      start: 'Your first checks run at the next daily run (06:00 UTC), and results appear here after it.',
+      rule: 'Changes apply from the next daily check (06:00 UTC). A question you remove stops being checked straight away; its past results stay in Results by question until they are 90 days old.',
+      brandAdded: 'Brand added. Its questions are checked from the next daily check.',
+      saved: 'Saved. Your changes apply from the next daily check.',
+    };
+  }
+  const on = `on ${checkDaysWords(days)}`;
+  const next = checkDayOr(days);
+  return {
+    lede: `Tell us about your business and choose the questions to put to the AI assistants ${on}. It takes a few minutes.`,
+    questions: `Choose the questions to put to the AI assistants ${on}. Edit any of them, or add your own. Questions about your field show whether the assistants name you; questions about your business show whether they recognise you.`,
+    tick: (kind, n) => `Check this question ${on} (${kind}, question ${n})`,
+    start: `Your first checks run at 06:00 UTC on the next ${next}, and results appear here after them.`,
+    rule: `Changes apply from the next check (06:00 UTC on the next ${next}). A question you remove stops being checked straight away; its past results stay in Results by question until they are 90 days old.`,
+    brandAdded: `Brand added. Its questions are checked from the next check, on a ${next}.`,
+    saved: `Saved. Your changes apply from the next check, on a ${next}.`,
+  };
+}
 
 // The customer's model: setupModel plus each brand's id (to match its removed questions) and whether its name and
 // website are locked (only Legible changes them once the account is set up, D16 as amended). A question the

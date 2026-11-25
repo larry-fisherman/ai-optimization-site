@@ -499,6 +499,52 @@ test('a Pro brand searching every day: the draft and the preview read the one se
   }
 });
 
+test('a Starter brand checked on Mondays, Wednesdays and Fridays: the snapshot stores its check days and the draft reads the one sentence; Pro stores none (Phase 12A-3)', async () => {
+  const env = makeEnv({ CHECK_DAYS_STARTER: '1,3,5' });
+  await setup(env, SEED);
+  for (const day of ['2026-11-02', '2026-11-04', '2026-11-06']) {
+    await addCheck(env, { prompt: 1, kind: 'category', engine: 'anthropic', day, positive: 1 });
+  }
+  const { snapshot } = await buildReport(env, 1, '2026-11');
+  assert.deepEqual(snapshot.checkDays, [1, 3, 5]);
+  assert.equal(snapshot.searchOnly, true);
+  const box = mailbox();
+  assert.equal(await handleReportMessage(env, REPORT, { fetch: box.fetch, now: NOW }), 'draft');
+  const [draft] = await rows(env, 'SELECT text, html, data_json FROM reports');
+  assert.deepEqual(JSON.parse(draft.data_json).checkDays, [1, 3, 5]);
+  assert.ok(draft.text.includes('checks ran on 3 days, from 2 Nov 2026 to 6 Nov 2026 (UTC). Checked on Mondays, Wednesdays and Fridays.'));
+  assert.ok(draft.html.includes('Checked on Mondays, Wednesdays and Fridays.'));
+  assert.equal((draft.text.match(/Checked on Mondays/g) || []).length, (draft.text.match(/checks ran on 3 days/gi) || []).length, 'once with each period line');
+
+  // A Starter month that also ran on other days (checked daily until the 24th, before the schedule or a change to
+  // Starter): no check days stored and no sentence, so the period line is not contradicted.
+  const mixed = makeEnv({ CHECK_DAYS_STARTER: '1,3,5' });
+  await setup(mixed, SEED);
+  for (let d = 1; d <= 24; d++) await addCheck(mixed, { prompt: 1, kind: 'category', engine: 'anthropic', day: `2026-11-${String(d).padStart(2, '0')}`, positive: 1 });
+  for (const day of ['2026-11-25', '2026-11-27', '2026-11-30']) await addCheck(mixed, { prompt: 1, kind: 'category', engine: 'anthropic', day, positive: 1 });
+  const db = countD1(mixed.DB);
+  const mixedBuilt = await buildReport({ ...mixed, DB: db }, 1, '2026-11');
+  assert.equal(db.counter.calls, 2, 'still the brand with its account and one batch');
+  assert.equal(Object.hasOwn(mixedBuilt.snapshot, 'checkDays'), false);
+  const mixedText = renderMonthly(mixedBuilt.data).text;
+  assert.ok(mixedText.includes('checks ran on 27 days, from 1 Nov 2026 to 30 Nov 2026 (UTC).'));
+  assert.ok(!/Mondays|Wednesdays|Fridays/.test(mixedText));
+  // One failed check on a Tuesday is enough to drop the sentence too.
+  const failedTue = makeEnv({ CHECK_DAYS_STARTER: '1,3,5' });
+  await setup(failedTue, SEED);
+  await addCheck(failedTue, { prompt: 1, kind: 'category', engine: 'anthropic', day: '2026-11-02', positive: 1 });
+  await addCheck(failedTue, { prompt: 1, kind: 'category', engine: 'anthropic', day: '2026-11-03', status: 'failed' });
+  assert.equal(Object.hasOwn((await buildReport(failedTue, 1, '2026-11')).snapshot, 'checkDays'), false);
+
+  // Pro is checked every day: the same var stores nothing and the report names no weekday.
+  const pro = makeEnv({ CHECK_DAYS_STARTER: '1,3,5' });
+  await setup(pro, { ...SEED, tier: 'pro' });
+  await addCheck(pro, { prompt: 1, kind: 'category', engine: 'anthropic', day: '2026-11-03', positive: 1 });
+  const built = await buildReport(pro, 1, '2026-11');
+  assert.equal(Object.hasOwn(built.snapshot, 'checkDays'), false);
+  assert.ok(!/Mondays|Wednesdays|Fridays/.test(renderMonthly(built.data).text));
+});
+
 // --- Snapshots stored before Phase 12A-2 render as they did ---
 
 // A draft stored with Phase 7b's two kinds of result (hasModes), as buildReport built it for partialMonth with its

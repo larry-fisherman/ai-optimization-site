@@ -906,3 +906,115 @@ test('retention: help requests resolved over 90 days ago go in the daily countsâ
   assert.equal(off.rounds, 1);
   assert.deepEqual((await db.prepare('SELECT id FROM help_requests').all()).results, [{ id: open }]);
 });
+
+// --- migrations/0012_runs.sql (Phase 12B) ---
+
+test('0012: applies on 0011-era data; the answer counters equal the search counters, plain-only days have 0 answers; old rows keep NULL', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { join, dirname } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const dir = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'migrations');
+  assert.equal(migrationFiles().indexOf('0012_runs.sql'), 11, 'applied after 0011_self_serve.sql');
+  const db = createD1({ migrate: false });
+  for (const name of migrationFiles().filter(n => n < '0012')) db.sqlite.exec(readFileSync(join(dir, name), 'utf8'));
+  db.sqlite.exec(`INSERT INTO accounts (id, email, normalised_email, tier, status, created_at, updated_at) VALUES (1, 'a@brand.test', 'a@brand.test', 'starter', 'active', 1, 1)`);
+  db.sqlite.exec(`INSERT INTO brands (id, account_id, name, domain, created_at) VALUES (1, 1, 'A Co.', 'a.example', 1)`);
+  db.sqlite.exec(`INSERT INTO prompts (id, account_id, brand_id, kind, text, created_at) VALUES (1, 1, 1, 'category', 'Which firms?', 1)`);
+  db.sqlite.exec(`INSERT INTO checks (id, account_id, brand_id, prompt_id, engine, run_date, status, answer, named, mode, citations_json, cited, created_at)
+    VALUES (1, 1, 1, 1, 'anthropic', '2026-11-10', 'ok', 'An answer.', 1, 'plain', NULL, NULL, 1),
+           (2, 1, 1, 1, 'anthropic', '2026-11-16', 'ok', 'An answer.', 1, 'search', '[]', 1, 2)`);
+  db.sqlite.exec(`INSERT INTO mentions (id, check_id, brand_id, run_date, name, tracked) VALUES (1, 2, 1, '2026-11-16', 'Other Co', 0)`);
+  // A plain-only day (both modes counted in the plain counters, none in search_*), a search day, and a mixed day.
+  db.sqlite.exec(`INSERT INTO daily_rollups (brand_id, engine, day, category_checks, named, brand_checks, recognised, failed, skipped,
+      search_category_checks, search_named, search_brand_checks, search_recognised, cited, search_failed, search_skipped) VALUES
+    (1, 'anthropic', '2026-11-10', 4, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0),
+    (1, 'anthropic', '2026-11-16', 4, 2, 1, 1, 0, 1, 4, 2, 1, 1, 3, 0, 1),
+    (1, 'openai', '2026-11-16', 6, 4, 2, 2, 0, 0, 3, 1, 1, 0, 2, 0, 0)`);
+  db.sqlite.exec(`INSERT INTO audit_requests (id, email, normalised_email, url, created_at, status) VALUES (1, 'x@y.test', 'x@y.test', 'https://a.example/', 1, 'sent')`);
+  const before = {
+    checks: await db.prepare('SELECT * FROM checks ORDER BY id').all(),
+    mentions: await db.prepare('SELECT * FROM mentions ORDER BY id').all(),
+    audit: await db.prepare('SELECT * FROM audit_requests ORDER BY id').all(),
+    rollups: await db.prepare('SELECT * FROM daily_rollups ORDER BY day, engine').all(),
+  };
+  db.sqlite.exec(readFileSync(join(dir, '0012_runs.sql'), 'utf8'));
+
+  const nulls = keys => Object.fromEntries(keys.map(k => [k, null]));
+  assert.deepEqual((await db.prepare('SELECT * FROM checks ORDER BY id').all()).results,
+    before.checks.results.map(c => ({ ...c, ...nulls(['runs', 'runs_ok', 'runs_named', 'runs_recognised', 'runs_cited', 'position', 'position_sum', 'position_n']) })));
+  assert.deepEqual((await db.prepare('SELECT * FROM mentions ORDER BY id').all()).results, before.mentions.results.map(m => ({ ...m, run_no: null, position: null })));
+  assert.deepEqual((await db.prepare('SELECT * FROM audit_requests ORDER BY id').all()).results, before.audit.results.map(a => ({ ...a, claimed_at: null, cost_micros: null })));
+  const after = (await db.prepare('SELECT * FROM daily_rollups ORDER BY day, engine').all()).results;
+  assert.deepEqual(after, before.rollups.results.map(r => ({
+    ...r, category_runs: r.search_category_checks, named_runs: r.search_named, brand_runs: r.search_brand_checks,
+    recognised_runs: r.search_recognised, cited_runs: r.cited, position_sum: 0, position_n: 0,
+  })));
+  assert.deepEqual(after.filter(r => r.day === '2026-11-10').map(r => [r.category_runs, r.named_runs, r.brand_runs, r.recognised_runs, r.cited_runs]), [[0, 0, 0, 0, 0]], 'a plain-only day has no answers');
+
+  // check_runs: run_no 2 to 5, one row per check and run_no, a real check, a known status; its index.
+  const run = (sql, ...args) => db.prepare(sql).bind(...args).run();
+  const insert = (checkId, runNo, status = 'ok') => run('INSERT INTO check_runs (check_id, run_no, status, created_at) VALUES (?, ?, ?, 1)', checkId, runNo, status);
+  for (const n of [2, 3, 4, 5]) await insert(2, n);
+  await assert.rejects(insert(2, 2), /UNIQUE/);
+  await assert.rejects(insert(1, 1), /CHECK/);
+  await assert.rejects(insert(1, 6), /CHECK/);
+  await assert.rejects(insert(1, 2, 'plain'), /CHECK/);
+  await assert.rejects(insert(99, 2), /FOREIGN KEY/);
+  await assert.rejects(run("INSERT INTO check_runs (check_id, run_no, status, names_source, created_at) VALUES (1, 2, 'ok', 'other', 1)"), /CHECK/);
+  await assert.rejects(run('DELETE FROM checks WHERE id = 2'), /FOREIGN KEY/, 'check_runs go before their check');
+  assert.deepEqual(db.sqlite.prepare('PRAGMA index_info(idx_check_runs_check)').all().map(r => r.name), ['check_id']);
+  assert.equal(await db.prepare("SELECT cost_micros FROM check_runs WHERE run_no = 2").first('cost_micros'), 0);
+});
+
+test('runsFor (12B): RUNS_PER_CHECK is a whole number 1 to 5; anything else means 1, logged once per setting by name; an engine\'s maxRuns caps it', async (t) => {
+  const { runsFor, runsPerCheck, MAX_RUNS } = await import('../lib/plans.js');
+  const logged = [];
+  t.mock.method(console, 'error', (...args) => logged.push(args));
+  assert.equal(MAX_RUNS, 5);
+  for (const [value, n] of [['1', 1], ['3', 3], [' 3 ', 3], ['5', 5]]) {
+    assert.equal(runsPerCheck({ RUNS_PER_CHECK: value }), n, value);
+    for (const id of ['anthropic', 'openai', 'perplexity', 'gemini']) assert.equal(runsFor({ RUNS_PER_CHECK: value }, id), n, `${value} ${id}`);
+  }
+  assert.deepEqual(logged, []);
+  const bad = ['0', '6', '33', '3.0', '1e0', '-1', 'three', '', ' ', '3,3', '+3'];
+  for (const value of bad) {
+    for (let i = 0; i < 3; i++) assert.equal(runsFor({ RUNS_PER_CHECK: value }, 'anthropic'), 1, value);
+  }
+  for (let i = 0; i < 2; i++) assert.equal(runsFor({}, 'anthropic'), 1, 'unset');
+  assert.equal(logged.length, bad.length + 1, 'once per setting');
+  assert.ok(logged.every(args => args.length === 2 && args[0] === 'runs_invalid' && args[1] === 'RUNS_PER_CHECK'), 'never the value');
+  // An engine id outside the registry is not capped below MAX_RUNS (handleCheck stops such a check before asking).
+  assert.equal(runsFor({ RUNS_PER_CHECK: '4' }, 'nosuchengine'), 4);
+});
+
+test('0012 catch-up (12B review): the one-off SQL in the migration header fills answer counters left 0 by old code, leaves new-code and plain rows alone, and is safe to run twice', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { join, dirname } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const text = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'migrations', '0012_runs.sql'), 'utf8');
+  const lines = text.split('\n');
+  const from = lines.findIndex(l => l.startsWith('--   UPDATE daily_rollups'));
+  const to = lines.findIndex((l, i) => i >= from && l.trimEnd().endsWith(';'));
+  const sql = lines.slice(from, to + 1).map(l => l.slice(5)).join('\n').replace('<DEPLOY_DAY>', '2026-11-26');
+  assert.match(sql, /^UPDATE daily_rollups SET [\s\S]+;$/);
+  const db = createD1();
+  db.sqlite.exec(`INSERT INTO accounts (id, email, normalised_email, tier, status, created_at, updated_at) VALUES (1, 'a@b.test', 'a@b.test', 'pro', 'active', 1, 1)`);
+  db.sqlite.exec(`INSERT INTO brands (id, account_id, name, domain, created_at) VALUES (1, 1, 'A', 'a.example', 1)`);
+  db.sqlite.exec(`INSERT INTO daily_rollups (brand_id, engine, day, search_category_checks, search_named, search_brand_checks, search_recognised, cited,
+      category_runs, named_runs, brand_runs, recognised_runs, cited_runs) VALUES
+    (1, 'anthropic', '2026-11-26', 4, 2, 1, 1, 3, 0, 0, 0, 0, 0),
+    (1, 'openai', '2026-11-26', 4, 2, 1, 1, 3, 12, 5, 3, 2, 7),
+    (1, 'gemini', '2026-11-25', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+    (1, 'perplexity', '2026-11-27', 2, 1, 0, 0, 0, 0, 0, 0, 0, 0)`);
+  const read = () => db.sqlite.prepare('SELECT engine, day, category_runs, named_runs, brand_runs, recognised_runs, cited_runs FROM daily_rollups ORDER BY day, engine').all().map(r => ({ ...r }));
+  db.sqlite.exec(sql);
+  const once = read();
+  assert.deepEqual(once, [
+    { engine: 'gemini', day: '2026-11-25', category_runs: 0, named_runs: 0, brand_runs: 0, recognised_runs: 0, cited_runs: 0 },
+    { engine: 'anthropic', day: '2026-11-26', category_runs: 4, named_runs: 2, brand_runs: 1, recognised_runs: 1, cited_runs: 3 },
+    { engine: 'openai', day: '2026-11-26', category_runs: 12, named_runs: 5, brand_runs: 3, recognised_runs: 2, cited_runs: 7 },
+    { engine: 'perplexity', day: '2026-11-27', category_runs: 0, named_runs: 0, brand_runs: 0, recognised_runs: 0, cited_runs: 0 },
+  ]);
+  db.sqlite.exec(sql);
+  assert.deepEqual(read(), once, 'a second run changes nothing');
+});

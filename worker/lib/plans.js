@@ -1,4 +1,5 @@
 // Plan limits, the engines each plan asks (in display order) and what an account's status allows.
+import { engineById } from './engines/index.js';
 
 // prompts: checked on each check day (checkDaysFor), a total across all of the account's brands. engines: how many engines the plan asks.
 // brands: brands on the plan. competitors: per brand.
@@ -75,6 +76,17 @@ export function capOf(value) {
   return Number.isFinite(n) && n >= 0 ? n : 0;
 }
 
+// Everyone's spend on one UTC day, as DAILY_SPEND_CAP_USD measures it (Phase 12B): the daily checks' usage_daily plus
+// the free previews requested that day (audit_requests.cost_micros). A SQL expression for a SELECT list, with the
+// binds daySpendArgs(day) gives, in order. Used by every check (pipeline.js) and the setup suggestions (self-serve.js).
+const DAY_MS_ = 24 * 60 * 60 * 1000;
+export const DAY_SPEND_SQL = `((SELECT COALESCE(SUM(u.cost_micros), 0) FROM usage_daily u WHERE u.day = ?)
+      + (SELECT COALESCE(SUM(r.cost_micros), 0) FROM audit_requests r WHERE r.created_at >= ? AND r.created_at < ?))`;
+export const daySpendArgs = day => {
+  const start = Date.parse(`${day}T00:00:00Z`);
+  return [day, start, start + DAY_MS_];
+};
+
 // The account's API spend cap for a calendar month, in US dollars: `costCapUsd` in its limits_json when set,
 // otherwise its tier's COST_CAP_USD_<TIER> var (Enterprise falls back to the Pro cap).
 export function costCapUsd(env, account) {
@@ -147,6 +159,29 @@ export const weekdayOr = days => joinWith(sortedDays(days), 'or');
 export function isCheckDay(env, tier, day) {
   const days = checkDaysFor(env, tier);
   return !days || days.includes(new Date(`${day}T00:00:00Z`).getUTCDay());
+}
+
+// Answers per check (Phase 12B): each check asks its engine RUNS_PER_CHECK times, every plan alike (no per-tier
+// value). Strict: one digit 1 to MAX_RUNS, spaces around it allowed; anything else (empty or unset included) means 1
+// and is logged once per isolate for each setting as runs_invalid (never the value). An engine may allow fewer
+// (its registry entry's maxRuns, Phase 12D); without one it allows MAX_RUNS.
+export const MAX_RUNS = 5;
+const loggedRuns = new Set();
+export function runsPerCheck(env) {
+  const value = env ? env.RUNS_PER_CHECK : undefined;
+  const s = String(value ?? '').trim();
+  if (/^[1-5]$/.test(s)) return Number(s);
+  const key = String(value);
+  if (!loggedRuns.has(key)) {
+    loggedRuns.add(key);
+    console.error('runs_invalid', 'RUNS_PER_CHECK');
+  }
+  return 1;
+}
+export function runsFor(env, engineId) {
+  const engine = engineById(engineId);
+  const max = engine && Number.isInteger(engine.maxRuns) && engine.maxRuns >= 1 ? Math.min(engine.maxRuns, MAX_RUNS) : MAX_RUNS;
+  return Math.min(runsPerCheck(env), max);
 }
 
 // Prompts are counted across every brand on the account.

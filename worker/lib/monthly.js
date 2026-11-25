@@ -38,7 +38,10 @@ export function previousMonth(month) {
 // 31-day month: the month's checks, 300 x 4 x 31 = 37,200; the month's mentions, at most 20 per category answer
 // (10 listed names plus up to 10 entered competitors), so up to 744,000, each with one primary-key read of its
 // check for the engine filter: up to about 1.5 million rows in all. At about 8 names per answer it is about
-// 37,200 + 2 x 297,600, roughly 630,000. A preview or a send reads none of these again.
+// 37,200 + 2 x 297,600, roughly 630,000. A preview or a send reads none of these again. Since Phase 12B each check
+// stores the names of every answer (RUNS_PER_CHECK, 3): the names query keeps answer 1's only, but it reads the
+// other answers' mention rows to skip them, so the mentions part is up to about three times the figures above
+// (worst case about 4.5 million rows; about 1.8 million at 8 names an answer).
 
 const MONTH_NAMES = Object.freeze(['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December']);
 const SHORT_MONTHS = Object.freeze(['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']);
@@ -117,10 +120,11 @@ export async function queryReport(env, context, month) {
       FROM checks WHERE brand_id = ? AND account_id = ? AND run_date >= ? AND run_date <= ? AND engine IN (${inE}) AND mode = 'search'
       GROUP BY prompt_id, engine`).bind(b, context.account_id, from, to, ...engines),
     db.prepare('SELECT id, kind, text FROM prompts WHERE brand_id = ? ORDER BY id').bind(b),
-    // The most frequent other names in web search answers, the top TOP_NAMES, ranked in SQL.
+    // The most frequent other names in web search answers, the top TOP_NAMES, ranked in SQL. Answer 1's names only
+    // (Phase 12B; NULL run_no is an older row, answer 1), so the counts mean what they meant before 12B until 12C.
     db.prepare(`SELECT m.name AS name, COUNT(*) AS n, MAX(m.tracked) AS tracked
         FROM mentions m JOIN checks c ON c.id = m.check_id
-        WHERE m.brand_id = ? AND m.run_date >= ? AND m.run_date <= ? AND c.engine IN (${inE}) AND c.mode = 'search'
+        WHERE m.brand_id = ? AND m.run_date >= ? AND m.run_date <= ? AND c.engine IN (${inE}) AND c.mode = 'search' AND COALESCE(m.run_no, 1) = 1
         GROUP BY m.name ORDER BY n DESC, m.name LIMIT ${TOP_NAMES}`).bind(b, from, to, ...engines),
     db.prepare(NOTES_SQL).bind(b, month),
     offDays,

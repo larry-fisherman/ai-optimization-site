@@ -15,6 +15,8 @@
 //                                                   # (anthropic, openai, perplexity, gemini); adds the citations; stores nothing
 //   node tools/admin.mjs probe <engine> "<prompt>" --plain    # the same without web search: a diagnostic only (Phase 12A-2:
 //                                                             # the daily checks never ask without search)
+//   node tools/admin.mjs probe <engine> "<prompt>" --runs 3   # ask 1 to 5 times at once, as a daily check does with
+//                                                             # RUNS_PER_CHECK (Phase 12B); lists each answer and the total cost
 //   node tools/admin.mjs trigger daily [YYYY-MM-DD]   # enqueue the day's checks now (only when TRACKING_ENABLED is "true");
 //                                                     # the day is today (default) or yesterday, UTC
 //   node tools/admin.mjs trigger daily [YYYY-MM-DD] --retry   # the same, and re-run that day's failed and skipped checks
@@ -42,7 +44,7 @@ const USAGE = [
   '  node tools/admin.mjs notes <file.json>',
   '  node tools/admin.mjs show --account-id <id>',
   '  node tools/admin.mjs show --customer-id <id>',
-  '  node tools/admin.mjs probe <engine> "<prompt>" [--plain]',
+  '  node tools/admin.mjs probe <engine> "<prompt>" [--plain] [--runs <1-5>]',
   '  node tools/admin.mjs trigger daily [YYYY-MM-DD] [--retry]',
   '  node tools/admin.mjs trigger cleanup',
   '  node tools/admin.mjs trigger digest [YYYY-MM-DD]',
@@ -68,11 +70,26 @@ const byFlag = command === 'show' && (arg === '--account-id' || arg === '--custo
 const retryFlag = command === 'trigger' && rest.includes('--retry');
 const triggerArgs = rest.filter(a => a !== '--retry');
 // The probe asks with web search unless --plain is given (Phase 12A-2). --search is still accepted and changes nothing.
-const plainFlag = command === 'probe' && rest.length === 2 && rest[1] === '--plain';
-const probeFlag = command === 'probe' && rest.length === 2 && (rest[1] === '--plain' || rest[1] === '--search');
+// --runs <1-5> (Phase 12B) asks that many times at once. Each flag at most once, after the prompt, in any order.
+let plainFlag = false;
+let probeRuns;
+let probeFlagsOk = command === 'probe' && rest.length >= 1;
+if (command === 'probe') {
+  const flags = rest.slice(1);
+  const seen = new Set();
+  for (let i = 0; i < flags.length; i++) {
+    const flag = flags[i];
+    if (seen.has(flag)) probeFlagsOk = false;
+    seen.add(flag);
+    if (flag === '--plain') plainFlag = true;
+    else if (flag === '--search') { /* the default */ }
+    else if (flag === '--runs' && /^[1-5]$/.test(flags[i + 1] || '')) probeRuns = Number(flags[++i]);
+    else probeFlagsOk = false;
+  }
+}
 const searchFlag = command === 'probe' && !plainFlag;
 const extraOk = command === 'trigger' ? triggerArgs.length <= 1 && rest.length - triggerArgs.length <= 1
-  : rest.length === (byFlag || command === 'probe' ? 1 : 0) || probeFlag;
+  : command === 'probe' ? probeFlagsOk : rest.length === (byFlag ? 1 : 0);
 const backfillOk = command === 'backfill' && (arg === undefined || arg === '--welcome') && rest.length === 0;
 const reportCommand = ['report-list', 'report-preview', 'report-send'].includes(command);
 const reportOk = reportCommand && rest.length === 0 && (command === 'report-list' ? arg === undefined || /^\d{4}-\d{2}$/.test(arg) : /^[1-9]\d*$/.test(arg || ''));
@@ -117,6 +134,7 @@ if (command === 'setup' || command === 'notes') {
   path = '/api/admin/backfill-accounts';
 } else if (command === 'probe') {
   body = { engine: arg, prompt: rest[0], search: !plainFlag };
+  if (probeRuns !== undefined) body.runs = probeRuns;
   path = '/api/admin/probe';
 } else if (reportCommand) {
   if (command === 'report-list') body = arg === undefined ? { action: 'list' } : { action: 'list', month: arg };

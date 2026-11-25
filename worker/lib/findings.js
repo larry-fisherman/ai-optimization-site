@@ -82,6 +82,27 @@ export function isMentionedAny(answer, { name = '', aliases = [], domain = '' } 
   return false;
 }
 
+// Where the brand is first named in the answer (Phase 12B): the smallest index, in the normalised answer, of a
+// match by the rules of isMentionedAny (domain, name, aliases), or -1 when it is not named. isMentionedAny is true
+// exactly when this is not -1. Indexes from different calls on the same answer can be compared: each call normalises
+// the answer the same way.
+const firstMatch = (text, re) => { const m = re.exec(text); return m ? m.index : -1; };
+export function firstMentionIndex(answer, { name = '', aliases = [], domain = '' } = {}) {
+  const a = norm(answer).normalize('NFC');
+  const found = [];
+  const dom = registrableDomain(domain);
+  if (dom) found.push(firstMatch(a, new RegExp(`(?<![\\p{L}\\p{N}.-])(?:www\\.)?${esc(dom)}`, 'iu')));
+  const word = (w, flags) => firstMatch(a, new RegExp(`(?<![\\p{L}\\p{N}])${esc(w)}(?![\\p{L}\\p{N}])`, flags));
+  const n = bare(name);
+  if (n.length >= 2) found.push(word(n, 'iu'));
+  for (const alias of Array.isArray(aliases) ? aliases : []) {
+    const w = bare(alias);
+    if (w.length >= 2) found.push(word(w, w.length <= SHORT_ALIAS ? 'u' : 'iu'));
+  }
+  const hits = found.filter(i => i >= 0);
+  return hits.length ? Math.min(...hits) : -1;
+}
+
 // Other businesses named in numbered or bulleted lines: first **bold** name, else the text before a dash or colon.
 // At most `max` names: 5 when max is missing, null or not a number; none when it is 0 or less.
 export function extractNames(answer, { name = '', hostname = '', max } = {}) {

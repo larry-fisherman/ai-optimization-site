@@ -738,3 +738,82 @@ test('citedSources: only the sources each answer actually cites, not every searc
   const unmarked = { ...marked, output: [{ type: 'message', content: [{ type: 'output_text', text: 'A firm in Anytown.', annotations: [] }] }] };
   assert.deepEqual((await askPerplexity(ENV, PROMPT, async () => json(unmarked), { search: true })).citedSources, [], 'no marker: none of the list');
 });
+
+// --- Phase 12B: the probe's runs ---
+
+test('probe (12B): runs asks that many times at once and lists each answer with its cost; a failed answer is listed by its code; bad runs is 400; without runs nothing changes', async () => {
+  const env = { ...ENV, OPENAI_MODEL: 'gpt-5.4-nano' };
+  let n = 0;
+  const fetchFn = async () => (++n === 2 ? json({ error: { message: 'busy fake-openai-key' } }, 503) : json({ ...SEARCH.openai(), model: 'gpt-5.4-nano-2026-03-17' }));
+  const res = await probe(env, { engine: 'openai', prompt: PROMPT, search: true, runs: 3 }, fetchFn);
+  assert.equal(res.status, 200);
+  const out = await res.json();
+  assert.deepEqual(Object.keys(out), ['ok', 'engine', 'label', 'runs', 'answers', 'costMicros', 'latencyMs']);
+  assert.equal(n, 3);
+  assert.equal(out.runs, 3);
+  assert.deepEqual(out.answers.map(a => a.ok), [true, false, true]);
+  assert.deepEqual(out.answers[1], { ok: false, error: 'openai_503' });
+  assert.deepEqual(Object.keys(out.answers[0]), ['ok', 'model', 'answer', 'usage', 'costMicros', 'latencyMs', 'mode', 'citations', 'searches']);
+  assert.equal(out.answers[0].costMicros, 12114);
+  assert.equal(out.costMicros, 2 * 12114);
+  assert.ok(!JSON.stringify(out).includes('fake-openai-key'));
+  // runs: 1 is one call in the same list shape.
+  n = 0;
+  const single = await (await probe(env, { engine: 'openai', prompt: PROMPT, search: true, runs: 1 }, fetchFn)).json();
+  assert.equal(n, 1);
+  assert.equal(single.answers.length, 1);
+  // Every answer failed: 502 with answer 1's code. Unconfigured: 200 as before.
+  const down = await probe(env, { engine: 'openai', prompt: PROMPT, runs: 2 }, async () => json({}, 401));
+  assert.equal(down.status, 502);
+  assert.deepEqual(await down.json(), { ok: false, error: 'openai_401' });
+  const off = await probe({ ...env, OPENAI_API_KEY: '' }, { engine: 'openai', prompt: PROMPT, runs: 2 }, async () => { throw new Error('must not be called'); });
+  assert.deepEqual(await off.json(), { ok: false, error: 'unconfigured' });
+  // Anything but a whole number 1 to 5 is refused before any call.
+  let called = 0;
+  for (const runs of [0, 6, 2.5, '3', null, true, -1]) {
+    const bad = await probe(env, { engine: 'openai', prompt: PROMPT, runs }, async () => { called += 1; return json({}); });
+    assert.equal(bad.status, 400, String(runs));
+    assert.deepEqual(await bad.json(), { ok: false, error: 'invalid_runs', max: 5 });
+  }
+  assert.equal(called, 0);
+});
+
+test('tools/admin.mjs probe (12B): --runs <1-5> is sent as runs, with or without --plain; a bad --runs is refused before any request', async () => {
+  const { spawn } = await import('node:child_process');
+  const { createServer } = await import('node:http');
+  const { fileURLToPath } = await import('node:url');
+  const tool = fileURLToPath(new URL('../../tools/admin.mjs', import.meta.url));
+  const bodies = [];
+  // A loopback stand-in for the Worker: records the body, answers { ok: true }.
+  const server = createServer((req, res) => {
+    let data = '';
+    req.on('data', c => { data += c; });
+    req.on('end', () => { bodies.push(JSON.parse(data)); res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"ok":true}'); });
+  });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  const base = `http://localhost:${server.address().port}`;
+  const runTool = (args, env = { ADMIN_API_TOKEN: 'fake-admin-token', LEGIBLE_BASE_URL: base }) => new Promise(resolve => {
+    const child = spawn(process.execPath, [tool, ...args], { env: { PATH: process.env.PATH, ...env } });
+    let err = '';
+    child.stderr.on('data', c => { err += c; });
+    child.on('close', code => resolve({ code, err }));
+  });
+  try {
+    assert.equal((await runTool(['probe', 'anthropic', 'Which firms?', '--runs', '3'])).code, 0);
+    assert.equal((await runTool(['probe', 'anthropic', 'Which firms?', '--plain', '--runs', '2'])).code, 0);
+    assert.equal((await runTool(['probe', 'anthropic', 'Which firms?'])).code, 0);
+    assert.deepEqual(bodies, [
+      { engine: 'anthropic', prompt: 'Which firms?', search: true, runs: 3 },
+      { engine: 'anthropic', prompt: 'Which firms?', search: false, runs: 2 },
+      { engine: 'anthropic', prompt: 'Which firms?', search: true },
+    ]);
+    for (const bad of [['--runs'], ['--runs', '0'], ['--runs', '6'], ['--runs', 'three'], ['--runs', '2', '--runs', '3'], ['--plain', '--plain'], ['--loud']]) {
+      const out = await runTool(['probe', 'anthropic', 'Which firms?', ...bad]);
+      assert.equal(out.code, 1, bad.join(' '));
+      assert.match(out.err, /^Usage:/, bad.join(' '));
+    }
+    assert.equal(bodies.length, 3, 'nothing sent for a bad flag');
+  } finally {
+    server.close();
+  }
+});

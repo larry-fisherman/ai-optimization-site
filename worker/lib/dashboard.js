@@ -147,9 +147,10 @@ export async function handleOverview(request, env, ctx, account, deps = {}) {
           WHERE brand_id = ? AND engine IN (${inEngines}) AND day >= ? AND day <= ? GROUP BY engine`).bind(brand.id, ...engineIds, s.from, s.to),
         // The most frequent other names given by the plan's engines in web search answers, in the latest 31 days of
         // the window: the top TOP_OTHER_NAMES, ranked in SQL. Mentions of plain checks (before the switch) are left out.
+        // Answer 1's names only (Phase 12B; answers 2..N are read from 12C on): NULL run_no is an older row, answer 1.
         db.prepare(`SELECT m.name AS name, COUNT(*) AS n, MAX(m.tracked) AS tracked
             FROM mentions m JOIN checks c ON c.id = m.check_id
-            WHERE m.brand_id = ? AND m.run_date >= ? AND m.run_date <= ? AND c.engine IN (${inEngines}) AND c.mode = 'search'
+            WHERE m.brand_id = ? AND m.run_date >= ? AND m.run_date <= ? AND c.engine IN (${inEngines}) AND c.mode = 'search' AND COALESCE(m.run_no, 1) = 1
             GROUP BY m.name ORDER BY n DESC, m.name LIMIT ${TOP_OTHER_NAMES}`).bind(brand.id, names.from, names.to, ...engineIds),
         // When the brand was last checked: the latest web search row of its latest day with one (Phase 12A-2: a day
         // with only plain checks reads as no checks, so it is not the last check either).
@@ -344,7 +345,8 @@ async function promptDay(request, env, account, q) {
         .bind(promptId, account.id, account.id),
       db.prepare("SELECT id, engine, status, error, answer, named, recognised, model, mode, citations_json FROM checks WHERE prompt_id = ? AND run_date = ? AND account_id = ? AND mode = 'search'")
         .bind(promptId, day, account.id),
-      db.prepare("SELECT m.check_id, m.name, m.tracked FROM mentions m WHERE m.check_id IN (SELECT id FROM checks WHERE prompt_id = ? AND run_date = ? AND account_id = ? AND mode = 'search') ORDER BY m.id")
+      // Answer 1's names only, matching the answer shown (Phase 12B; the other answers come in 12C).
+      db.prepare("SELECT m.check_id, m.name, m.tracked FROM mentions m WHERE m.check_id IN (SELECT id FROM checks WHERE prompt_id = ? AND run_date = ? AND account_id = ? AND mode = 'search') AND COALESCE(m.run_no, 1) = 1 ORDER BY m.id")
         .bind(promptId, day, account.id),
     ]);
     const row = p.results[0];

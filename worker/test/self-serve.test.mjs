@@ -703,3 +703,29 @@ test('over the limit: a 50-question Starter account plans and sends 15 x engines
   const gOverview = await out(await call(env, '/api/dashboard/overview', { cookie: gCookie }));
   assert.deepEqual(gOverview.body.brands.map(b => b.prompts.filter(p => !p.checked).length), [0, 5]);
 });
+
+test('suggest (12B review): the shared daily cap counts the day\'s free preview spend, as a daily check does; other days\' previews do not', async () => {
+  const env = makeEnv();
+  const id = await newAccount(env);
+  const cookie = await signIn(env, id);
+  const input = { name: 'A Co', domain: 'a.example', category: 'plumber', location: 'Anytown' };
+  const suggest = e => call(e, '/api/dashboard/suggest', { method: 'POST', body: input, cookie }).then(out);
+  const now = Date.now();
+  const today = dayOf(now);
+  const start = Date.parse(`${today}T00:00:00Z`);
+  const preview = (createdAt, micros) => env.DB.prepare(
+    "INSERT INTO audit_requests (email, normalised_email, url, created_at, status, cost_micros) VALUES ('p@b.test', 'p@b.test', 'https://p.example/', ?, 'sent', ?)",
+  ).bind(createdAt, micros).run();
+  // $2 of checks today and $1.5 of previews yesterday: under the $3 cap, the call is made.
+  await env.DB.prepare("INSERT INTO usage_daily (account_id, engine, day, calls, cost_micros) VALUES (?, 'openai', ?, 1, 2000000)").bind(id, today).run();
+  await preview(start - 1, 1500000);
+  const calls = net.claudeCalls;
+  assert.deepEqual([(await suggest(env)).body.source], ['ai']);
+  assert.equal(net.claudeCalls, calls + 1);
+  // $1 of previews today takes the day to $3 (the suggestion's own cost aside): templates only, no call.
+  const spentNow = await env.DB.prepare('SELECT COALESCE(SUM(cost_micros), 0) AS n FROM usage_daily WHERE day = ?').bind(today).first('n');
+  await preview(start + 1, 3000000 - spentNow);
+  const capped = await suggest(env);
+  assert.equal(capped.body.reason, 'cost_cap');
+  assert.equal(net.claudeCalls, calls + 1, 'no call');
+});

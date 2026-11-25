@@ -1,5 +1,6 @@
 // The daily checks. A cron enqueues one `fanout` message per brand; a fan-out page turns up to 25 prompts into
-// one `check` message per prompt and engine; each check message asks one engine once and stores one row.
+// one `check` message per prompt and engine; each check message asks one engine RUNS_PER_CHECK times (Phase 12B,
+// concurrently) and stores one checks row (answer 1) plus one check_runs row for each other answer.
 //
 // Queue messages (JSON bodies):
 //   { kind: 'fanout', brandId, day, after }     after: the last prompt id already paged (0 to start)
@@ -10,18 +11,19 @@
 // Either may carry `retry: true` (an owner's `trigger daily --retry`): such a check replaces an existing
 // `failed` or `skipped` row for its prompt, engine and day. An `ok` row is never replaced.
 //
-// Built for Workers Free: one check per invocation, about 3 D1 calls and 1 engine call per check (plus 1 name
-// call for a category prompt's answer, worker/lib/names.js), 3 subrequests per fan-out page, counting done in SQL.
+// One check per invocation, about 3 D1 calls and RUNS_PER_CHECK engine calls per check (plus 1 name call for each
+// ok category answer, worker/lib/names.js), 3 subrequests per fan-out page, counting done in SQL. Three concurrent
+// answers per invocation need Workers Paid (Phase 12B).
 // Web search only (Phase 12A-2): every check, on every plan and every day, asks its engine with live web search
 // and keeps the answer's citations (Claude, ChatGPT, Perplexity and Gemini alike). An engine that cannot search is
 // stored skipped (no_search) without a call; a failed search is stored failed. Nothing is ever asked without search.
 // Starter accounts are checked on their check days only (CHECK_DAYS_STARTER, Phase 12A-3): on another day the
 // fan-out sends nothing for them. Growth, Pro and Enterprise are checked every day.
 // Nothing here logs a prompt, an answer or a key.
-import { RUN_STATUSES, canRun, limitsFor, enginesFor, capOf, costCapUsd, promptWithinLimit, isCheckDay } from './plans.js';
+import { RUN_STATUSES, canRun, limitsFor, enginesFor, capOf, costCapUsd, promptWithinLimit, isCheckDay, runsFor, DAY_SPEND_SQL, daySpendArgs } from './plans.js';
 import { ENGINES, ENGINE_IDS, engineById, configured } from './engines/index.js';
 import { estimateCostMicros } from './engines/pricing.js';
-import { isMentionedAny, isRecognisedSearch, extractNames } from './findings.js';
+import { isMentionedAny, isRecognisedSearch, extractNames, firstMentionIndex } from './findings.js';
 import { sendEmail } from './resend.js';
 import { escapeHtml } from './report.js';
 import { handleReportMessage, handleReportNotice, handleReportDeadLetter } from './monthly.js';
@@ -195,7 +197,8 @@ export async function handleFanout(env, body) {
 
 // The prompt with its brand and account, the row this check already has (its id and status, or NULL), the
 // account's spend this month and everyone's spend today. The month sum names the engines so it can use
-// usage_daily's primary key.
+// usage_daily's primary key. Today's spend adds the free previews requested that UTC day (audit_requests.cost_micros,
+// Phase 12B), in the same query, so DAILY_SPEND_CAP_USD covers both.
 const CHECK_SQL = `SELECT p.id AS prompt_id, p.kind, p.text, p.active AS prompt_active,
     b.id AS brand_id, b.name, b.domain, b.aliases_json, b.active AS brand_active,
     a.id AS account_id, a.status, a.tier, a.limits_json,
@@ -203,26 +206,37 @@ const CHECK_SQL = `SELECT p.id AS prompt_id, p.kind, p.text, p.active AS prompt_
     (SELECT c.status FROM checks c WHERE c.prompt_id = p.id AND c.engine = ? AND c.run_date = ?) AS done_status,
     (SELECT COALESCE(SUM(u.cost_micros), 0) FROM usage_daily u
       WHERE u.account_id = a.id AND u.engine IN (${ENGINE_IDS.map(() => '?').join(', ')}) AND u.day >= ? AND u.day <= ?) AS month_micros,
-    (SELECT COALESCE(SUM(u.cost_micros), 0) FROM usage_daily u WHERE u.day = ?) AS day_micros
+    ${DAY_SPEND_SQL} AS day_micros
   FROM prompts p JOIN brands b ON b.id = p.brand_id JOIN accounts a ON a.id = p.account_id
   WHERE p.id = ?`;
 
 const loadCheck = (env, promptId, engine, day) => env.DB.prepare(CHECK_SQL)
-  .bind(engine, day, engine, day, ...ENGINE_IDS, `${day.slice(0, 8)}01`, day, day, promptId).first();
+  .bind(engine, day, engine, day, ...ENGINE_IDS, `${day.slice(0, 8)}01`, day, ...daySpendArgs(day), promptId).first();
 
-const INSERT_CHECK = 'INSERT INTO checks (account_id, brand_id, prompt_id, engine, run_date, model, status, error, answer, named, recognised, latency_ms, cost_micros, names_source, names_cost_micros, mode, citations_json, cited, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)';
-const INSERT_MENTION = 'INSERT INTO mentions (check_id, brand_id, run_date, name, tracked) VALUES ((SELECT id FROM checks WHERE prompt_id = ? AND engine = ? AND run_date = ?), ?, ?, ?, ?)';
-const UPSERT_USAGE = 'INSERT INTO usage_daily (account_id, engine, day, calls, cost_micros) VALUES (?, ?, ?, 1, ?) ' +
-  'ON CONFLICT(account_id, engine, day) DO UPDATE SET calls = calls + 1, cost_micros = cost_micros + excluded.cost_micros';
+// The run columns (migrations/0012_runs.sql): answers asked, ok, named, recognised and cited, answer 1's position
+// and the position sum and count over the ok answers.
+const INSERT_CHECK = 'INSERT INTO checks (account_id, brand_id, prompt_id, engine, run_date, model, status, error, answer, named, recognised, latency_ms, cost_micros, names_source, names_cost_micros, mode, citations_json, cited, ' +
+  'runs, runs_ok, runs_named, runs_recognised, runs_cited, position, position_sum, position_n, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)';
+// Answers 2..N (Phase 12B), tied to the check row the same batch inserts.
+const INSERT_RUN = 'INSERT INTO check_runs (check_id, run_no, status, error, answer, named, recognised, position, citations_json, cited, latency_ms, cost_micros, names_source, names_cost_micros, created_at) ' +
+  'VALUES ((SELECT id FROM checks WHERE prompt_id = ? AND engine = ? AND run_date = ?), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)';
+const INSERT_MENTION = 'INSERT INTO mentions (check_id, brand_id, run_date, name, tracked, run_no, position) VALUES ((SELECT id FROM checks WHERE prompt_id = ? AND engine = ? AND run_date = ?), ?, ?, ?, ?, ?, ?)';
+const UPSERT_USAGE = 'INSERT INTO usage_daily (account_id, engine, day, calls, cost_micros) VALUES (?, ?, ?, ?, ?) ' +
+  'ON CONFLICT(account_id, engine, day) DO UPDATE SET calls = calls + excluded.calls, cost_micros = cost_micros + excluded.cost_micros';
 // The search_* counters and cited count ok search-mode checks only, except search_failed and search_skipped
-// (migrations/0009), which count the failed and skipped search-mode rows; the others count both modes.
+// (migrations/0009), which count the failed and skipped search-mode rows; the others count both modes. The *_runs
+// and position counters (migrations/0012) count the ok answers of ok search-mode checks; the others count answer 1.
 const UPSERT_ROLLUP = 'INSERT INTO daily_rollups (brand_id, engine, day, category_checks, named, brand_checks, recognised, failed, skipped, ' +
-  'search_category_checks, search_named, search_brand_checks, search_recognised, cited, search_failed, search_skipped) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ' +
+  'search_category_checks, search_named, search_brand_checks, search_recognised, cited, search_failed, search_skipped, ' +
+  'category_runs, named_runs, brand_runs, recognised_runs, cited_runs, position_sum, position_n) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ' +
   'ON CONFLICT(brand_id, engine, day) DO UPDATE SET category_checks = category_checks + excluded.category_checks, named = named + excluded.named, ' +
   'brand_checks = brand_checks + excluded.brand_checks, recognised = recognised + excluded.recognised, failed = failed + excluded.failed, skipped = skipped + excluded.skipped, ' +
   'search_category_checks = search_category_checks + excluded.search_category_checks, search_named = search_named + excluded.search_named, ' +
   'search_brand_checks = search_brand_checks + excluded.search_brand_checks, search_recognised = search_recognised + excluded.search_recognised, cited = cited + excluded.cited, ' +
-  'search_failed = search_failed + excluded.search_failed, search_skipped = search_skipped + excluded.search_skipped';
+  'search_failed = search_failed + excluded.search_failed, search_skipped = search_skipped + excluded.search_skipped, ' +
+  'category_runs = category_runs + excluded.category_runs, named_runs = named_runs + excluded.named_runs, brand_runs = brand_runs + excluded.brand_runs, ' +
+  'recognised_runs = recognised_runs + excluded.recognised_runs, cited_runs = cited_runs + excluded.cited_runs, ' +
+  'position_sum = position_sum + excluded.position_sum, position_n = position_n + excluded.position_n';
 
 // Stores one check with its mentions and counts in one batch (one transaction). The check row is a plain
 // INSERT: a second delivery of the same message breaks the unique key, the whole batch rolls back and nothing
@@ -231,11 +245,17 @@ const UPSERT_ROLLUP = 'INSERT INTO daily_rollups (brand_id, engine, day, categor
 // 1 off that row's daily_rollups counter and deletes its mentions and the row itself, each only while the row
 // still exists with that status; if it does not (another delivery got there first), the INSERT that follows
 // breaks the unique key and the whole batch, the decrement included, rolls back. An ok row is never touched.
+// Phase 12B: `outcome.runs` ({ asked, ok, named, recognised, cited, position, positionSum, positionN }) fills the
+// run columns (absent: NULL, a row stored without asking); `outcome.extraRuns` are answers 2..N for check_runs;
+// each mention carries its runNo and position; `outcome.calls` and `outcome.usageMicros` are every answer's calls
+// and cost for usage_daily (by default 1 call and the row's cost_micros).
 async function storeCheck(env, row, engine, day, outcome, now, replace = null) {
   const db = env.DB;
   const ok = outcome.status === 'ok';
   const category = row.kind === 'category';
   const searched = ok && outcome.mode === 'search';
+  const runs = outcome.runs || null;
+  const usageMicros = outcome.usageMicros ?? outcome.costMicros ?? 0;
   const statements = [];
   if (replace && (replace.status === 'failed' || replace.status === 'skipped')) {
     const column = replace.status; // 'failed' or 'skipped': the two column names, never caller text
@@ -246,6 +266,8 @@ async function storeCheck(env, row, engine, day, outcome, now, replace = null) {
         WHERE brand_id = ? AND engine = ? AND day = ? AND EXISTS (SELECT 1 FROM checks WHERE id = ? AND status = ?)`)
         .bind(replace.id, replace.status, row.brand_id, engine, day, replace.id, replace.status),
       db.prepare('DELETE FROM mentions WHERE check_id = (SELECT id FROM checks WHERE id = ? AND status = ?)').bind(replace.id, replace.status),
+      // A failed or skipped row stores no other answers; the guard keeps the child-first order if one ever does.
+      db.prepare('DELETE FROM check_runs WHERE check_id = (SELECT id FROM checks WHERE id = ? AND status = ?)').bind(replace.id, replace.status),
       db.prepare('DELETE FROM checks WHERE id = ? AND status = ?').bind(replace.id, replace.status),
     );
   }
@@ -254,14 +276,23 @@ async function storeCheck(env, row, engine, day, outcome, now, replace = null) {
       row.account_id, row.brand_id, row.prompt_id, engine, day, outcome.model ?? null, outcome.status, outcome.error ?? null,
       outcome.answer ?? null, outcome.named ?? null, outcome.recognised ?? null, outcome.latencyMs ?? null, outcome.costMicros ?? 0,
       outcome.namesSource ?? null, outcome.namesCostMicros ?? null,
-      outcome.mode ?? null, outcome.citations ? JSON.stringify(outcome.citations) : null, outcome.cited ?? null, now,
+      outcome.mode ?? null, outcome.citations ? JSON.stringify(outcome.citations) : null, outcome.cited ?? null,
+      runs ? runs.asked : null, runs ? runs.ok : null, runs ? runs.named ?? null : null, runs ? runs.recognised ?? null : null,
+      runs ? runs.cited ?? null : null, runs ? runs.position ?? null : null, runs ? runs.positionSum ?? null : null, runs ? runs.positionN ?? null : null,
+      now,
     ),
   );
+  for (const r of outcome.extraRuns || []) {
+    statements.push(db.prepare(INSERT_RUN).bind(
+      row.prompt_id, engine, day, r.runNo, r.status, r.error ?? null, r.answer ?? null, r.named ?? null, r.recognised ?? null, r.position ?? null,
+      r.citations ? JSON.stringify(r.citations) : null, r.cited ?? null, r.latencyMs ?? null, r.costMicros ?? 0, r.namesSource ?? null, r.namesCostMicros ?? null, now,
+    ));
+  }
   for (const m of outcome.mentions || []) {
-    statements.push(db.prepare(INSERT_MENTION).bind(row.prompt_id, engine, day, row.brand_id, day, m.name, m.tracked ? 1 : 0));
+    statements.push(db.prepare(INSERT_MENTION).bind(row.prompt_id, engine, day, row.brand_id, day, m.name, m.tracked ? 1 : 0, m.runNo ?? 1, m.position ?? null));
   }
   // A billed call counts toward usage (and both spend caps) even when its answer is not used (no_search_used).
-  if (ok || (outcome.costMicros ?? 0) > 0) statements.push(db.prepare(UPSERT_USAGE).bind(row.account_id, engine, day, outcome.costMicros ?? 0));
+  if (ok || usageMicros > 0) statements.push(db.prepare(UPSERT_USAGE).bind(row.account_id, engine, day, outcome.calls ?? 1, usageMicros));
   statements.push(db.prepare(UPSERT_ROLLUP).bind(
     row.brand_id, engine, day,
     ok && category ? 1 : 0, ok && category && outcome.named ? 1 : 0,
@@ -271,6 +302,9 @@ async function storeCheck(env, row, engine, day, outcome, now, replace = null) {
     searched && !category ? 1 : 0, searched && !category && outcome.recognised ? 1 : 0,
     searched && outcome.cited === 1 ? 1 : 0,
     outcome.mode === 'search' && outcome.status === 'failed' ? 1 : 0, outcome.mode === 'search' && outcome.status === 'skipped' ? 1 : 0,
+    searched && category && runs ? runs.ok : 0, searched && category && runs ? runs.named || 0 : 0,
+    searched && !category && runs ? runs.ok : 0, searched && !category && runs ? runs.recognised || 0 : 0,
+    searched && runs ? runs.cited || 0 : 0, searched && runs ? runs.positionSum || 0 : 0, searched && runs ? runs.positionN || 0 : 0,
   ));
   try {
     await db.batch(statements);
@@ -297,6 +331,50 @@ export function otherNames(answer, brand, competitors, listed) {
     if (!has(name)) out.push({ name, tracked: false });
   }
   return out;
+}
+
+// Positions in one answer (Phase 12B): the order in which the answer first names the brand and the other names it
+// gave (`names`: [{ name, aliases? }] or plain strings; firstMentionIndex's rules). Before counting, names that are the
+// same business are collapsed into one (sameBusiness: equal once case and punctuation are folded, or one containing
+// the other as whole words, such as "Example Books" and "Example Books & Tax"); a collapsed group is first named where
+// its earliest member is. The brand's position is 1 plus the businesses first named strictly before it: one first
+// named at the same place as the brand (a name overlapping the brand's) does not count as before it. Each name's own
+// position comes from the same ordering, counting the brand when it is named; names of one group share a position.
+// Returns { brand, names }: brand is null when the brand is not named; a name not found in the text (an AI-cleaned
+// name written differently, say) is null in `names` and placed nowhere. Brand questions have no position:
+// handleCheck does not call this for them.
+const foldName = s => ` ${String(s ?? '').normalize('NFC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()} `;
+export function sameBusiness(a, b) {
+  const x = foldName(a);
+  const y = foldName(b);
+  if (x.trim() === '' || y.trim() === '') return false;
+  return x === y || x.includes(y) || y.includes(x);
+}
+export function answerPositions(answer, brand, names) {
+  const at = x => firstMentionIndex(answer, typeof x === 'string' ? { name: x } : x);
+  const list = Array.isArray(names) ? names : [];
+  const label = x => (typeof x === 'string' ? x : (x && x.name) || '');
+  const brandAt = at(brand);
+  const nameAt = list.map(at);
+  // Groups of the same business (union-find over the names), each first named at its earliest member.
+  const parent = list.map((_, i) => i);
+  const root = i => (parent[i] === i ? i : (parent[i] = root(parent[i])));
+  for (let i = 0; i < list.length; i++) {
+    for (let j = i + 1; j < list.length; j++) if (sameBusiness(label(list[i]), label(list[j]))) parent[root(j)] = root(i);
+  }
+  const groupAt = new Map();
+  list.forEach((_, i) => {
+    if (nameAt[i] < 0) return;
+    const r = root(i);
+    groupAt.set(r, groupAt.has(r) ? Math.min(groupAt.get(r), nameAt[i]) : nameAt[i]);
+  });
+  const places = [...groupAt.values()];
+  if (brandAt >= 0) places.push(brandAt);
+  const place = i => (i < 0 ? null : 1 + places.filter(j => j < i).length);
+  return {
+    brand: place(brandAt),
+    names: list.map((_, i) => (nameAt[i] < 0 ? null : place(groupAt.get(root(i))))),
+  };
 }
 
 // One check message. Returns what happened: 'invalid', 'gone', 'duplicate', 'stopped', 'skipped', 'retry',
@@ -340,49 +418,124 @@ export async function handleCheck(env, body, message, deps = {}) {
       .results.map(c => ({ name: c.name, aliases: parseList(c.aliases_json) }))
     : [];
 
-  // A search that fails is retried and then stored as failed like any engine failure: it is never asked again
-  // without search, so every stored answer is a search answer.
-  const started = Date.now();
-  let result;
-  try {
-    result = await client.ask(env, row.text, fetchFn, { search: true });
-  } catch (e) {
-    const known = e && typeof e.retryable === 'boolean' && /^[a-z]+_[a-z0-9_]+$/.test(e.message);
+  // Phase 12B: the engine is asked runsFor(env, engine) times at once (RUNS_PER_CHECK), always with web search.
+  // - No ok answer: when every answer threw, the check is retried while any error is retryable and deliveries remain,
+  //   then stored failed (answer 1's error) with no check_runs; an answer the engine gave without searching makes it
+  //   skipped (no_search_used) with every answer's cost instead; a client that returned nothing, skipped (unconfigured).
+  // - At least one ok answer: the check is ok. Answer 1, the lowest-numbered ok answer, fills the checks columns;
+  //   the other answers, ok or not, go in check_runs as 2..N in the order they were asked; the run columns and the
+  //   *_runs counters add up the ok answers. A failed search is never asked again without search.
+  const runs = runsFor(env, engine);
+  const ask = async () => {
+    const started = Date.now();
+    try {
+      return { result: await client.ask(env, row.text, fetchFn, { search: true }), latencyMs: Date.now() - started };
+    } catch (e) {
+      throw Object.assign(new Error('ask_failed'), { cause: e, latencyMs: Date.now() - started });
+    }
+  };
+  const settled = await Promise.allSettled(Array.from({ length: runs }, ask));
+  const answers = settled.map(s => {
+    if (s.status === 'rejected') {
+      const e = s.reason && s.reason.cause;
+      const known = e && typeof e.retryable === 'boolean' && /^[a-z]+_[a-z0-9_]+$/.test(e.message);
+      return { kind: 'failed', error: known ? e.message : `${engine}_error`, retryable: Boolean(known && e.retryable), latencyMs: s.reason.latencyMs };
+    }
+    const { result, latencyMs } = s.value;
+    if (!result) return { kind: 'unconfigured', latencyMs };
+    const costMicros = estimateCostMicros(engine, result.pricedAs || result.model, result.usage, result.searches);
+    // An answer the engine reports it gave without searching (searched === false) is not a web search answer: it is
+    // kept with its cost, never counted as a result.
+    if (result.searched === false) return { kind: 'no_search_used', model: result.model, latencyMs, costMicros };
+    return { kind: 'ok', result, latencyMs, costMicros };
+  });
+  const oks = answers.filter(a => a.kind === 'ok');
+  const billed = answers.reduce((n, a) => n + (a.costMicros || 0), 0);
+
+  if (!oks.length) {
+    const unused = answers.find(a => a.kind === 'no_search_used');
+    if (unused) {
+      return store({ status: 'skipped', error: 'no_search_used', model: unused.model, latencyMs: unused.latencyMs, costMicros: billed,
+        calls: runs, runs: { asked: runs, ok: 0 } });
+    }
+    const failed = answers.filter(a => a.kind === 'failed');
+    if (!failed.length) return store({ status: 'skipped', error: 'unconfigured' });
     const attempts = Number(message && message.attempts) || 1;
-    if (known && e.retryable && attempts < MAX_ATTEMPTS) {
+    if (failed.some(a => a.retryable) && attempts < MAX_ATTEMPTS) {
       message.retry({ delaySeconds: RETRY_DELAYS[attempts - 1] ?? RETRY_DELAYS[RETRY_DELAYS.length - 1] });
       return 'retry';
     }
-    return store({ status: 'failed', error: known ? e.message : `${engine}_error`, latencyMs: Date.now() - started });
-  }
-  if (!result) return store({ status: 'skipped', error: 'unconfigured' });
-  const latencyMs = Date.now() - started;
-  const engineCost = estimateCostMicros(engine, result.pricedAs || result.model, result.usage, result.searches);
-  const citations = Array.isArray(result.citations) ? result.citations : [];
-  // An answer the engine reports it gave without searching (searched === false) is not a web search answer: it is
-  // stored skipped (no_search_used) with its cost, never counted as a result.
-  if (result.searched === false) {
-    return store({ status: 'skipped', error: 'no_search_used', model: result.model, latencyMs, costMicros: engineCost });
+    return store({ status: 'failed', error: failed[0].error, latencyMs: failed[0].latencyMs, runs: { asked: runs, ok: 0 } });
   }
 
-  // A category answer's other names: one call to NAMES_MODEL (names.js), falling back to the list-line rule. It
-  // never fails or retries the check. Its cost goes into the check's cost and so into usage_daily for this engine,
-  // which both spend caps read.
-  const found = category ? await extractNamesAI(env, result.answer, { brand, competitors }, fetchFn) : null;
-
+  // A category answer's other names: one call to NAMES_MODEL (names.js) per ok answer, at once, each falling back to
+  // the list-line rule. It never fails or retries the check. Its cost goes into the answer's cost and so into
+  // usage_daily for this engine, which both spend caps read.
+  const found = category
+    ? await Promise.all(oks.map(a => extractNamesAI(env, a.result.answer, { brand, competitors }, fetchFn)))
+    : oks.map(() => null);
+  const tracked = name => competitors.find(c => c.name === name) || { name };
+  const read = oks.map((a, i) => {
+    const { result } = a;
+    const citations = Array.isArray(result.citations) ? result.citations : [];
+    const names = category ? otherNames(result.answer, brand, competitors, found[i].names) : [];
+    const positions = category ? answerPositions(result.answer, brand, names.map(m => (m.tracked ? tracked(m.name) : m.name))) : null;
+    return {
+      answer: result.answer,
+      model: result.model,
+      named: category ? (isMentionedAny(result.answer, brand) ? 1 : 0) : null,
+      recognised: category ? null : (isRecognisedSearch(result.answer, brand, Array.isArray(result.citedSources) ? result.citedSources : []) ? 1 : 0),
+      position: positions ? positions.brand : null,
+      citations,
+      cited: citedBrand(citations, row.domain),
+      latencyMs: a.latencyMs,
+      costMicros: a.costMicros + (found[i] ? found[i].costMicros : 0),
+      namesSource: found[i] ? found[i].source : null,
+      namesCostMicros: found[i] ? found[i].costMicros : null,
+      names: names.map((m, j) => ({ ...m, position: positions ? positions.names[j] : null })),
+    };
+  });
+  const first = answers.indexOf(oks[0]);
+  const ordered = [answers[first], ...answers.filter((_, i) => i !== first)];
+  const extraRuns = ordered.slice(1).map((a, i) => {
+    const runNo = i + 2;
+    if (a.kind === 'ok') {
+      const r = read[oks.indexOf(a)];
+      return { runNo, status: 'ok', answer: r.answer, named: r.named, recognised: r.recognised, position: r.position,
+        citations: r.citations, cited: r.cited, latencyMs: r.latencyMs, costMicros: r.costMicros, namesSource: r.namesSource, namesCostMicros: r.namesCostMicros };
+    }
+    if (a.kind === 'failed') return { runNo, status: 'failed', error: a.error, latencyMs: a.latencyMs };
+    return { runNo, status: 'skipped', error: a.kind, latencyMs: a.latencyMs, costMicros: a.costMicros || 0 };
+  });
+  const one = read[0];
+  const sum = f => read.reduce((n, r) => n + f(r), 0);
+  const placed = read.filter(r => r.position !== null);
   return store({
     status: 'ok',
-    model: result.model,
-    answer: result.answer,
-    named: category ? (isMentionedAny(result.answer, brand) ? 1 : 0) : null,
-    recognised: category ? null : (isRecognisedSearch(result.answer, brand, Array.isArray(result.citedSources) ? result.citedSources : []) ? 1 : 0),
-    latencyMs,
-    costMicros: engineCost + (found ? found.costMicros : 0),
-    namesSource: found ? found.source : null,
-    namesCostMicros: found ? found.costMicros : null,
-    citations,
-    cited: citedBrand(citations, row.domain),
-    mentions: category ? otherNames(result.answer, brand, competitors, found.names) : [],
+    model: one.model,
+    answer: one.answer,
+    named: one.named,
+    recognised: one.recognised,
+    latencyMs: one.latencyMs,
+    costMicros: one.costMicros,
+    namesSource: one.namesSource,
+    namesCostMicros: one.namesCostMicros,
+    citations: one.citations,
+    cited: one.cited,
+    mentions: read.flatMap((r, i) => r.names.map(m => ({ ...m, runNo: ordered.indexOf(oks[i]) + 1 }))),
+    extraRuns,
+    calls: runs,
+    usageMicros: billed + found.reduce((n, f) => n + (f ? f.costMicros : 0), 0),
+    runs: {
+      asked: runs,
+      ok: read.length,
+      named: category ? sum(r => r.named) : null,
+      recognised: category ? null : sum(r => r.recognised),
+      cited: sum(r => (r.cited === 1 ? 1 : 0)),
+      position: one.position,
+      positionSum: placed.reduce((n, r) => n + r.position, 0),
+      positionN: placed.length,
+    },
   });
 }
 
@@ -427,7 +580,7 @@ export async function handleQueue(batch, env, ctx, deps = {}) {
       else if (body.kind === 'check') result = await handleCheck(env, body, message, deps);
       else if (body.kind === 'report') result = await handleReportMessage(env, body, deps);
       else if (body.kind === 'report-notice') result = await handleReportNotice(env, body, deps);
-      else if (body.kind === 'audit') result = await handleAuditMessage(env, body, deps);
+      else if (body.kind === 'audit') result = await handleAuditMessage(env, body, deps, message);
       else console.error('queue_unknown_kind');
       if (result !== 'retry') message.ack();
     } catch (e) {
@@ -448,24 +601,32 @@ const megabytes = bytes => `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 export async function buildDigest(env, now = Date.now(), day = dayOf(now - DAY_MS)) {
   const db = env.DB;
   const dayStart = Date.parse(`${day}T00:00:00Z`);
-  const [byStatus, pages, total, spend, names, searched, stale] = await db.batch([
+  const [byStatus, pages, total, spend, names, searched, stale, previews] = await db.batch([
     db.prepare('SELECT engine, status, error, COUNT(*) AS n FROM checks WHERE run_date = ? GROUP BY engine, status, error').bind(day),
     // Whole-number division: the page size is written into the SQL, because a bound number would make it a real.
     db.prepare(`SELECT COALESCE(SUM((n + ${FANOUT_PAGE - 1}) / ${FANOUT_PAGE}), 0) AS pages FROM (SELECT COUNT(DISTINCT prompt_id) AS n FROM checks WHERE run_date = ? GROUP BY brand_id)`)
       .bind(day),
     db.prepare('SELECT COUNT(*) AS n FROM checks'),
     db.prepare('SELECT engine, SUM(calls) AS calls, SUM(cost_micros) AS micros FROM usage_daily WHERE day = ? GROUP BY engine').bind(day),
+    // Name calls by source and their spend, over every answer (Phase 12B: answer 1 in checks, the others in check_runs).
     db.prepare(`SELECT SUM(names_source = 'ai') AS ai, SUM(names_source = 'rule') AS rule, COALESCE(SUM(names_cost_micros), 0) AS micros
-      FROM checks WHERE run_date = ?`).bind(day),
+      FROM (SELECT names_source, names_cost_micros FROM checks WHERE run_date = ?
+        UNION ALL SELECT r.names_source, r.names_cost_micros FROM check_runs r JOIN checks c ON c.id = r.check_id WHERE c.run_date = ?)`).bind(day, day),
     // Web search checks (every check since Phase 12A-2) by engine: how many, by status, their citations and how
-    // many cited the brand's own site.
+    // many cited the brand's own site; and (Phase 12B) the answers asked and the ok ones. A row without run columns
+    // (stored without asking, or before migration 0012) counts as one answer when ok, none otherwise.
     db.prepare(`SELECT engine, COUNT(*) AS n, SUM(status = 'ok') AS ok, SUM(status = 'failed') AS failed, SUM(status = 'skipped') AS skipped,
-        COALESCE(SUM(json_array_length(citations_json)), 0) AS citations, COALESCE(SUM(cited = 1), 0) AS cited
+        COALESCE(SUM(json_array_length(citations_json)), 0) AS citations, COALESCE(SUM(cited = 1), 0) AS cited,
+        COALESCE(SUM(COALESCE(runs, status = 'ok')), 0) AS answers, COALESCE(SUM(COALESCE(runs_ok, status = 'ok')), 0) AS answers_ok
       FROM checks WHERE run_date = ? AND mode = 'search' GROUP BY engine`).bind(day),
     // Free previews the cleanup marked stale (left processing or pending; worker/index.js), requested on the day or
     // the day before: no report was recorded, so the owner may follow up by hand.
     db.prepare("SELECT COUNT(*) AS n FROM audit_requests WHERE status = 'stale' AND created_at >= ? AND created_at < ?")
       .bind(dayStart - DAY_MS, dayStart + DAY_MS),
+    // Free preview spend on the day (Phase 12B: audit_requests.cost_micros, by the request's UTC day), which counts
+    // toward DAILY_SPEND_CAP_USD with the checks' spend, as each check reads it.
+    db.prepare('SELECT COALESCE(SUM(cost_micros), 0) AS micros FROM audit_requests WHERE created_at >= ? AND created_at < ?')
+      .bind(dayStart, dayStart + DAY_MS),
   ]);
   let leftOut = null;
   let planned = null;
@@ -495,6 +656,8 @@ export async function buildDigest(env, now = Date.now(), day = dayOf(now - DAY_M
   // ran out of deliveries (logged as "dead_letter fanout"), a run still in progress, or a setup changed since.
   if (planned === null) lines.push('Stored versus planned at the current setup: not available');
   else lines.push(`Stored versus planned at the current setup: ${all} of ${planned}${all < planned ? ` (${planned - all} missing)` : ''}`);
+  // Answers asked across the checks (Phase 12B: RUNS_PER_CHECK answers per check, each with live web search).
+  lines.push(`Answers: ${sum('answers')} (ok ${sum('answers_ok')}) across ${sum('n')} checks`);
   // Registry order (Claude first), then any engine id that is no longer in the registry.
   const known = ENGINES.map(e => e.id);
   const extra = [...new Set(byStatus.results.map(r => r.engine))].filter(id => !known.includes(id)).sort();
@@ -512,11 +675,14 @@ export async function buildDigest(env, now = Date.now(), day = dayOf(now - DAY_M
   lines.push(`Skipped, engine not configured: ${unconfigured}`);
   lines.push(`Skipped, engine cannot search (no_search): ${noSearch}`);
   lines.push(`Skipped, answered without searching (no_search_used): ${noSearchUsed}`);
-  lines.push(`Spend: ${dollars(spendTotal)} (estimated from token counts; DAILY_SPEND_CAP_USD is ${capOf(env.DAILY_SPEND_CAP_USD)})`);
+  // The spend line and the warning count the day's free previews too (Phase 12B), as the daily cap does.
+  const previewMicros = Number(previews.results[0] && previews.results[0].micros) || 0;
+  const daySpend = spendTotal + previewMicros;
+  lines.push(`Spend: ${dollars(daySpend)} (checks ${dollars(spendTotal)}; Free previews: ${dollars(previewMicros)}; estimated from token counts; DAILY_SPEND_CAP_USD is ${capOf(env.DAILY_SPEND_CAP_USD)})`);
   // Above DAILY_SPEND_WARN of the daily cap: a warning, before checks start being skipped by it.
   const dayCap = capOf(env.DAILY_SPEND_CAP_USD);
-  if (dayCap > 0 && spendTotal / 1e6 > DAILY_SPEND_WARN * dayCap) {
-    lines.push(`Spend is ${Math.round((spendTotal / 1e6 / dayCap) * 100)}% of the DAILY_SPEND_CAP_USD: above ${Math.round(DAILY_SPEND_WARN * 100)}%. At the cap, the day's remaining checks are skipped (cost_cap).`);
+  if (dayCap > 0 && daySpend / 1e6 > DAILY_SPEND_WARN * dayCap) {
+    lines.push(`Spend is ${Math.round((daySpend / 1e6 / dayCap) * 100)}% of the DAILY_SPEND_CAP_USD: above ${Math.round(DAILY_SPEND_WARN * 100)}%. At the cap, the day's remaining checks are skipped (cost_cap).`);
   }
   // Spend by engine on one line (every check is a web search check), from the same usage rows: no extra query.
   const byEngine = [...known, ...[...new Set(spend.results.map(r => r.engine))].filter(id => !known.includes(id)).sort()]
@@ -524,7 +690,7 @@ export async function buildDigest(env, now = Date.now(), day = dayOf(now - DAY_M
     .map(r => `${engineById(r.engine) ? engineById(r.engine).label : r.engine} ${dollars(r.micros)}`);
   lines.push(`Spend by engine: ${byEngine.length ? byEngine.join(', ') : 'none'}`);
   const n = names.results[0] || {};
-  lines.push(`Other names found by AI: ${n.ai || 0} checks; by the rule: ${n.rule || 0} checks. Name-cleaning spend: ${dollars(n.micros)} (part of the spend above)`);
+  lines.push(`Other names found by AI: ${n.ai || 0} answers; by the rule: ${n.rule || 0} answers. Name-cleaning spend: ${dollars(n.micros)} (part of the spend above)`);
   lines.push(leftOut === null
     ? 'Brands left out by DAILY_CHECK_CAP: not available'
     : `Brands left out by DAILY_CHECK_CAP (${Math.floor(capOf(env.DAILY_CHECK_CAP))} checks a day), at the current setup: ${leftOut}`);

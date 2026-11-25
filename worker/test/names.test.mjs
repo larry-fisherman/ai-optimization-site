@@ -201,7 +201,7 @@ test('daily check: a category answer’s other names come from the name call, it
 
   // The digest counts the sources and the name-cleaning spend.
   const digest = await buildDigest(env, NOW + 86400000, DAY);
-  assert.ok(digest.lines.includes('Other names found by AI: 1 checks; by the rule: 0 checks. Name-cleaning spend: $0.0001 (part of the spend above)'), digest.lines.join('\n'));
+  assert.ok(digest.lines.includes('Other names found by AI: 1 answers; by the rule: 0 answers. Name-cleaning spend: $0.0001 (part of the spend above)'), digest.lines.join('\n'));
 });
 
 test('daily check: a failed name call never fails or retries the check; the rule’s names are stored with source rule', async () => {

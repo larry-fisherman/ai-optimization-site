@@ -74,3 +74,22 @@ test('the self-serve routes (Phase 11A): customer-only, Origin-checked, with the
   assert.deepEqual(routes['/api/owner/brand/domain'].methods, ['POST']);
   assert.deepEqual(routes['/api/owner/brand/name'].methods, ['POST']);
 });
+
+test('cleanup (12B): a processing row goes stale an hour after its last claim (claimed_at), or after the request when it has none', async () => {
+  const { createD1 } = await import('./_d1.mjs');
+  const db = createD1();
+  const now = Date.UTC(2026, 10, 25, 3, 0, 0);
+  const HOUR = 3600000;
+  const add = (id, status, created_at, claimed_at) => db.prepare(
+    "INSERT INTO audit_requests (id, email, normalised_email, url, created_at, status, claimed_at) VALUES (?, 'a@b.test', 'a@b.test', 'https://a.example/', ?, ?, ?)",
+  ).bind(id, created_at, status, claimed_at).run();
+  await add(1, 'processing', now - 3 * HOUR, now - 2 * HOUR); // claimed two hours ago: stale
+  await add(2, 'processing', now - 3 * HOUR, now - 30 * 60000); // reclaimed half an hour ago: still processing
+  await add(3, 'processing', now - 2 * HOUR, null); // claimed before migration 0012: measured from the request
+  await add(4, 'processing', now - 30 * 60000, null);
+  await add(5, 'pending', now - 25 * HOUR, null);
+  await add(6, 'sent', now - 3 * HOUR, now - 3 * HOUR);
+  await cleanup({ DB: db }, now);
+  const statuses = (await db.prepare('SELECT id, status FROM audit_requests ORDER BY id').all()).results.map(r => r.status);
+  assert.deepEqual(statuses, ['stale', 'processing', 'stale', 'processing', 'stale', 'sent']);
+});

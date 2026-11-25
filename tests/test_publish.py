@@ -269,6 +269,9 @@ class Guardrails(unittest.TestCase):
             # check-days var (Growth, Pro and Enterprise are checked every day).
             self.assertEqual(env_vars['CHECK_DAYS_STARTER'], '1,3,5')
             self.assertEqual([k for k in env_vars if k.startswith('CHECK_DAYS')], ['CHECK_DAYS_STARTER'])
+            # Three answers per check on every plan (Phase 12B, O-Q2); one var, no per-tier value.
+            self.assertEqual(env_vars['RUNS_PER_CHECK'], '3')
+            self.assertEqual([k for k in env_vars if k.startswith('RUNS_PER_CHECK')], ['RUNS_PER_CHECK'])
             # Spend caps per account per month by plan (Phase 12A-3: Starter 15 questions with web search on three days
             # a week; about 1.3 times the estimated spend).
             self.assertEqual([env_vars[k] for k in ('COST_CAP_USD_STARTER', 'COST_CAP_USD_GROWTH', 'COST_CAP_USD_PRO')], ['30', '105', '240'])

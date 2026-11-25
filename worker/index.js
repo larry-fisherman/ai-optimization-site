@@ -126,7 +126,9 @@ export async function handleRequest(request, env, ctx) {
 // after the request, or still pending a day after it, they are marked stale. A stale row still counts toward the
 // requester's limits (only failed rows do not: an email may have gone out), the digest counts them for the owner,
 // and a late final update still lands it as sent or failed. In the same batch as the old-row delete, so the cleanup
-// is still two D1 calls. (Reclaiming a stale row needs a claimed_at column: deferred to migration 0012.)
+// is still two D1 calls. Phase 12B (migrations/0012_runs.sql): the hour is measured from claimed_at, the last claim
+// (a redelivery may reclaim a row after 10 minutes, worker/lib/audit.js), or from the request on a row claimed before
+// that migration.
 const STALE_PROCESSING_MS = 60 * 60 * 1000;
 const STALE_PENDING_MS = 24 * 60 * 60 * 1000;
 
@@ -135,7 +137,7 @@ export async function cleanup(env, now = Date.now()) {
   await env.DB.batch([
     env.DB.prepare('DELETE FROM audit_requests WHERE created_at < ?').bind(cutoff),
     env.DB.prepare(`UPDATE audit_requests SET status = 'stale'
-      WHERE (status = 'processing' AND created_at < ?) OR (status = 'pending' AND created_at < ?)`).bind(now - STALE_PROCESSING_MS, now - STALE_PENDING_MS),
+      WHERE (status = 'processing' AND COALESCE(claimed_at, created_at) < ?) OR (status = 'pending' AND created_at < ?)`).bind(now - STALE_PROCESSING_MS, now - STALE_PENDING_MS),
   ]);
   await env.DB.prepare('DELETE FROM rate_limits WHERE window_start < ?').bind(now - 24 * 60 * 60 * 1000).run();
 }

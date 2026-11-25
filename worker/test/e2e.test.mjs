@@ -341,6 +341,7 @@ test('the 03:00 cron sends the owner a digest whose text shows the counts', asyn
     // Claude and Gemini also cite the brand's own site.
     "Checks: 15 (ok 15, failed 0, skipped 0), all with live web search; citations: 17; checks citing the brand's own site: 2",
     'Stored versus planned at the current setup: 15 of 15',
+    'Answers: 15 (ok 15) across 15 checks',
     `Claude: 5 ok, 0 failed, 0 skipped, spend ${spend(5 * COST.anthropic)}`,
     `ChatGPT (via API): 5 ok, 0 failed, 0 skipped, spend ${spend(5 * COST.openai)}`,
     `Gemini: 5 ok, 0 failed, 0 skipped, spend ${spend(5 * COST.gemini)}`,
@@ -349,10 +350,10 @@ test('the 03:00 cron sends the owner a digest whose text shows the counts', asyn
     'Skipped, engine not configured: 0',
     'Skipped, engine cannot search (no_search): 0',
     'Skipped, answered without searching (no_search_used): 0',
-    `Spend: ${spend(5 * (COST.anthropic + COST.openai + COST.gemini))} (estimated from token counts; DAILY_SPEND_CAP_USD is 3)`,
+    `Spend: ${spend(5 * (COST.anthropic + COST.openai + COST.gemini))} (checks ${spend(5 * (COST.anthropic + COST.openai + COST.gemini))}; Free previews: $0.0000; estimated from token counts; DAILY_SPEND_CAP_USD is 3)`,
     `Spend by engine: Claude ${spend(5 * COST.anthropic)}, ChatGPT (via API) ${spend(5 * COST.openai)}, Gemini ${spend(5 * COST.gemini)}`,
     // NAMES_MODEL is not set until the name-cleaning test at the end: the 12 category checks used the rule.
-    'Other names found by AI: 0 checks; by the rule: 12 checks. Name-cleaning spend: $0.0000 (part of the spend above)',
+    'Other names found by AI: 0 answers; by the rule: 12 answers. Name-cleaning spend: $0.0000 (part of the spend above)',
     'Brands left out by DAILY_CHECK_CAP (60 checks a day), at the current setup: 0',
     'Free previews left unfinished (stale), requested 2026-11-15 or 2026-11-16: 0',
     'Rows in checks: 75',

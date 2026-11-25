@@ -7,7 +7,7 @@ import { parseEmail, parseBrand, accountEmailKey, cleanText, MAX_PROMPT } from '
 import { ENGINE_IDS, engineById, configured } from './engines/index.js';
 import { estimateCostMicros } from './engines/pricing.js';
 import {
-  ACCOUNT_TIERS, ACCOUNT_STATUSES, RUN_STATUSES, limitsFor, enginesFor, parseLimits, overLimit, canRun,
+  ACCOUNT_TIERS, ACCOUNT_STATUSES, RUN_STATUSES, limitsFor, enginesFor, parseLimits, overLimit, canRun, MAX_RUNS,
 } from './plans.js';
 import { enqueueDaily, sendDigest, dayOf, isDay } from './pipeline.js';
 import { cleanupTracking } from './retention.js';
@@ -391,6 +391,11 @@ export async function handleAdminAccount(request, env, ctx, deps = {}) {
 // is asked without search: an owner diagnostic only (tools/admin.mjs sends search: true unless --plain).
 // 200 { ok: false, error: 'unconfigured' } when the engine's key or model var is empty;
 // 502 { ok: false, error: '<engine>_<code>' } when the engine fails.
+// Phase 12B: an optional `runs` (a whole number 1 to MAX_RUNS, cut to the engine's maxRuns when it has one) asks that
+// many times at once, as a daily check does with RUNS_PER_CHECK, and answers { ok, engine, label, runs, answers,
+// costMicros, latencyMs }: answers in the order asked, each { ok: true, model, answer, usage, costMicros, latencyMs }
+// (with mode, citations and searches when searching) or { ok: false, error }; costMicros is their sum. 502 with
+// answer 1's error when every answer failed. Without `runs` the answer is as before.
 export async function handleAdminProbe(request, env, ctx, deps = {}) {
   const denied = requireAdmin(request, env);
   if (denied) return denied;
@@ -403,7 +408,10 @@ export async function handleAdminProbe(request, env, ctx, deps = {}) {
   if (prompt.length < 1 || prompt.length > MAX_PROMPT) return invalid('invalid_prompt');
   if (read.body.search !== undefined && typeof read.body.search !== 'boolean') return invalid('invalid_search');
   const search = read.body.search === true;
+  const runs = read.body.runs;
+  if (runs !== undefined && !(Number.isInteger(runs) && runs >= 1 && runs <= MAX_RUNS)) return invalid('invalid_runs', { max: MAX_RUNS });
   if (!configured(env, engine.id)) return jsonResponse({ ok: false, error: 'unconfigured' }, 200);
+  if (runs !== undefined) return probeRuns(env, engine, prompt, search, Math.min(runs, Number.isInteger(engine.maxRuns) ? engine.maxRuns : MAX_RUNS), fetchFn);
   const started = Date.now();
   let result;
   try {
@@ -426,6 +434,50 @@ export async function handleAdminProbe(request, env, ctx, deps = {}) {
   };
   if (search) Object.assign(out, { mode: 'search', citations: result.citations || [], searches: result.searches || 0 });
   return jsonResponse(out, 200);
+}
+
+const probeCode = (engine, e) => (e && typeof e.retryable === 'boolean' && /^[a-z]+_[a-z0-9_]+$/.test(e.message) ? e.message : `${engine.id}_error`);
+
+// The probe with `runs` (Phase 12B): `n` answers at once. Stores nothing; logs error codes only.
+async function probeRuns(env, engine, prompt, search, n, fetchFn) {
+  const started = Date.now();
+  const one = async () => {
+    const t0 = Date.now();
+    let result;
+    try {
+      result = await engine.ask(env, prompt, fetchFn, { search });
+    } catch (e) {
+      const code = probeCode(engine, e);
+      console.error('admin_probe_failed', code);
+      return { ok: false, error: code };
+    }
+    if (!result) return { ok: false, error: 'unconfigured' };
+    const out = {
+      ok: true,
+      model: result.model,
+      answer: result.answer,
+      usage: result.usage,
+      costMicros: estimateCostMicros(engine.id, result.pricedAs || result.model, result.usage, search ? result.searches : 0),
+      latencyMs: Date.now() - t0,
+    };
+    if (search) Object.assign(out, { mode: 'search', citations: result.citations || [], searches: result.searches || 0 });
+    return out;
+  };
+  const answers = await Promise.all(Array.from({ length: n }, one));
+  if (answers.every(a => !a.ok)) {
+    return answers.every(a => a.error === 'unconfigured')
+      ? jsonResponse({ ok: false, error: 'unconfigured' }, 200)
+      : jsonResponse({ ok: false, error: answers.find(a => a.error !== 'unconfigured').error }, 502);
+  }
+  return jsonResponse({
+    ok: true,
+    engine: engine.id,
+    label: engine.label,
+    runs: n,
+    answers,
+    costMicros: answers.reduce((t, a) => t + (a.costMicros || 0), 0),
+    latencyMs: Date.now() - started,
+  }, 200);
 }
 
 export const TRIGGER_JOBS = Object.freeze(['daily', 'cleanup', 'digest', 'monthly']);

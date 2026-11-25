@@ -1,9 +1,16 @@
 // Retention for the daily-check tables, run from the 03:00 cron after the existing cleanup(). Every delete is
 // chunked and every round is one db.batch, so a run stays well inside D1's 50 queries per invocation: at most
 // RAW_ROUNDS + 1 + 1 + PURGE_ROUNDS D1 calls. One night deletes at most NIGHT_CHECKS checks (plus their
-// mentions) across the raw pass and the account purge together, because deletes count toward D1 Free's
-// 100,000 rows written a day and the 06:00 checks need that allowance too; a backlog continues the next night.
-// The foreign keys have no ON DELETE, so deletes go child-first. Expired sign-in links and sessions
+// mentions and check_runs) across the raw pass and the account purge together; a backlog continues the next night.
+// Rows written (deletes count): before Phase 12B a check was about 1 row plus about 8 mentions, so 5,000 checks were
+// about 45,000 rows, inside D1 Free's 100,000 a day with room for the 06:00 checks. Since 12B (RUNS_PER_CHECK 3) a
+// check is about 1 + 2 check_runs + 3 x 8 mentions, about 27 rows, so a full night is about 135,000 rows deleted,
+// and each 3-answer check also writes about 3 times the rows it did. That is past D1 Free's daily allowance, which is
+// why 12B needs Workers Paid (D1 Paid has no daily row cap: 50 million rows written a month included, then billed per
+// million). On Paid a full night is about 4 million rows a month, so NIGHT_CHECKS stays 5,000: it now bounds the
+// night's work rather than a daily allowance. (Raising it later is a cost decision, not a limit.)
+// The foreign keys have no ON DELETE, so deletes go child-first: mentions, check_runs (answers 2..N, Phase 12B), then
+// checks. Expired sign-in links and sessions
 // (migrations/0005_auth.sql) are deleted on every run, whatever the retention vars say: they ride in the daily
 // counts' batch, so they cost no D1 call of their own, and get their own batch only when that part is off. Help
 // requests (migrations/0011_self_serve.sql) resolved more than HELP_RETENTION_DAYS ago ride in the same batch, and an
@@ -43,7 +50,7 @@ export async function cleanupTracking(env, now = Date.now()) {
   const subDays = retentionDays(env.SUBSCRIPTION_RETENTION_DAYS, 'SUBSCRIPTION_RETENTION_DAYS');
   const subCutoff = subDays ? now - subDays * DAY_MS : null;
 
-  // Raw answers: the names they gave, then the checks, oldest first.
+  // Raw answers: the names they gave, the other answers (check_runs), then the checks, oldest first.
   let budget = NIGHT_CHECKS; // checks this run may still delete
   const rawDays = retentionDays(env.RAW_RETENTION_DAYS, 'RAW_RETENTION_DAYS');
   if (rawDays) {
@@ -51,8 +58,9 @@ export async function cleanupTracking(env, now = Date.now()) {
     for (let round = 0; round < RAW_ROUNDS && budget > 0; round++) {
       const size = Math.min(RAW_CHUNK, budget);
       const oldest = `SELECT id FROM checks WHERE run_date < ? ORDER BY id LIMIT ${size}`;
-      const [, checks] = await db.batch([
+      const [, , checks] = await db.batch([
         db.prepare(`DELETE FROM mentions WHERE check_id IN (${oldest})`).bind(cutoff),
+        db.prepare(`DELETE FROM check_runs WHERE check_id IN (${oldest})`).bind(cutoff),
         db.prepare(`DELETE FROM checks WHERE id IN (${oldest})`).bind(cutoff),
       ]);
       out.rounds += 1;
@@ -104,7 +112,8 @@ export async function cleanupTracking(env, now = Date.now()) {
 
   // Everything for accounts that have not been runnable for longer than the period (accounts.inactive_since)
   // and whose status is not runnable now: the delete cannot be undone, so a stale inactive_since on an active
-  // account is never enough. Each round removes up to RAW_CHUNK of the account's checks with their mentions;
+  // account is never enough. Each round removes up to RAW_CHUNK of the account's checks with their mentions and
+  // check_runs;
   // the smaller tables (team notes and monthly reports included), the account's sessions, sign-in links and help
   // requests and the account row go in the round that finds no checks left.
   const goneDays = retentionDays(env.CANCELLED_RETENTION_DAYS, 'CANCELLED_RETENTION_DAYS');
@@ -125,6 +134,7 @@ export async function cleanupTracking(env, now = Date.now()) {
         const chunk = `SELECT id FROM checks WHERE account_id = ? ORDER BY id LIMIT ${Math.min(RAW_CHUNK, budget)}`;
         const statements = [
           db.prepare(`DELETE FROM mentions WHERE check_id IN (${chunk})`).bind(id),
+          db.prepare(`DELETE FROM check_runs WHERE check_id IN (${chunk})`).bind(id),
           db.prepare(`DELETE FROM checks WHERE id IN (${chunk})`).bind(id),
           db.prepare(`DELETE FROM daily_rollups WHERE brand_id IN (${brands}) AND ${empty}`).bind(id, id),
           db.prepare(`DELETE FROM usage_daily WHERE account_id = ? AND ${empty}`).bind(id, id),
@@ -146,8 +156,8 @@ export async function cleanupTracking(env, now = Date.now()) {
             AND NOT EXISTS (SELECT 1 FROM accounts WHERE customer_id = ?)`).bind(customer, ...RUN_STATUSES, customer));
         }
         const results = await db.batch(statements);
-        budget -= results[1].meta.changes;
-        out.rawChecks += results[1].meta.changes;
+        budget -= results[2].meta.changes;
+        out.rawChecks += results[2].meta.changes;
         done = results[accountAt].meta.changes > 0;
         if (statements.length > accountAt + 1) out.subscriptions += results[accountAt + 1].meta.changes;
       }

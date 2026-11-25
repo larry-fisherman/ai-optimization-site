@@ -471,7 +471,9 @@ test('check: a category prompt stores the answer, named, the other names, usage 
   assert.deepEqual(await rows(env, 'SELECT * FROM usage_daily'), [{ account_id: 1, engine: 'anthropic', day: DAY, calls: 1, cost_micros: 127 }]);
   assert.deepEqual(await rows(env, 'SELECT * FROM daily_rollups'), [
     { brand_id: 1, engine: 'anthropic', day: DAY, category_checks: 1, named: 1, brand_checks: 0, recognised: 0, failed: 0, skipped: 0,
-      search_category_checks: 1, search_named: 1, search_brand_checks: 0, search_recognised: 0, cited: 0, search_failed: 0, search_skipped: 0 },
+      search_category_checks: 1, search_named: 1, search_brand_checks: 0, search_recognised: 0, cited: 0, search_failed: 0, search_skipped: 0,
+      // Phase 12B: the answer counters (one answer: RUNS_PER_CHECK is unset here, so 1) and the brand's position.
+      category_runs: 1, named_runs: 1, brand_runs: 0, recognised_runs: 0, cited_runs: 0, position_sum: 1, position_n: 1 },
   ]);
   // Every check is a web search check (Phase 12A-2): asked with the search tool; this answer cited nothing.
   assert.ok(Array.isArray(calls[0][1].tools) && calls[0][1].tools.length === 1, 'asked with web search');
@@ -899,6 +901,7 @@ test('digest: counts by engine and status, spend, brands left out, rows and the 
     'Daily checks for 2026-11-14 (UTC)',
     "Checks: 8 (ok 4, failed 2, skipped 2), all with live web search; citations: 0; checks citing the brand's own site: 0",
     'Stored versus planned at the current setup: 8 of 0',
+    'Answers: 4 (ok 4) across 8 checks',
     'Claude: 2 ok, 0 failed, 0 skipped, spend $0.0025',
     'ChatGPT (via API): 1 ok, 1 failed, 0 skipped, spend $0.0003',
     'Perplexity: 0 ok, 0 failed, 2 skipped, spend $0.0000',
@@ -908,9 +911,9 @@ test('digest: counts by engine and status, spend, brands left out, rows and the 
     'Skipped, engine not configured: 1',
     'Skipped, engine cannot search (no_search): 0',
     'Skipped, answered without searching (no_search_used): 0',
-    'Spend: $0.0031 (estimated from token counts; DAILY_SPEND_CAP_USD is 20)',
+    'Spend: $0.0031 (checks $0.0031; Free previews: $0.0000; estimated from token counts; DAILY_SPEND_CAP_USD is 20)',
     'Spend by engine: Claude $0.0025, ChatGPT (via API) $0.0003, Gemini $0.0004',
-    'Other names found by AI: 0 checks; by the rule: 0 checks. Name-cleaning spend: $0.0000 (part of the spend above)',
+    'Other names found by AI: 0 answers; by the rule: 0 answers. Name-cleaning spend: $0.0000 (part of the spend above)',
     'Brands left out by DAILY_CHECK_CAP (5 checks a day), at the current setup: 1',
     'Free previews left unfinished (stale), requested 2026-11-13 or 2026-11-14: 0',
     'Rows in checks: 9',
@@ -959,7 +962,7 @@ test('digest: database size when D1 reports it, the Workers Paid line above 7,00
   const empty = makeEnv();
   const quiet = (await buildDigest(empty, NOW)).lines;
   assert.equal(quiet[1], "Checks: 0 (ok 0, failed 0, skipped 0), all with live web search; citations: 0; checks citing the brand's own site: 0");
-  assert.equal(quiet.length, 16, 'no engine lines and no Workers Paid line');
+  assert.equal(quiet.length, 17, 'no engine lines and no Workers Paid line');
   assert.equal(quiet[2], 'Stored versus planned at the current setup: 0 of 0');
   assert.equal(lines[2], 'Stored versus planned at the current setup: 2400 of 1200');
   assert.ok(!quiet.some(l => /Workers Paid/.test(l)));
@@ -1694,4 +1697,443 @@ test('digest (12A-2 re-review): free previews the cleanup marked stale, requeste
   const { lines } = await buildDigest({ ...env, DB: db }, NOW, day);
   assert.equal(db.counter.calls, 2, 'still one batch and the plan query');
   assert.ok(lines.includes('Free previews left unfinished (stale), requested 2026-11-13 or 2026-11-14: 2'), lines.join('\n'));
+});
+
+// --- Phase 12B: three answers per check ---
+
+test('daily spend cap (12B): the day\'s free preview spend (audit_requests.cost_micros) counts with usage_daily in the same query; other days\' previews do not', async () => {
+  const never = { fetch: async () => { throw new Error('must not be called'); }, now: NOW };
+  const env = makeEnv({ DAILY_SPEND_CAP_USD: '1' });
+  await setup(env, SEED);
+  const preview = (createdAt, micros) => env.DB.prepare(
+    "INSERT INTO audit_requests (email, normalised_email, url, created_at, status, cost_micros) VALUES ('a@b.test', 'a@b.test', 'https://a.example/', ?, 'sent', ?)",
+  ).bind(createdAt, micros).run();
+  const dayStart = Date.parse(`${DAY}T00:00:00Z`);
+  await preview(dayStart - 1, 900000); // the day before: not counted
+  await preview(dayStart + 24 * 3600000, 900000); // the day after: not counted
+  await preview(dayStart, 600000);
+  await preview(dayStart + 3600000, null); // a row from before migration 0012
+  await env.DB.prepare("INSERT INTO usage_daily (account_id, engine, day, calls, cost_micros) VALUES (1, 'openai', ?, 1, 399000)").bind(DAY).run();
+  assert.equal(await handleCheck(env, CHECK, fakeMessage(CHECK), { fetch: async () => claudeOk('An answer.'), now: NOW }), 'ok', 'just under the cap');
+  // Now 999,127 of 1,000,000 (the check cost 127). One more preview that day pushes the total over: the next check is
+  // skipped before any call, still in 2 D1 calls.
+  await preview(dayStart + 7200000, 1000);
+  const second = { ...CHECK, promptId: 2 };
+  const db = countD1(env.DB);
+  assert.equal(await handleCheck({ ...env, DB: db }, second, fakeMessage(second), never), 'skipped');
+  assert.equal(db.counter.calls, 2);
+  assert.deepEqual(await rows(env, 'SELECT prompt_id, status, error FROM checks ORDER BY id'), [
+    { prompt_id: 1, status: 'ok', error: null }, { prompt_id: 2, status: 'skipped', error: 'cost_cap' },
+  ]);
+});
+
+test('positions (12B): firstMentionIndex follows isMentionedAny; the brand\'s position is 1 plus the names first named before it', async () => {
+  const { firstMentionIndex } = await import('../lib/findings.js');
+  const { answerPositions } = await import('../lib/pipeline.js');
+  const B = { name: 'Sample Ledger Co.', aliases: ['Sample Ledger', 'SLC'], domain: 'sampleledger.example' };
+  const names = [{ name: 'Example Books & Tax', aliases: ['Example Books'] }, 'Harbour Lane Accounts', 'Quayside Tax Help'];
+  // The index agrees with isMentionedAny on every answer below, and is the earliest of name, alias and domain.
+  const cases = [
+    '1. **Sample Ledger Co.** - local\n2. **Example Books** - another',
+    '1. **Example Books & Tax** - one\n2. **Harbour Lane Accounts** - two\n3. **Sample Ledger** - three',
+    '1. **Harbour Lane Accounts** - one\n2. **Quayside Tax Help** - two\n\nYou could also try Sample Ledger, a smaller firm.',
+    'Try SLC or Example Books.',
+    'Example Books is good; see also www.sampleledger.example for another.',
+    'Example Books & Tax and Harbour Lane Accounts are the best known.',
+    'Try slc, pineapplesampleledger.example or shop.sampleledger.example.',
+  ];
+  for (const text of cases) assert.equal(firstMentionIndex(text, B) >= 0, isMentionedAny(text, B), text);
+  assert.equal(firstMentionIndex('Ask Sample Ledger (sampleledger.example).', B), 4);
+  assert.equal(firstMentionIndex('See sampleledger.example or Sample Ledger.', B), 4);
+  assert.equal(firstMentionIndex('Nothing here.', B), -1);
+  assert.equal(firstMentionIndex('x', {}), -1);
+
+  // First in the list.
+  assert.deepEqual(answerPositions(cases[0], B, names), { brand: 1, names: [2, null, null] });
+  // Third, after two list items.
+  assert.deepEqual(answerPositions(cases[1], B, names), { brand: 3, names: [1, 2, null] });
+  // In prose after the list: after both listed names.
+  assert.deepEqual(answerPositions(cases[2], B, names), { brand: 3, names: [null, 1, 2] });
+  // A short alias in its own case.
+  assert.deepEqual(answerPositions(cases[3], B, names), { brand: 1, names: [2, null, null] });
+  // The domain only.
+  assert.deepEqual(answerPositions(cases[4], B, names), { brand: 2, names: [1, null, null] });
+  // Not named: null, and the names keep their own order.
+  assert.deepEqual(answerPositions(cases[5], B, names), { brand: null, names: [1, 2, null] });
+  assert.deepEqual(answerPositions(cases[6], B, ['Quayside Tax Help']), { brand: null, names: [null] });
+  assert.deepEqual(answerPositions('', B, []), { brand: null, names: [] });
+});
+
+// Answers by call: the n-th engine call (0-based) gets texts[n] (a string, or a Response to return as is). Name calls
+// (NAMES_MODEL, recognised by their output_config) answer with the names found in `names[text]`, or none.
+function multiFetch(texts, { names = {}, log = [] } = {}) {
+  let n = 0;
+  return async (url, init) => {
+    const body = JSON.parse(init.body);
+    if (body.output_config) {
+      log.push('names');
+      const answer = body.messages[0].content;
+      const list = Object.entries(names).find(([k]) => answer.includes(k));
+      return json({ model: 'claude-haiku-5-5', stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify({ names: list ? list[1] : [] }) }], usage: { input_tokens: 200, output_tokens: 20 } });
+    }
+    log.push('engine');
+    const t = texts[n++];
+    return t instanceof Response ? t : claudeCited(t, String(t).includes('sampleledger') ? OWN : ['https://directory.test/x']);
+  };
+}
+const RUN3 = { RUNS_PER_CHECK: '3' };
+const ANSWER_COST = Math.ceil(66 * 0.10 + 240 * 0.50); // 127: claudeCited's usage, no search fee
+const NAMES_COST = Math.ceil(200 * 0.10 + 20 * 0.50); // 30
+
+test('check (12B): 3 ok answers: answer 1 in checks, answers 2 and 3 in check_runs, mentions per answer with positions, run columns and counters; 3 D1 calls; subrequests at most 2 x runs', async () => {
+  const env = makeEnv({ ...RUN3, NAMES_MODEL: 'claude-haiku-5-5' });
+  await setup(env, SEED);
+  const db = countD1(env.DB);
+  const log = [];
+  const texts = [
+    '1. **Sample Ledger** - local (sampleledger.example)\n2. **Example Books** - another',
+    '1. **Harbour Lane Accounts** - one\n2. **Example Books** - two\n3. **Sample Ledger Co.** - three',
+    '1. **Harbour Lane Accounts** - one\n2. **Quayside Tax Help** - two',
+  ];
+  const fetchFn = multiFetch(texts, { log, names: { 'Quayside': ['Harbour Lane Accounts', 'Quayside Tax Help'], 'three': ['Harbour Lane Accounts'] } });
+  assert.equal(await handleCheck({ ...env, DB: db }, CHECK, fakeMessage(CHECK), { fetch: fetchFn, now: NOW }), 'ok');
+  assert.equal(db.counter.calls, 3, 'load, competitors, one batch: unchanged');
+  assert.equal(log.filter(x => x === 'engine').length, 3);
+  assert.equal(log.filter(x => x === 'names').length, 3, 'one name call per ok category answer');
+  assert.ok(log.length <= 2 * 3, 'subrequests at most 2 x runs (plus the D1 calls)');
+
+  const [check] = await rows(env, 'SELECT id, status, answer, named, cited, cost_micros, names_source, names_cost_micros, runs, runs_ok, runs_named, runs_recognised, runs_cited, position, position_sum, position_n FROM checks');
+  assert.deepEqual(check, {
+    id: check.id, status: 'ok', answer: texts[0], named: 1, cited: 1, cost_micros: ANSWER_COST + NAMES_COST, names_source: 'ai', names_cost_micros: NAMES_COST,
+    runs: 3, runs_ok: 3, runs_named: 2, runs_recognised: null, runs_cited: 1, position: 1, position_sum: 1 + 3, position_n: 2,
+  });
+  assert.deepEqual(await rows(env, 'SELECT run_no, names_cost_micros FROM check_runs ORDER BY run_no'), [{ run_no: 2, names_cost_micros: NAMES_COST }, { run_no: 3, names_cost_micros: NAMES_COST }]);
+  // The digest's name line counts every answer's name call and its spend (answer 1 in checks, the others in check_runs).
+  assert.ok((await buildDigest(env, NOW, DAY)).lines.includes('Other names found by AI: 3 answers; by the rule: 0 answers. Name-cleaning spend: $0.0001 (part of the spend above)'));
+  const runs = await rows(env, 'SELECT check_id, run_no, status, error, answer, named, recognised, position, citations_json, cited, cost_micros, names_source, created_at FROM check_runs ORDER BY run_no');
+  assert.deepEqual(runs.map(r => ({ ...r, citations_json: JSON.parse(r.citations_json) })), [
+    { check_id: check.id, run_no: 2, status: 'ok', error: null, answer: texts[1], named: 1, recognised: null, position: 3, citations_json: [{ url: 'https://directory.test/x', domain: 'directory.test', title: 'A source' }], cited: 0, cost_micros: ANSWER_COST + NAMES_COST, names_source: 'ai', created_at: NOW },
+    { check_id: check.id, run_no: 3, status: 'ok', error: null, answer: texts[2], named: 0, recognised: null, position: null, citations_json: [{ url: 'https://directory.test/x', domain: 'directory.test', title: 'A source' }], cited: 0, cost_micros: ANSWER_COST + NAMES_COST, names_source: 'ai', created_at: NOW },
+  ]);
+  // Answer 1 named Example Books (a competitor, by its alias); answer 2 named Harbour Lane first, then Example Books, then
+  // the brand; answer 3 named Harbour Lane and Quayside.
+  assert.deepEqual(await rows(env, 'SELECT check_id, run_no, name, tracked, position FROM mentions ORDER BY run_no, position'), [
+    { check_id: check.id, run_no: 1, name: 'Example Books & Tax', tracked: 1, position: 2 },
+    { check_id: check.id, run_no: 2, name: 'Harbour Lane Accounts', tracked: 0, position: 1 },
+    { check_id: check.id, run_no: 2, name: 'Example Books & Tax', tracked: 1, position: 2 },
+    { check_id: check.id, run_no: 3, name: 'Harbour Lane Accounts', tracked: 0, position: 1 },
+    { check_id: check.id, run_no: 3, name: 'Quayside Tax Help', tracked: 0, position: 2 },
+  ]);
+  // usage_daily: three calls and every answer's cost; the rollup's legacy counters count answer 1, the *_runs the answers.
+  assert.deepEqual(await rows(env, 'SELECT calls, cost_micros FROM usage_daily'), [{ calls: 3, cost_micros: 3 * (ANSWER_COST + NAMES_COST) }]);
+  assert.deepEqual(await rows(env, 'SELECT category_checks, named, cited, search_category_checks, search_named, category_runs, named_runs, brand_runs, recognised_runs, cited_runs, position_sum, position_n FROM daily_rollups'), [
+    { category_checks: 1, named: 1, cited: 1, search_category_checks: 1, search_named: 1, category_runs: 3, named_runs: 2, brand_runs: 0, recognised_runs: 0, cited_runs: 1, position_sum: 4, position_n: 2 },
+  ]);
+
+  // A brand question: recognised per answer, no positions, no names.
+  const brandCheck = { ...CHECK, promptId: 2 };
+  const brandTexts = ['Sample Ledger Co. (sampleledger.example) keeps books.', "I couldn't find information about Sample Ledger Co.", 'Sample Ledger Co. keeps books, per sampleledger.example.'];
+  assert.equal(await handleCheck(env, brandCheck, fakeMessage(brandCheck), { fetch: multiFetch(brandTexts), now: NOW }), 'ok');
+  assert.deepEqual(await rows(env, 'SELECT recognised, runs, runs_ok, runs_named, runs_recognised, runs_cited, position, position_sum, position_n FROM checks WHERE prompt_id = 2'), [
+    { recognised: 1, runs: 3, runs_ok: 3, runs_named: null, runs_recognised: 2, runs_cited: 2, position: null, position_sum: 0, position_n: 0 },
+  ]);
+  assert.deepEqual(await rows(env, 'SELECT run_no, recognised, named, position FROM check_runs WHERE check_id = (SELECT id FROM checks WHERE prompt_id = 2) ORDER BY run_no'), [
+    { run_no: 2, recognised: 0, named: null, position: null }, { run_no: 3, recognised: 1, named: null, position: null },
+  ]);
+  assert.deepEqual(await rows(env, 'SELECT brand_checks, recognised, brand_runs, recognised_runs, cited_runs, position_sum, position_n FROM daily_rollups'), [
+    { brand_checks: 1, recognised: 1, brand_runs: 3, recognised_runs: 2, cited_runs: 3, position_sum: 4, position_n: 2 },
+  ]);
+  // The rollup's answer counters equal the sums over the day's checks.
+  const sums = await env.DB.prepare(`SELECT SUM(CASE WHEN p.kind = 'category' THEN runs_ok ELSE 0 END) AS category_runs, SUM(COALESCE(runs_named, 0)) AS named_runs,
+      SUM(CASE WHEN p.kind = 'brand' THEN runs_ok ELSE 0 END) AS brand_runs, SUM(COALESCE(runs_recognised, 0)) AS recognised_runs, SUM(runs_cited) AS cited_runs,
+      SUM(position_sum) AS position_sum, SUM(position_n) AS position_n FROM checks c JOIN prompts p ON p.id = c.prompt_id WHERE c.mode = 'search'`).first();
+  assert.deepEqual(sums, await env.DB.prepare('SELECT category_runs, named_runs, brand_runs, recognised_runs, cited_runs, position_sum, position_n FROM daily_rollups').first());
+});
+
+test('check (12B): 2 ok answers and 1 failed: the first ok answer is answer 1, the failure is kept in check_runs, aggregates over the ok answers', async () => {
+  const env = makeEnv(RUN3);
+  await setup(env, SEED);
+  const texts = [json({ error: { message: 'busy' } }, 503), '1. **Harbour Lane Accounts** - one\n2. **Sample Ledger** - two', 'Nothing relevant here.'];
+  const message = fakeMessage(CHECK);
+  assert.equal(await handleCheck(env, CHECK, message, { fetch: multiFetch(texts), now: NOW }), 'ok');
+  assert.equal(message.retried, null, 'not retried: one ok answer is enough');
+  assert.deepEqual(await rows(env, 'SELECT answer, named, position, runs, runs_ok, runs_named, runs_cited, position_sum, position_n, cost_micros FROM checks'), [
+    { answer: texts[1], named: 1, position: 2, runs: 3, runs_ok: 2, runs_named: 1, runs_cited: 0, position_sum: 2, position_n: 1, cost_micros: ANSWER_COST },
+  ]);
+  assert.deepEqual(await rows(env, 'SELECT run_no, status, error, answer, named, position, cost_micros FROM check_runs ORDER BY run_no'), [
+    { run_no: 2, status: 'failed', error: 'anthropic_503', answer: null, named: null, position: null, cost_micros: 0 },
+    { run_no: 3, status: 'ok', error: null, answer: texts[2], named: 0, position: null, cost_micros: ANSWER_COST },
+  ]);
+  assert.deepEqual(await rows(env, 'SELECT run_no, name, position FROM mentions'), [{ run_no: 1, name: 'Harbour Lane Accounts', position: 1 }]);
+  assert.deepEqual(await rows(env, 'SELECT calls, cost_micros FROM usage_daily'), [{ calls: 3, cost_micros: 2 * ANSWER_COST }]);
+  assert.deepEqual(await rows(env, 'SELECT category_checks, named, failed, category_runs, named_runs, position_sum, position_n FROM daily_rollups'), [
+    { category_checks: 1, named: 1, failed: 0, category_runs: 2, named_runs: 1, position_sum: 2, position_n: 1 },
+  ]);
+});
+
+test('check (12B): 3 retryable failures are retried, then stored failed with no check_runs; a non-retryable set fails at once; an answer given without searching makes it skipped', async () => {
+  const env = makeEnv(RUN3);
+  await setup(env, SEED);
+  let asked = 0;
+  const busy = { fetch: async () => { asked += 1; return json({}, asked % 3 === 2 ? 401 : 429); }, now: NOW };
+  const first = fakeMessage(CHECK, 1);
+  assert.equal(await handleCheck(env, CHECK, first, busy), 'retry', 'any retryable error retries');
+  assert.deepEqual(first.retried, { delaySeconds: 30 });
+  const second = fakeMessage(CHECK, 2);
+  assert.equal(await handleCheck(env, CHECK, second, busy), 'retry');
+  assert.deepEqual(second.retried, { delaySeconds: 120 });
+  assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM checks'), 0);
+  const third = fakeMessage(CHECK, 3);
+  assert.equal(await handleCheck(env, CHECK, third, busy), 'failed');
+  assert.equal(asked, 9, 'three answers on each of three deliveries');
+  assert.deepEqual(await rows(env, 'SELECT status, error, answer, runs, runs_ok, runs_named, position FROM checks'), [
+    { status: 'failed', error: 'anthropic_429', answer: null, runs: 3, runs_ok: 0, runs_named: null, position: null },
+  ]);
+  assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM check_runs'), 0);
+  assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM usage_daily'), 0);
+  assert.deepEqual(await rows(env, 'SELECT failed, search_failed, category_runs FROM daily_rollups'), [{ failed: 1, search_failed: 1, category_runs: 0 }]);
+
+  // No retryable error: failed on the first delivery.
+  const brandCheck = { ...CHECK, promptId: 2 };
+  const m = fakeMessage(brandCheck, 1);
+  assert.equal(await handleCheck(env, brandCheck, m, { fetch: async () => json({}, 401), now: NOW }), 'failed');
+  assert.equal(m.retried, null);
+
+  // No ok answer and one given without searching: skipped (no_search_used) with every billed answer's cost.
+  const env2 = makeEnv(RUN3);
+  await setup(env2, SEED);
+  const unsearched = json({ model: 'claude-haiku-5-5', content: [{ type: 'text', text: 'From memory.' }], usage: { input_tokens: 66, output_tokens: 240, server_tool_use: { web_search_requests: 0 } } });
+  const mixed = [json({}, 429), unsearched, json({}, 500)];
+  assert.equal(await handleCheck(env2, CHECK, fakeMessage(CHECK, 1), { fetch: multiFetch(mixed), now: NOW }), 'skipped');
+  assert.deepEqual(await rows(env2, 'SELECT status, error, cost_micros, runs, runs_ok FROM checks'), [{ status: 'skipped', error: 'no_search_used', cost_micros: ANSWER_COST, runs: 3, runs_ok: 0 }]);
+  assert.deepEqual(await rows(env2, 'SELECT calls, cost_micros FROM usage_daily'), [{ calls: 3, cost_micros: ANSWER_COST }]);
+  assert.equal(await count(env2, 'SELECT COUNT(*) AS n FROM check_runs'), 0);
+});
+
+test('check (12B): a duplicate delivery adds nothing; the cost cap skips before any call; a retry run removes the replaced row\'s check_runs first', async () => {
+  const env = makeEnv(RUN3);
+  await setup(env, SEED);
+  const texts = ['1. **Sample Ledger** - one', '1. **Harbour Lane Accounts** - one', '1. **Example Books** - one'];
+  assert.equal(await handleCheck(env, CHECK, fakeMessage(CHECK), { fetch: multiFetch(texts), now: NOW }), 'ok');
+  const snapshot = async () => Object.fromEntries(await Promise.all(['checks', 'check_runs', 'mentions', 'usage_daily', 'daily_rollups'].map(async t => [t, await rows(env, `SELECT * FROM ${t}`)])));
+  const before = await snapshot();
+  let asked = 0;
+  const counting = { fetch: async (u, i) => { asked += 1; return multiFetch(texts)(u, i); }, now: NOW };
+  assert.equal(await handleCheck(env, CHECK, fakeMessage(CHECK), counting), 'duplicate');
+  assert.equal(asked, 0);
+  // Two deliveries racing past the first read: the second batch breaks the unique key and rolls back whole.
+  const slow = { ...env, DB: { ...env.DB, prepare: sql => env.DB.prepare(/AS done/.test(sql) ? sql.replace(/SELECT c\.(?:id|status) FROM checks c/g, 'SELECT NULL FROM checks c') : sql) } };
+  assert.equal(await handleCheck(slow, CHECK, fakeMessage(CHECK), counting), 'duplicate');
+  assert.equal(asked, 3);
+  assert.deepEqual(await snapshot(), before);
+
+  // Over the cap: skipped in 2 D1 calls and no engine call, whatever RUNS_PER_CHECK is.
+  const capped = makeEnv({ ...RUN3, COST_CAP_USD_STARTER: '0' });
+  await setup(capped, SEED);
+  const db = countD1(capped.DB);
+  assert.equal(await handleCheck({ ...capped, DB: db }, CHECK, fakeMessage(CHECK), { fetch: async () => { throw new Error('must not be called'); }, now: NOW }), 'skipped');
+  assert.equal(db.counter.calls, 2);
+  assert.deepEqual(await rows(capped, 'SELECT status, error, runs FROM checks'), [{ status: 'skipped', error: 'cost_cap', runs: null }]);
+
+  // The retry-replace guard: a failed row carrying check_runs (none is stored that way; set by hand here) has them
+  // deleted in the same batch, before the row.
+  const second = { ...CHECK, promptId: 2 };
+  assert.equal(await handleCheck(env, second, fakeMessage(second), { fetch: async () => json({}, 401), now: NOW }), 'failed');
+  const failedId = await env.DB.prepare('SELECT id FROM checks WHERE prompt_id = 2').first('id');
+  await env.DB.prepare("INSERT INTO check_runs (check_id, run_no, status, error, created_at) VALUES (?, 2, 'failed', 'anthropic_401', 1)").bind(failedId).run();
+  const RETRY = { ...second, retry: true };
+  assert.equal(await handleCheck(env, RETRY, fakeMessage(RETRY), { fetch: multiFetch(['Sample Ledger Co. per sampleledger.example', 'x', 'y']), now: NOW }), 'ok');
+  assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM check_runs WHERE check_id = ?', failedId), 0);
+  assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM check_runs WHERE check_id = (SELECT id FROM checks WHERE prompt_id = 2)'), 2);
+});
+
+test('check (12B): RUNS_PER_CHECK=1 reproduces the 12A-2 rows exactly (unset reads the same); with 3 answers the legacy columns and counters still hold answer 1', async () => {
+  const LEGACY = {
+    checks: 'SELECT account_id, brand_id, prompt_id, engine, run_date, model, status, error, answer, named, recognised, cost_micros, names_source, names_cost_micros, mode, citations_json, cited, created_at FROM checks ORDER BY id',
+    mentions: 'SELECT check_id, brand_id, run_date, name, tracked FROM mentions ORDER BY id',
+    usage: 'SELECT * FROM usage_daily ORDER BY engine',
+    rollups: 'SELECT brand_id, engine, day, category_checks, named, brand_checks, recognised, failed, skipped, search_category_checks, search_named, search_brand_checks, search_recognised, cited, search_failed, search_skipped FROM daily_rollups ORDER BY day',
+  };
+  const category = '1. **Sample Ledger** - local\n2. **Example Books** - another\n3. **Harbour Lane Accounts** - nearby';
+  const brandText = 'Sample Ledger Co. keeps books in Anytown (sampleledger.example).';
+  // Answers 2 and 3 name businesses too: some that answer 1 named (repeated) and some it did not (different), so a
+  // reader that took every answer's names would differ from the RUNS_PER_CHECK=1 result.
+  const answer2 = '1. **Harbour Lane Accounts** - one\n2. **Quayside Tax Help** - two\n3. **Example Books** - three';
+  const answer3 = '1. **Quayside Tax Help** - one\n2. **Northgate Ledgers** - two\n3. **Harbour Lane Accounts** - three';
+  const runDay = async patch => {
+    const env = makeEnv({ ...patch, SESSION_SECRET: 'fake-session-secret', SESSION_TTL_DAYS: '30' });
+    await setup(env, SEED);
+    const brandCheck = { ...CHECK, promptId: 2 };
+    assert.equal(await handleCheck(env, CHECK, fakeMessage(CHECK), { fetch: multiFetch([category, answer2, answer3]), now: NOW }), 'ok');
+    assert.equal(await handleCheck(env, brandCheck, fakeMessage(brandCheck), { fetch: multiFetch([brandText, "I couldn't find it.", 'x']), now: NOW }), 'ok');
+    const failing = { ...CHECK, day: '2026-11-16' };
+    assert.equal(await handleCheck(env, failing, fakeMessage(failing, 3), { fetch: async () => json({}, 500), now: NOW }), 'failed');
+    const out = {};
+    for (const [k, sql] of Object.entries(LEGACY)) out[k] = await rows(env, sql);
+    out.all = { checks: await rows(env, 'SELECT * FROM checks ORDER BY id'), mentions: await rows(env, 'SELECT * FROM mentions ORDER BY id'), rollups: await rows(env, 'SELECT * FROM daily_rollups ORDER BY day') };
+    out.runs = await rows(env, 'SELECT * FROM check_runs');
+    out.allMentions = await rows(env, 'SELECT run_no FROM mentions');
+    // What customers read: the prompt-day view, the overview's top other names and the monthly report's names.
+    const { createLoginToken, handleAuthVerify } = await import('../lib/auth.js');
+    const { buildReport } = await import('../lib/monthly.js');
+    const verify = await handleAuthVerify(new Request('https://site.test/api/auth/verify', {
+      method: 'POST', headers: { Origin: 'https://site.test', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: await createLoginToken(env, 1, 15, Date.now()) }),
+    }), env, {}, { now: Date.now() });
+    const cookie = verify.headers.get('Set-Cookie').split(';')[0];
+    const read = async path => (await worker.fetch(new Request(`https://site.test${path}`, { headers: { Cookie: cookie } }), env, {})).json();
+    out.day = await read(`/api/dashboard/prompts?prompt=1&day=${DAY}`);
+    out.overview = (await read(`/api/dashboard/overview?from=2026-11-01&to=${DAY}`)).otherNames;
+    out.monthly = (await buildReport(env, 1, '2026-11')).snapshot.otherNames;
+    return out;
+  };
+  const one = await runDay({ RUNS_PER_CHECK: '1' });
+  // The rows 12A-2 stored for these three checks.
+  assert.deepEqual(one.checks, [
+    { account_id: 1, brand_id: 1, prompt_id: 1, engine: 'anthropic', run_date: DAY, model: 'claude-haiku-5-5-20261001', status: 'ok', error: null, answer: category, named: 1, recognised: null, cost_micros: ANSWER_COST, names_source: 'rule', names_cost_micros: 0, mode: 'search', citations_json: '[{"url":"https://directory.test/x","domain":"directory.test","title":"A source"}]', cited: 0, created_at: NOW },
+    { account_id: 1, brand_id: 1, prompt_id: 2, engine: 'anthropic', run_date: DAY, model: 'claude-haiku-5-5-20261001', status: 'ok', error: null, answer: brandText, named: null, recognised: 1, cost_micros: ANSWER_COST, names_source: null, names_cost_micros: null, mode: 'search', citations_json: '[{"url":"https://sampleledger.example/about","domain":"sampleledger.example","title":"A source"}]', cited: 1, created_at: NOW },
+    { account_id: 1, brand_id: 1, prompt_id: 1, engine: 'anthropic', run_date: '2026-11-16', model: null, status: 'failed', error: 'anthropic_500', answer: null, named: null, recognised: null, cost_micros: 0, names_source: null, names_cost_micros: null, mode: 'search', citations_json: null, cited: null, created_at: NOW },
+  ]);
+  assert.deepEqual(one.mentions, [
+    { check_id: 1, brand_id: 1, run_date: DAY, name: 'Example Books & Tax', tracked: 1 },
+    { check_id: 1, brand_id: 1, run_date: DAY, name: 'Harbour Lane Accounts', tracked: 0 },
+  ]);
+  assert.deepEqual(one.usage, [{ account_id: 1, engine: 'anthropic', day: DAY, calls: 2, cost_micros: 2 * ANSWER_COST }]);
+  assert.deepEqual(one.rollups, [
+    { brand_id: 1, engine: 'anthropic', day: DAY, category_checks: 1, named: 1, brand_checks: 1, recognised: 1, failed: 0, skipped: 0, search_category_checks: 1, search_named: 1, search_brand_checks: 1, search_recognised: 1, cited: 1, search_failed: 0, search_skipped: 0 },
+    { brand_id: 1, engine: 'anthropic', day: '2026-11-16', category_checks: 0, named: 0, brand_checks: 0, recognised: 0, failed: 1, skipped: 0, search_category_checks: 0, search_named: 0, search_brand_checks: 0, search_recognised: 0, cited: 0, search_failed: 1, search_skipped: 0 },
+  ]);
+  assert.deepEqual(one.runs, [], 'no other answers');
+  assert.deepEqual(one.all.mentions.map(m => m.run_no), [1, 1]);
+  // Unset (or invalid) RUNS_PER_CHECK means 1: every column of every row is the same, latency aside.
+  const strip = list => list.map(({ latency_ms, ...rest }) => rest);
+  const unset = await runDay({});
+  assert.deepEqual(strip(unset.all.checks), strip(one.all.checks));
+  assert.deepEqual(unset.all.mentions, one.all.mentions);
+  assert.deepEqual(unset.all.rollups, one.all.rollups);
+  // With 3 answers, the 12A-2 columns and counters hold answer 1, so every reader is unchanged; usage counts every call.
+  const three = await runDay(RUN3);
+  assert.deepEqual(three.checks, one.checks);
+  assert.deepEqual(three.mentions.filter((_, i) => (three.allMentions[i].run_no ?? 1) === 1), one.mentions);
+  assert.ok(three.allMentions.some(m => m.run_no === 2) && three.allMentions.some(m => m.run_no === 3), 'answers 2 and 3 stored their names');
+  assert.deepEqual(three.rollups, one.rollups);
+  // Every customer reader reads answer 1's names only until 12C, so it equals the one-answer result.
+  assert.ok(one.overview.length > 0 && one.monthly.length > 0);
+  assert.deepEqual(three.overview, one.overview);
+  assert.deepEqual(three.monthly, one.monthly);
+  const dayNames = d => JSON.stringify(d).match(/Quayside|Northgate/g);
+  assert.equal(dayNames(three.day), null, 'no name from answers 2 or 3 in the day view');
+  const stripLatency = d => JSON.parse(JSON.stringify(d, (k, v) => (k === 'latencyMs' || k === 'latency_ms' ? undefined : v)));
+  assert.deepEqual(stripLatency(three.day), stripLatency(one.day));
+  assert.deepEqual(three.usage, [{ account_id: 1, engine: 'anthropic', day: DAY, calls: 6, cost_micros: 6 * ANSWER_COST }]);
+  assert.equal(three.runs.length, 4);
+});
+
+test('retention (12B): check_runs go before their checks, in the raw pass and the account purge, in the same D1 calls', async () => {
+  const addRuns = async (env, day, n = 2) => {
+    const id = await env.DB.prepare('SELECT id FROM checks WHERE run_date = ? ORDER BY id DESC LIMIT 1').bind(day).first('id');
+    for (let r = 2; r < 2 + n; r++) await env.DB.prepare("INSERT INTO check_runs (check_id, run_no, status, answer, created_at) VALUES (?, ?, 'ok', 'Another answer.', 1)").bind(id, r).run();
+    await env.DB.prepare("INSERT INTO mentions (check_id, brand_id, run_date, name, tracked, run_no) VALUES (?, 1, ?, 'Run Two Firm', 0, 2)").bind(id, day).run();
+  };
+  // Raw pass: the old check and its two other answers go; the recent one keeps its own.
+  let env = makeEnv();
+  await setup(env, SEED);
+  await addCheck(env, { day: '2026-08-16' });
+  await addRuns(env, '2026-08-16');
+  await addCheck(env, { day: '2026-11-14' });
+  await addRuns(env, '2026-11-14');
+  let db = countD1(env.DB);
+  const out = await cleanupTracking({ ...env, DB: db }, NOW);
+  assert.equal(out.rawChecks, 1);
+  assert.equal(db.counter.calls, 3, 'unchanged');
+  assert.deepEqual(await rows(env, 'SELECT c.run_date, COUNT(r.id) AS n FROM check_runs r JOIN checks c ON c.id = r.check_id GROUP BY c.run_date'), [{ run_date: '2026-11-14', n: 2 }]);
+  assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM check_runs'), 2);
+  assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM mentions'), 2);
+
+  // Account purge: everything goes, check_runs included, in one batch.
+  env = makeEnv();
+  await setup(env, { ...SEED, status: 'canceled' }, NOW - 31 * 86400000);
+  await addCheck(env, { day: '2026-11-10' });
+  await addRuns(env, '2026-11-10', 3);
+  db = countD1(env.DB);
+  const purged = await cleanupTracking({ ...env, DB: db }, NOW);
+  assert.equal(purged.accounts, 1);
+  assert.equal(purged.rawChecks, 1);
+  assert.equal(db.counter.calls, 4, 'raw round, counts, account list, one purge batch: unchanged');
+  for (const table of ['check_runs', 'checks', 'mentions', 'accounts']) assert.equal(await count(env, `SELECT COUNT(*) AS n FROM ${table}`), 0, table);
+});
+
+test('digest (12B): "Answers: N (ok M) across C checks" from the same batch; a row without run columns counts one answer when ok', async () => {
+  const env = makeEnv(RUN3);
+  await setup(env, SEED);
+  const texts = ['1. **Sample Ledger** - one', json({}, 500), '1. **Harbour Lane Accounts** - one'];
+  assert.equal(await handleCheck(env, CHECK, fakeMessage(CHECK), { fetch: multiFetch(texts), now: NOW }), 'ok');
+  const brandCheck = { ...CHECK, promptId: 2 };
+  assert.equal(await handleCheck(env, brandCheck, fakeMessage(brandCheck, 3), { fetch: async () => json({}, 500), now: NOW }), 'failed');
+  // A row from before migration 0012 (no run columns) and a cost_cap skip (never asked).
+  await env.DB.prepare("INSERT INTO checks (account_id, brand_id, prompt_id, engine, run_date, status, answer, named, mode, created_at) VALUES (1, 1, 1, 'openai', ?, 'ok', 'An answer.', 0, 'search', 1)").bind(DAY).run();
+  await env.DB.prepare("INSERT INTO checks (account_id, brand_id, prompt_id, engine, run_date, status, error, mode, created_at) VALUES (1, 1, 2, 'openai', ?, 'skipped', 'cost_cap', 'search', 1)").bind(DAY).run();
+  const db = countD1(env.DB);
+  const { lines } = await buildDigest({ ...env, DB: db }, NOW, DAY);
+  assert.equal(db.counter.calls, 2, 'one batch and the plan query, as before');
+  assert.equal(lines[3], 'Answers: 7 (ok 3) across 4 checks');
+});
+
+test('digest (12B review): the spend line and the 70% warning count the day\'s free preview spend, shown as its own part, from the same batch', async () => {
+  const env = makeEnv({ DAILY_SPEND_CAP_USD: '1' });
+  await setup(env, SEED);
+  const dayStart = Date.parse(`${DAY}T00:00:00Z`);
+  const preview = (createdAt, micros) => env.DB.prepare(
+    "INSERT INTO audit_requests (email, normalised_email, url, created_at, status, cost_micros) VALUES ('a@b.test', 'a@b.test', 'https://a.example/', ?, 'sent', ?)",
+  ).bind(createdAt, micros).run();
+  await env.DB.prepare("INSERT INTO usage_daily (account_id, engine, day, calls, cost_micros) VALUES (1, 'anthropic', ?, 10, 500000)").bind(DAY).run();
+  await preview(dayStart, 150000);
+  await preview(dayStart + 3600000, 100000);
+  await preview(dayStart + 7200000, null); // before migration 0012
+  await preview(dayStart - 1, 900000); // the day before
+  await preview(dayStart + 24 * 3600000, 900000); // the day after
+  const db = countD1(env.DB);
+  const { lines } = await buildDigest({ ...env, DB: db }, NOW, DAY);
+  assert.equal(db.counter.calls, 2, 'still one batch and the plan query');
+  assert.ok(lines.includes('Spend: $0.7500 (checks $0.5000; Free previews: $0.2500; estimated from token counts; DAILY_SPEND_CAP_USD is 1)'), lines.join('\n'));
+  // 75% with the previews (50% without): the warning shows, right after the spend line.
+  const at = lines.findIndex(l => l.startsWith('Spend is '));
+  assert.equal(lines[at], 'Spend is 75% of the DAILY_SPEND_CAP_USD: above 70%. At the cap, the day\'s remaining checks are skipped (cost_cap).');
+  assert.ok(lines[at - 1].startsWith('Spend: $0.7500'));
+  // The engine line is the checks' spend by engine only.
+  assert.ok(lines.includes('Spend by engine: Claude $0.5000'));
+  // Without previews the line reads $0 for them and no warning.
+  const quiet = makeEnv({ DAILY_SPEND_CAP_USD: '1' });
+  await setup(quiet, SEED);
+  await quiet.DB.prepare("INSERT INTO usage_daily (account_id, engine, day, calls, cost_micros) VALUES (1, 'anthropic', ?, 10, 500000)").bind(DAY).run();
+  const q = (await buildDigest(quiet, NOW, DAY)).lines;
+  assert.ok(q.includes('Spend: $0.5000 (checks $0.5000; Free previews: $0.0000; estimated from token counts; DAILY_SPEND_CAP_USD is 1)'));
+  assert.ok(!q.some(l => l.startsWith('Spend is ')));
+});
+
+test('positions (12B review): variants of one business are counted once; a name first found where the brand is does not count as before it; overlapping names', async () => {
+  const { answerPositions, sameBusiness } = await import('../lib/pipeline.js');
+  const B = { name: 'Sample Ledger Co.', aliases: ['Sample Ledger'], domain: 'sampleledger.example' };
+  // Same business: case and punctuation folded, or one containing the other as whole words; not a part of a word.
+  assert.equal(sameBusiness('Example Books', 'Example Books & Tax'), true);
+  assert.equal(sameBusiness('example-books', 'EXAMPLE BOOKS'), true);
+  assert.equal(sameBusiness('Harbour Lane Accounts', 'Harbour Lane'), true);
+  assert.equal(sameBusiness('Books', 'Bookstore Co'), false);
+  assert.equal(sameBusiness('Quayside Tax Help', 'Harbour Lane Accounts'), false);
+  assert.equal(sameBusiness('', 'x'), false);
+  // Two variants of one firm before the brand push it down by one, not two.
+  const text = '1. **Example Books** - one\n2. **Sample Ledger** - two\n\nExample Books & Tax also files returns.';
+  assert.deepEqual(answerPositions(text, B, ['Example Books', 'Example Books & Tax']), { brand: 2, names: [1, 1] });
+  // Without collapsing the variants would be two businesses; with three distinct firms ahead the brand is fourth.
+  const three = '1. **Harbour Lane Accounts**\n2. **Harbour Lane**\n3. **Quayside Tax Help**\n4. **Northgate Ledgers**\n5. **Sample Ledger**';
+  assert.deepEqual(answerPositions(three, B, ['Harbour Lane Accounts', 'Harbour Lane', 'Quayside Tax Help', 'Northgate Ledgers']), { brand: 4, names: [1, 1, 2, 3] });
+  // A tie: an extracted name that starts where the brand does (it overlaps the brand's name) is not before it.
+  const tie = 'Sample Ledger Partners and Quayside Tax Help both keep books.';
+  // (Quayside comes after both: third.)
+  assert.deepEqual(answerPositions(tie, B, ['Sample Ledger Partners', 'Quayside Tax Help']), { brand: 1, names: [1, 3] });
+  // A tie between two different names at the same place cannot happen without one containing the other; the earlier
+  // index of a group wins, whichever member is listed first.
+  assert.deepEqual(answerPositions(text, B, ['Example Books & Tax', 'Example Books']), { brand: 2, names: [1, 1] });
+  // Names not in the text are placed nowhere and do not count.
+  assert.deepEqual(answerPositions('Sample Ledger is good.', B, ['Ghost Firm', 'Ghost Firm Ltd']), { brand: 1, names: [null, null] });
 });

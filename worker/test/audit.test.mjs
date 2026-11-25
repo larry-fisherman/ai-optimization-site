@@ -42,10 +42,12 @@ function fakeDb() {
           return { meta: { last_row_id: id } };
         }
         if (state.failUpdate && /^UPDATE audit_requests SET status = \?/.test(sql)) throw new Error('D1_ERROR: update failed');
-        // The claim: pending -> processing, only for a pending row.
-        if (/^UPDATE audit_requests SET status = 'processing' WHERE id = \? AND status = 'pending'/.test(sql)) {
-          const row = state.rows.find(r => r.id === a[0] && r.status === 'pending');
-          if (row) row.status = 'processing';
+        // The claim: pending -> processing, only for a pending row, or (Phase 12B) a processing row whose claim is
+        // older than the bound cutoff (never one without claimed_at); it stamps claimed_at.
+        if (/^UPDATE audit_requests SET status = 'processing', claimed_at = \?\s+WHERE id = \? AND \(status = 'pending' OR \(status = 'processing' AND claimed_at < \?\)\)/.test(sql)) {
+          const [claimedAt, id, cutoff] = a;
+          const row = state.rows.find(r => r.id === id && (r.status === 'pending' || (r.status === 'processing' && r.claimed_at != null && r.claimed_at < cutoff)));
+          if (row) Object.assign(row, { status: 'processing', claimed_at: claimedAt });
           return { meta: { changes: row ? 1 : 0 } };
         }
         if (/^UPDATE audit_requests SET status = 'failed' WHERE id = \? AND status IN \('pending', 'processing'\)/.test(sql)) {
@@ -64,10 +66,16 @@ function fakeDb() {
           for (const row of rows) row.status = 'failed';
           return { meta: { changes: rows.length } };
         }
-        // The final update: only for the row this delivery claimed.
-        if (/^UPDATE audit_requests SET status = \?, report = \?, findings = \? WHERE id = \? AND status IN \('processing', 'stale'\)/.test(sql)) {
-          const [status, report, findings, id] = a;
-          const row = state.rows.find(r => r.id === id && (r.status === 'processing' || r.status === 'stale'));
+        // Phase 12B review: a delivery's spend is added, whatever its claim.
+        if (/^UPDATE audit_requests SET cost_micros = COALESCE\(cost_micros, 0\) \+ \? WHERE id = \?$/.test(sql)) {
+          const row = state.rows.find(r => r.id === a[1]);
+          if (row) row.cost_micros = (row.cost_micros ?? 0) + a[0];
+          return { meta: { changes: row ? 1 : 0 } };
+        }
+        // The final update: only for the row this delivery claimed (Phase 12B: its claimed_at still ours).
+        if (/^UPDATE audit_requests SET status = \?, report = \?, findings = \? WHERE id = \? AND status IN \('processing', 'stale'\) AND claimed_at = \?/.test(sql)) {
+          const [status, report, findings, id, claimedAt] = a;
+          const row = state.rows.find(r => r.id === id && (r.status === 'processing' || r.status === 'stale') && r.claimed_at === claimedAt);
           if (row) Object.assign(row, { status, report, findings });
           return { meta: { changes: row ? 1 : 0 } };
         }
@@ -81,13 +89,30 @@ function fakeDb() {
         }
         if (/WHERE normalised_email = \?/.test(sql)) return { n: state.rows.filter(r => r.normalised_email === a[0] && r.status !== 'failed').length };
         if (/WHERE created_at >= \?/.test(sql)) return { n: state.rows.filter(r => r.created_at >= a[0] && r.status !== 'failed').length };
+        // Phase 12B: is the claim still this delivery's, right before the email?
+        if (/^SELECT 1 AS mine FROM audit_requests WHERE id = \? AND claimed_at = \? AND status IN \('processing', 'stale'\)/.test(sql)) {
+          state.claimChecks = (state.claimChecks || 0) + 1;
+          return state.rows.some(r => r.id === a[0] && r.claimed_at === a[1] && (r.status === 'processing' || r.status === 'stale')) ? { mine: 1 } : null;
+        }
         if (/FROM audit_requests WHERE id = \?/.test(sql)) return state.rows.find(r => r.id === a[0]) || null;
         throw new Error('unexpected first: ' + sql);
       };
       return { run, first };
     },
   });
-  return { prepare, state };
+  // One transaction, as on D1: every statement or none (the rows are restored when one throws).
+  const batch = async statements => {
+    const saved = structuredClone(state.rows);
+    try {
+      const out = [];
+      for (const st of statements) out.push(await st.run());
+      return out;
+    } catch (e) {
+      state.rows = saved;
+      throw e;
+    }
+  };
+  return { prepare, batch, state };
 }
 
 const NOTE_TEXT = 'Acme sells <b>widgets</b> to small teams.\n- Pricing may appear unclear.\n- Add a short factual summary.\n- Name the audience.\n- A fourth step that is dropped.';
@@ -701,18 +726,28 @@ test('hand-off failure: an insert with no row id marks the row failed and answer
   assert.equal(db.state.rows[0].status, 'failed');
 });
 
-test('claim: two deliveries of the same message, at the same time, send one email; a failed final update is retried, not acked', async () => {
+test('claim: two deliveries of the same message, at the same time, send one email; a failed final update after the email is not retried; before it, it is', async () => {
+  const T = Date.UTC(2026, 10, 25, 12, 0, 0);
   const db = fakeDb();
   const calls = [];
   const queue = fakeRunQueue();
   const env = { ...ENV_BASE, DB: db, AUDIT_QUEUE: queue };
-  await handleAudit(post(good()), env, { waitUntil() {} }, { fetch: fakeFetch(calls) });
+  await handleAudit(post(good()), env, { waitUntil() {} }, { fetch: fakeFetch(calls), now: T });
   const [m1, m2] = [fakeMessage(queue.sent[0]), fakeMessage(queue.sent[0])];
-  await Promise.all([m1, m2].map(m => handleQueue({ queue: 'legible-audits', messages: [m] }, env, {}, { fetch: fakeFetch(calls) })));
-  assert.ok(m1.acked && m2.acked);
+  await Promise.all([m1, m2].map(m => handleQueue({ queue: 'legible-audits', messages: [m] }, env, {}, { fetch: fakeFetch(calls), now: T })));
+  // Phase 12B review: the second finds the row claimed moments ago and is handed back until the claim is reclaimable
+  // (10 minutes plus 60 seconds), not acked; it comes back to a sent row and is acked then.
+  assert.ok(m1.acked);
+  assert.equal(m2.acked, false);
+  assert.deepEqual(m2.retried, { delaySeconds: 600 + 60 });
   assert.equal(resendCalls(calls).filter(m => m.to[0] === 'Jo.Smith+news@Gmail.com').length, 1, 'one email to the requester');
   assert.equal(db.state.rows[0].status, 'sent');
-  // The final update fails: the delivery is retried (not acked), and the retry does not email again.
+  const back = fakeMessage(queue.sent[0], 2);
+  await handleQueue({ queue: 'legible-audits', messages: [back] }, env, {}, { fetch: fakeFetch(calls), now: T + 660000 });
+  assert.ok(back.acked);
+  assert.equal(resendCalls(calls).filter(m => m.to[0] === 'Jo.Smith+news@Gmail.com').length, 1, 'still one email');
+  // The final update fails after the email went: logged and acked (a retry would reclaim the row and email again);
+  // the row stays processing for the nightly cleanup to mark stale.
   const db2 = fakeDb();
   const calls2 = [];
   const q2 = fakeRunQueue();
@@ -721,14 +756,21 @@ test('claim: two deliveries of the same message, at the same time, send one emai
   db2.state.failUpdate = true;
   const first = fakeMessage(q2.sent[0], 1);
   await handleQueue({ queue: 'legible-audits', messages: [first] }, env2, {}, { fetch: fakeFetch(calls2) });
-  assert.equal(first.acked, false);
-  assert.deepEqual(first.retried, { delaySeconds: 60 });
+  assert.equal(first.acked, true);
   assert.equal(db2.state.rows[0].status, 'processing');
-  db2.state.failUpdate = false;
-  const second = fakeMessage(q2.sent[0], 2);
-  await handleQueue({ queue: 'legible-audits', messages: [second] }, env2, {}, { fetch: fakeFetch(calls2) });
-  assert.equal(second.acked, true);
-  assert.equal(resendCalls(calls2).filter(m => m.to[0] === 'Jo.Smith+news@Gmail.com').length, 1, 'no second email');
+  assert.equal(resendCalls(calls2).filter(m => m.to[0] === 'Jo.Smith+news@Gmail.com').length, 1);
+  // The final update fails with no email sent (the send failed): thrown, so the delivery is retried after 60 s.
+  const db3 = fakeDb();
+  const calls3 = [];
+  const q3 = fakeRunQueue();
+  const env3 = { ...ENV_BASE, DB: db3, AUDIT_QUEUE: q3 };
+  await handleAudit(post(good()), env3, { waitUntil() {} }, { fetch: fakeFetch(calls3, { resend: false }) });
+  db3.state.failUpdate = true;
+  const failing = fakeMessage(q3.sent[0], 1);
+  await handleQueue({ queue: 'legible-audits', messages: [failing] }, env3, {}, { fetch: fakeFetch(calls3, { resend: false }) });
+  assert.equal(failing.acked, false);
+  assert.deepEqual(failing.retried, { delaySeconds: 60 });
+  assert.equal(db3.state.rows[0].status, 'processing');
   // The dead letter fails a processing row too.
   assert.equal(await handleAuditDeadLetter(env2, { kind: 'audit', id: 1 }), 'failed');
   assert.equal(db2.state.rows[0].status, 'failed');
@@ -774,4 +816,197 @@ test('stale: a row the cleanup marked stale still counts toward the limits, and 
     { id: 2, email: 'x', normalised_email: 'josmith@gmail.com', url: 'https://acme.example.com/', created_at: 2, status: 'stale' });
   db2.state.nextId = 3;
   assert.equal((await run(good(), { db: db2 })).res.status, 429);
+});
+
+// ---- Phase 12B: claimed_at and a reclaim after 10 minutes; the two questions' spend in cost_micros ----
+
+test('claim (12B): stamps claimed_at; a redelivery reclaims a row still processing after 10 minutes, not before, and never one without claimed_at', async () => {
+  const T = Date.UTC(2026, 10, 25, 12, 0, 0);
+  const MIN = 60000;
+  const { db } = await run(good(), { now: T });
+  assert.equal(db.state.rows[0].claimed_at, T);
+  assert.equal(db.state.rows[0].status, 'sent');
+  // Rows left processing by a lost delivery: 11 minutes ago, 9 minutes ago, and one claimed before migration 0012.
+  const lost = fakeDb();
+  const row = (id, claimed_at) => ({ id, email: 'jo@acme.example.com', normalised_email: `jo${id}@acme.example.com`, url: 'https://acme.example.com/', created_at: T - 20 * MIN, status: 'processing', claimed_at });
+  lost.state.rows.push(row(1, T - 11 * MIN), row(2, T - 9 * MIN), row(3, null), row(4, T - 10 * MIN));
+  lost.state.nextId = 5;
+  const calls = [];
+  const env = { ...ENV_BASE, DB: lost, AUDIT_QUEUE: fakeRunQueue() };
+  const deliver = id => handleAuditMessage(env, { kind: 'audit', id }, { fetch: fakeFetch(calls), now: T });
+  assert.equal(await deliver(1), 'sent');
+  assert.equal(lost.state.rows[0].claimed_at, T, 'reclaimed and stamped again');
+  assert.equal(await deliver(2), 'duplicate');
+  assert.equal(await deliver(3), 'duplicate');
+  assert.equal(await deliver(4), 'duplicate', 'exactly 10 minutes is not yet more than 10');
+  assert.deepEqual(lost.state.rows.map(r => r.status), ['sent', 'processing', 'processing', 'processing']);
+  assert.equal(resendCalls(calls).filter(m => m.to[0] === 'jo@acme.example.com').length, 1, 'one email, for the reclaimed row');
+});
+
+test('cost (12B): the two web search questions’ estimated spend is stored in cost_micros, an answer given without searching included; nothing when every call failed', async () => {
+  const perQuestion = Math.ceil(9000 * 0.10 + 300 * 0.50 + 1 * 10000); // tokens at the Haiku price plus one search
+  const sent = await run(good());
+  assert.equal(sent.db.state.rows[0].status, 'sent');
+  assert.equal(sent.db.state.rows[0].cost_micros, 2 * perQuestion);
+  // No category: one question.
+  const one = await run(good(), { fetchOpts: { profile: '{"name":"Acme","category":"","location":""}' } });
+  assert.equal(one.db.state.rows[0].cost_micros, perQuestion);
+  // The resend fails: the row is failed, but the calls were billed.
+  const failedSend = await run(good(), { fetchOpts: { resend: false } });
+  assert.equal(failedSend.db.state.rows[0].status, 'failed');
+  assert.equal(failedSend.db.state.rows[0].cost_micros, 2 * perQuestion);
+  // Every model call fails: nothing was billed.
+  const none = await run(good(), { fetchOpts: { anthropic: false } });
+  assert.equal(none.db.state.rows[0].cost_micros, 0);
+  // Answered without searching: unavailable, still billed (no search fee: 0 searches).
+  const calls = [];
+  const base = fakeFetch(calls);
+  const noSearch = async (url, init) => {
+    const res = await base(url, init);
+    if (url !== 'https://api.anthropic.com/v1/messages' || !Array.isArray(JSON.parse(init.body).tools)) return res;
+    const data = await res.json();
+    data.usage.server_tool_use = { web_search_requests: 0 };
+    return new Response(JSON.stringify(data), { status: 200 });
+  };
+  const db = fakeDb();
+  const queue = fakeRunQueue();
+  const env = { ...ENV_BASE, DB: db, AUDIT_QUEUE: queue };
+  await handleAudit(post(good()), env, { waitUntil() {} }, { fetch: noSearch });
+  await handleAuditMessage(env, queue.sent[0], { fetch: noSearch });
+  assert.equal(db.state.rows[0].cost_micros, 2 * Math.ceil(9000 * 0.10 + 300 * 0.50));
+});
+
+test('claim (12B review): a delivery reclaimed after 10 minutes while it still works sends no email and writes nothing when it finishes late; exactly one email', async () => {
+  const T = Date.UTC(2026, 10, 25, 12, 0, 0);
+  const db = fakeDb();
+  const calls = [];
+  const queue = fakeRunQueue();
+  const env = { ...ENV_BASE, DB: db, AUDIT_QUEUE: queue };
+  await handleAudit(post(good()), env, { waitUntil() {} }, { fetch: fakeFetch(calls), now: T });
+  const message = queue.sent[0];
+  // Delivery A claims at T and stalls in its homepage fetch; meanwhile, 11 minutes on, delivery B reclaims the row
+  // and finishes (one email); then A's fetch returns and A runs to its end.
+  let b;
+  const base = fakeFetch(calls);
+  let stalled = false;
+  const slowA = async (url, init) => {
+    if (!stalled && String(url) === 'https://acme.example.com/') {
+      stalled = true;
+      assert.equal(db.state.rows[0].claimed_at, T);
+      b = await handleAuditMessage(env, message, { fetch: base, now: T + 11 * 60000 });
+    }
+    return base(url, init);
+  };
+  const a = await handleAuditMessage(env, message, { fetch: slowA, now: T });
+  assert.equal(b, 'sent');
+  assert.equal(a, 'superseded');
+  const toRequester = resendCalls(calls).filter(m => m.to[0] === 'Jo.Smith+news@Gmail.com');
+  assert.equal(toRequester.length, 1, 'exactly one email to the requester');
+  assert.equal(resendCalls(calls).filter(m => m.to[0] === 'owner@legible.test' && /^Preview request: sent/.test(m.subject)).length, 1, 'one owner notice');
+  const row = db.state.rows[0];
+  assert.equal(row.status, 'sent');
+  assert.equal(row.claimed_at, T + 11 * 60000, 'B\'s claim and B\'s results stand');
+  assert.ok(row.report && row.cost_micros > 0);
+  assert.equal(db.state.claimChecks, 2, 'one claim check per delivery that reached its email');
+
+  // A final update whose claim was taken between the check and the update changes nothing.
+  const db2 = fakeDb();
+  const q2 = fakeRunQueue();
+  const env2 = { ...ENV_BASE, DB: db2, AUDIT_QUEUE: q2 };
+  const calls2 = [];
+  await handleAudit(post(good()), env2, { waitUntil() {} }, { fetch: fakeFetch(calls2), now: T });
+  const base2 = fakeFetch(calls2);
+  const late = async (url, init) => {
+    if (String(url) === 'https://api.resend.com/emails' && JSON.parse(init.body).to[0] === 'Jo.Smith+news@Gmail.com') db2.state.rows[0].claimed_at = T + 1;
+    return base2(url, init);
+  };
+  assert.equal(await handleAuditMessage(env2, q2.sent[0], { fetch: late, now: T }), 'superseded');
+  assert.equal(db2.state.rows[0].status, 'processing', 'the later claim\'s row is left alone');
+  assert.equal(db2.state.rows[0].report, null);
+});
+
+test('reclaim (12B review): a crashed delivery\'s redelivery is handed back, not acked, and the delayed delivery reclaims and emails once; out of deliveries, the dead letter fails the row', async () => {
+  const T = Date.UTC(2026, 10, 25, 12, 0, 0);
+  const db = fakeDb();
+  const calls = [];
+  const queue = fakeRunQueue();
+  const env = { ...ENV_BASE, DB: db, AUDIT_QUEUE: queue };
+  await handleAudit(post(good()), env, { waitUntil() {} }, { fetch: fakeFetch(calls), now: T });
+  const body = queue.sent[0];
+  // Delivery 1 claims at T and the invocation dies (nothing after the claim runs): modelled by the claim alone.
+  Object.assign(db.state.rows[0], { status: 'processing', claimed_at: T });
+  const deliver = async (attempts, now, name = 'legible-audits') => {
+    const m = fakeMessage(body, attempts);
+    await handleQueue({ queue: name, messages: [m] }, env, {}, { fetch: fakeFetch(calls), now });
+    return m;
+  };
+  // Delivery 2, Cloudflare's redelivery a minute later: handed back until the claim is 10 minutes old, plus 60 s.
+  const second = await deliver(2, T + 60000);
+  assert.equal(second.acked, false);
+  assert.deepEqual(second.retried, { delaySeconds: 540 + 60 });
+  assert.equal(resendCalls(calls).length, 0);
+  // Delivery 3, after that delay: reclaims, emails once, acked.
+  const third = await deliver(3, T + 60000 + 600000);
+  assert.equal(third.acked, true);
+  assert.equal(third.retried, null);
+  assert.equal(db.state.rows[0].status, 'sent');
+  assert.equal(db.state.rows[0].claimed_at, T + 660000);
+  assert.equal(resendCalls(calls).filter(m => m.to[0] === 'Jo.Smith+news@Gmail.com').length, 1);
+  // A fourth delivery (max_retries 3 allows one more) finds the row sent: acked, nothing sent.
+  const fourth = await deliver(4, T + 700000);
+  assert.ok(fourth.acked);
+  assert.equal(resendCalls(calls).filter(m => m.to[0] === 'Jo.Smith+news@Gmail.com').length, 1);
+
+  // Out of deliveries: the last one (attempt 4) still finds a fresh claim and is handed back, so Cloudflare moves the
+  // message to the dead-letter queue, whose consumer marks the processing row failed.
+  const db2 = fakeDb();
+  const env2 = { ...ENV_BASE, DB: db2, AUDIT_QUEUE: fakeRunQueue() };
+  await handleAudit(post(good()), env2, { waitUntil() {} }, { fetch: fakeFetch([]), now: T });
+  Object.assign(db2.state.rows[0], { status: 'processing', claimed_at: T + 300000 });
+  const last = fakeMessage(body, 4);
+  await handleQueue({ queue: 'legible-audits', messages: [last] }, env2, {}, { fetch: fakeFetch([]), now: T + 360000 });
+  assert.equal(last.acked, false);
+  assert.deepEqual(last.retried, { delaySeconds: 540 + 60 });
+  const dead = fakeMessage(body, 1);
+  await handleQueue({ queue: 'legible-audits-dlq', messages: [dead] }, env2, {}, { now: T + 400000 });
+  assert.ok(dead.acked);
+  assert.equal(db2.state.rows[0].status, 'failed');
+  // A row claimed before migration 0012 (no claimed_at) is acked as before.
+  const db3 = fakeDb();
+  const env3 = { ...ENV_BASE, DB: db3, AUDIT_QUEUE: fakeRunQueue() };
+  await handleAudit(post(good()), env3, { waitUntil() {} }, { fetch: fakeFetch([]), now: T });
+  Object.assign(db3.state.rows[0], { status: 'processing', claimed_at: null });
+  const legacy = fakeMessage(body, 2);
+  await handleQueue({ queue: 'legible-audits', messages: [legacy] }, env3, {}, { fetch: fakeFetch([]), now: T + 60000 });
+  assert.ok(legacy.acked);
+});
+
+test('spend (12B review): a superseded delivery\'s spend still counts, and the winner adds to it rather than overwriting', async () => {
+  const T = Date.UTC(2026, 10, 25, 12, 0, 0);
+  const perQuestion = Math.ceil(9000 * 0.10 + 300 * 0.50 + 1 * 10000);
+  const db = fakeDb();
+  const calls = [];
+  const queue = fakeRunQueue();
+  const env = { ...ENV_BASE, DB: db, AUDIT_QUEUE: queue };
+  await handleAudit(post(good()), env, { waitUntil() {} }, { fetch: fakeFetch(calls), now: T });
+  const message = queue.sent[0];
+  const base = fakeFetch(calls);
+  // A asks its questions; as its question about the business comes back, B (11 minutes on) reclaims the row and
+  // finishes. A then finds its claim gone before its email: superseded, no email, but its spend is added.
+  let b;
+  const aFetch = async (url, init) => {
+    const res = await base(url, init);
+    if (String(url) === 'https://api.anthropic.com/v1/messages' && !b) {
+      const req = JSON.parse(init.body);
+      if (Array.isArray(req.tools) && req.messages[0].content.startsWith('What do you know about')) {
+        b = handleAuditMessage(env, message, { fetch: base, now: T + 11 * 60000 });
+        await b;
+      }
+    }
+    return res;
+  };
+  assert.equal(await handleAuditMessage(env, message, { fetch: aFetch, now: T }), 'superseded');
+  assert.equal(await b, 'sent');
+  assert.equal(resendCalls(calls).filter(m => m.to[0] === 'Jo.Smith+news@Gmail.com').length, 1);
+  assert.equal(db.state.rows[0].cost_micros, 4 * perQuestion, 'both deliveries\' two questions');
 });

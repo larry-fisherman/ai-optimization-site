@@ -17,7 +17,7 @@
 import { jsonResponse } from './http.js';
 import { readJson, setupAccount } from './admin.js';
 import { parseBrand, cleanText } from './validate.js';
-import { canRun, limitsFor, costCapUsd, capOf, checkedPromptIds } from './plans.js';
+import { canRun, limitsFor, costCapUsd, capOf, checkedPromptIds, DAY_SPEND_SQL, daySpendArgs } from './plans.js';
 import { planEngines } from './dashboard.js';
 import { withinDayLimit, dayLimitStatement } from './limits.js';
 import { ENGINE_IDS } from './engines/index.js';
@@ -231,7 +231,7 @@ export async function handleSuggest(request, env, ctx, account, deps = {}) {
   if (!brand.ok) return fail(brand.reason, 400);
   const input = { name: brand.name, domain: brand.domain, category: brand.category || '', location: brand.location || '' };
   // One batch: the day's count, and the spend the two caps compare (as a daily check does, pipeline.js handleCheck):
-  // this account's spend this UTC month, and everyone's spend today.
+  // this account's spend this UTC month, and everyone's spend today, free previews included (DAY_SPEND_SQL, Phase 12B).
   const day = dayOf(now);
   let within;
   let capped;
@@ -240,8 +240,8 @@ export async function handleSuggest(request, env, ctx, account, deps = {}) {
     const [count, spend] = await db.batch([
       dayLimitStatement(db, `suggest-day:${account.id}`, now),
       db.prepare(`SELECT (SELECT COALESCE(SUM(cost_micros), 0) FROM usage_daily WHERE account_id = ? AND engine IN (${ENGINE_IDS.map(() => '?').join(', ')}) AND day >= ? AND day <= ?) AS month_micros,
-          (SELECT COALESCE(SUM(cost_micros), 0) FROM usage_daily WHERE day = ?) AS day_micros`)
-        .bind(account.id, ...ENGINE_IDS, `${day.slice(0, 8)}01`, day, day),
+          ${DAY_SPEND_SQL} AS day_micros`)
+        .bind(account.id, ...ENGINE_IDS, `${day.slice(0, 8)}01`, day, ...daySpendArgs(day)),
     ]);
     within = ((count.results[0] && count.results[0].count) || 1) <= SUGGESTIONS_PER_DAY;
     const s = spend.results[0] || { month_micros: 0, day_micros: 0 };

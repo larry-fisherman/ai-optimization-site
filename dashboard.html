@@ -120,21 +120,21 @@
                     <div class="card__head">
                       <div>
                         <h2 class="card__title">Named and not named, day by day</h2>
-                        <p class="dash__note">For questions about your field: on each day, how many checks named your brand and how many did not.</p>
+                        <p class="dash__note">For questions about your field: on each day, the share of answers that named your brand and the share that did not.</p>
                       </div>
                     </div>
                     <fieldset class="dash__filter segmented" data-app-filter>
                       <legend class="visually-hidden">AI assistants shown in the chart</legend>
                     </fieldset>
-                    <p class="chart__key" aria-hidden="true"><span><span class="chart__swatch chart__swatch--named"></span>Named</span> <span><span class="chart__swatch chart__swatch--not-named"></span>Not named</span></p>
+                    <p class="chart__key" aria-hidden="true"><span><span class="chart__swatch chart__swatch--named"></span>Named</span> <span><span class="chart__swatch chart__swatch--not-named"></span>Not named</span> <span data-app-chart-marker hidden><span class="chart__swatch chart__swatch--marker"></span><span data-app-chart-marker-text></span></span></p>
                     <div class="chart__frame" data-app-chart></div>
                     <details class="dash__table-toggle">
                       <summary>Show as a table</summary>
                       <div class="table-scroll" role="region" aria-label="Named and not named per day, as a table" tabindex="0">
                         <table class="data-table">
-                          <caption class="visually-hidden">Checks of questions about your field per day, for the AI assistants shown in the chart</caption>
+                          <caption class="visually-hidden">Answers to questions about your field per day, for the AI assistants shown in the chart</caption>
                           <thead>
-                            <tr><th scope="col">Day</th><th scope="col" class="dash__num">Named</th><th scope="col" class="dash__num">Not named</th><th scope="col" class="dash__num">Checks</th></tr>
+                            <tr><th scope="col">Day</th><th scope="col" class="dash__num">Named</th><th scope="col" class="dash__num">Not named</th><th scope="col" class="dash__num">Answers</th><th scope="col" class="dash__num">Share named</th></tr>
                           </thead>
                           <tbody data-app-chart-rows></tbody>
                         </table>
@@ -171,7 +171,7 @@
                 <div class="skel__row"></div><div class="skel__row"></div><div class="skel__row"></div><div class="skel__row"></div><div class="skel__row"></div>
               </div>
               <div class="dash__stack dash__stack--tight" data-section-body hidden>
-                <p class="dash__note">Each cell shows the latest result, and on how many of the days checked the answer named or recognised you. Choose a cell to read that day’s answers and the sources they listed. <span data-app-grid-window></span></p>
+                <p class="dash__note">Each cell shows the latest day’s result: how many of that day’s answers named or recognised you, and where you came among the businesses named (#2 is second). Below it, the same over the whole period, with your average position. Choose a cell to read that day’s answers and the sources they cited. <span data-app-grid-window></span></p>
                 <div class="table-scroll" role="region" aria-label="Results by question and AI assistant, scrollable table" tabindex="0">
                   <table class="data-table dash__grid">
                     <caption class="visually-hidden">Latest result per question and AI assistant</caption>
@@ -207,7 +207,48 @@
                       <tbody data-app-cited-rows></tbody>
                     </table>
                   </div>
-                  <p class="dash__note">To read the sources an answer listed, open its cell in <a href="/dashboard?section=results" data-nav-section="results">Results by question</a>. Sources are shown as text, not links.</p>
+                  <p class="dash__note">To read the sources each answer cited, open its cell in <a href="/dashboard?section=results" data-nav-section="results">Results by question</a>. Sources are shown as text, not links.</p>
+                </div>
+                <div class="card dash__why">
+                  <h2 class="card__title">Why them, not me?</h2>
+                  <p class="dash__note">The sites the assistants cited in answers that named other businesses. Only the sources an answer actually cited are counted.</p>
+                  <p class="dash__note dash__attribution">An answer’s sources are for the whole answer, not for one name. A site here was cited in an answer that named them; it may not be where the name came from.</p>
+                  <p class="dash__state" role="status" aria-live="polite" data-app-why-state></p>
+                  <div class="dash__stack dash__stack--tight" data-app-why-body hidden>
+                    <p class="dash__note" data-app-why-window></p>
+                    <p class="dash__note" data-app-why-cited-from hidden></p>
+                    <p class="dash__note" data-app-why-own hidden></p>
+                    <h3 class="dash__why-heading">Sites to get onto</h3>
+                    <p class="dash__note" data-app-gaps-summary></p>
+                    <ul class="dash__sites" data-app-gaps></ul>
+                    <p class="dash__empty dash__empty--small" data-app-gaps-empty></p>
+                    <h3 class="dash__why-heading">The sites cited in the answers that named a business</h3>
+                    <div class="field dash__why-picker" data-app-why-picker>
+                      <label class="field__label" for="why-name">Business named</label>
+                      <select class="field__input" id="why-name" data-app-why-name></select>
+                    </div>
+                    <p class="dash__note" data-app-why-summary></p>
+                    <ul class="dash__sites" data-app-why-sites></ul>
+                    <p class="dash__empty dash__empty--small" data-app-why-empty></p>
+                  </div>
+                </div>
+                <div class="card dash__crawlers">
+                  <h2 class="card__title">Can AI crawlers read your site?</h2>
+                  <p class="dash__note">Once a week we read your site’s robots.txt, the file that asks crawlers to keep away from some or all of your pages, and show what it asks of each AI crawler. We read that file only, nothing else on your site.</p>
+                  <p class="dash__state" role="status" aria-live="polite" data-app-crawlers-state></p>
+                  <div class="dash__stack dash__stack--tight" data-app-crawlers-body hidden>
+                    <p class="dash__note" data-app-crawlers-checked></p>
+                    <p class="dash__note" data-app-crawlers-summary hidden></p>
+                    <div class="table-scroll" role="region" aria-label="What your robots.txt asks of each AI crawler, scrollable table" tabindex="0" data-app-crawlers-table hidden>
+                      <table class="data-table dash__crawlers-table">
+                        <caption class="visually-hidden">What your robots.txt asks of each AI crawler</caption>
+                        <thead><tr><th scope="col">Crawler</th><th scope="col">What it is for</th><th scope="col">Your robots.txt</th></tr></thead>
+                        <tbody data-app-crawlers-rows></tbody>
+                      </table>
+                    </div>
+                    <p class="dash__note">Google-Extended and Applebot-Extended are robots.txt settings, not crawlers: they never visit, so they never appear in your server logs. Google reads your pages as Googlebot, and blocking Google-Extended does not take your site out of Google Search or its AI Overviews.</p>
+                    <p class="dash__note">robots.txt is a request, not a lock: it shows what your file asks, not whether any crawler has visited or followed it.</p>
+                  </div>
                 </div>
               </div>
             </div>
@@ -227,6 +268,7 @@
                 <div class="card">
                   <h2 class="card__title">Other names the assistants gave</h2>
                   <p class="dash__note" data-app-names-note></p>
+                  <p class="dash__note">Choose “Why them, not me?” beside a name to see the sites cited in the answers that named it, in <a href="/dashboard?section=sources" data-nav-section="sources">Sources and citations</a>.</p>
                   <div class="dash__names-lists" data-app-names></div>
                 </div>
               </div>

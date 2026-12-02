@@ -323,7 +323,7 @@ export function keepChoices(previous, fresh) {
 
 // --- Words for customers ---
 
-// "6 of 125 questions used across all your brands".
+// "6 of 20 questions used across all your brands".
 export function questionsUsedText(used, allowed) {
   const n = Number(used) || 0;
   return Number.isInteger(allowed) && allowed > 0

@@ -29,6 +29,19 @@ const ENGINE_LIST = {
 ENGINE_LIST.growth = [ENGINE_LIST.starter[0], ENGINE_LIST.starter[1], { id: 'perplexity', label: 'Perplexity', shortLabel: 'Perplexity' }, ENGINE_LIST.starter[2]];
 
 const run = (db, sql, ...args) => db.prepare(sql).bind(...args).run();
+// A day-view entry of a check with one answer (Phase 12C): `runs` holds that answer alone; none without a check.
+// Phase 12F: `citedSources` null on the entry and its run when no cited sources were stored (every fixture here).
+const withRuns = a => ({
+  citedSources: null, ...a,
+  runs: a.status === null ? [] : [{ run: 1, status: a.status, error: a.error, answer: a.answer, named: a.named, recognised: a.recognised, position: null, citations: a.citations, citedSources: a.citedSources ?? null, otherNames: a.otherNames }],
+});
+// A daily or totals row of one answer per check (Phase 12C): its answer counts equal its check counts.
+const oneAnswer = r => ({
+  ...r, categoryAnswers: r.categoryChecks, namedAnswers: r.named, brandAnswers: r.brandChecks, recognisedAnswers: r.recognised,
+  citedAnswers: r.cited, positionSum: 0, positionN: 0, answers: r.categoryChecks + r.brandChecks, positiveAnswers: r.named + r.recognised,
+  // Phase 12D: Google's not-shown and monthly-limit skips (none outside the Google tests).
+  notShown: 0, quota: 0,
+});
 const one = (db, sql, ...args) => db.prepare(sql).bind(...args).first();
 
 async function addAccount(db, { email, tier = 'starter', status = 'active', setupAt = 1 }) {
@@ -45,7 +58,8 @@ async function addPrompt(db, accountId, brandId, kind, text, active = 1) {
 // One check row with its mentions and rollup, as the pipeline stores them.
 // `mode` is 'search' (every check since Phase 12A-2, the default), 'plain' or null (rows from before the switch, and
 // from before migrations/0008); a search check may carry `citations` and `cited` (0 or 1), counted in the rollup's
-// search columns as the pipeline does.
+// search columns as the pipeline does. Its answer counters (migrations/0012) count one answer per search check, as the
+// 0012 backfill and RUNS_PER_CHECK=1 store them; multi-answer rows are added by addRuns.
 async function addCheck(db, { account, brand, prompt, kind, engine, day, status = 'ok', error = null, answer = 'An answer.', positive = 0, names = [], at,
   mode = 'search', citations = null, cited = null }) {
   const category = kind === 'category';
@@ -57,17 +71,51 @@ async function addCheck(db, { account, brand, prompt, kind, engine, day, status 
   for (const [name, tracked] of names) await run(db, 'INSERT INTO mentions (check_id, brand_id, run_date, name, tracked) VALUES (?, ?, ?, ?, ?)', id, brand, day, name, tracked ? 1 : 0);
   const s = ok && mode === 'search';
   await run(db, `INSERT INTO daily_rollups (brand_id, engine, day, category_checks, named, brand_checks, recognised, failed, skipped,
-      search_category_checks, search_named, search_brand_checks, search_recognised, cited, search_failed, search_skipped) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      search_category_checks, search_named, search_brand_checks, search_recognised, cited, search_failed, search_skipped,
+      category_runs, named_runs, brand_runs, recognised_runs, cited_runs) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(brand_id, engine, day) DO UPDATE SET category_checks = category_checks + excluded.category_checks, named = named + excluded.named,
     brand_checks = brand_checks + excluded.brand_checks, recognised = recognised + excluded.recognised, failed = failed + excluded.failed, skipped = skipped + excluded.skipped,
     search_category_checks = search_category_checks + excluded.search_category_checks, search_named = search_named + excluded.search_named,
     search_brand_checks = search_brand_checks + excluded.search_brand_checks, search_recognised = search_recognised + excluded.search_recognised, cited = cited + excluded.cited,
-    search_failed = search_failed + excluded.search_failed, search_skipped = search_skipped + excluded.search_skipped`,
+    search_failed = search_failed + excluded.search_failed, search_skipped = search_skipped + excluded.search_skipped,
+    category_runs = category_runs + excluded.category_runs, named_runs = named_runs + excluded.named_runs, brand_runs = brand_runs + excluded.brand_runs,
+    recognised_runs = recognised_runs + excluded.recognised_runs, cited_runs = cited_runs + excluded.cited_runs`,
   brand, engine, day, ok && category ? 1 : 0, ok && category ? positive : 0, ok && !category ? 1 : 0, ok && !category ? positive : 0,
   status === 'failed' ? 1 : 0, status === 'skipped' ? 1 : 0,
   s && category ? 1 : 0, s && category ? positive : 0, s && !category ? 1 : 0, s && !category ? positive : 0, s && cited === 1 ? 1 : 0,
-  mode === 'search' && status === 'failed' ? 1 : 0, mode === 'search' && status === 'skipped' ? 1 : 0);
+  mode === 'search' && status === 'failed' ? 1 : 0, mode === 'search' && status === 'skipped' ? 1 : 0,
+  s && category ? 1 : 0, s && category ? positive : 0, s && !category ? 1 : 0, s && !category ? positive : 0, s && cited === 1 ? 1 : 0);
   return id;
+}
+
+// Phase 12B's extra answers on a check addCheck stored (ok, search): `answers` is answers 2..N, each { status = 'ok',
+// positive = 0, position = null, cited = 0, answer, names = [[name, tracked]] }; answer 1's `position1` too. Sets the
+// check's run columns and adds the answers to the day's rollup answer counters, as the pipeline does.
+async function addRuns(db, checkId, { answers, position1 = null }) {
+  const c = await one(db, 'SELECT brand_id, engine, run_date, named, recognised, cited FROM checks WHERE id = ?', checkId);
+  const category = c.named !== null;
+  const first = { status: 'ok', positive: category ? c.named : c.recognised, position: position1, cited: c.cited || 0 };
+  const all = [first, ...answers.map(a => ({ status: 'ok', positive: 0, position: null, cited: 0, ...a }))];
+  for (const [i, a] of answers.entries()) {
+    const r = all[i + 1];
+    await run(db, `INSERT INTO check_runs (check_id, run_no, status, error, answer, named, recognised, position, citations_json, cited, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`, checkId, i + 2, r.status, r.status === 'ok' ? null : 'x_500', r.status === 'ok' ? (a.answer ?? `Answer ${i + 2}.`) : null,
+    r.status === 'ok' && category ? r.positive : null, r.status === 'ok' && !category ? r.positive : null, r.position, r.status === 'ok' ? '[]' : null, r.status === 'ok' ? r.cited : null);
+    for (const [name, tracked] of a.names || []) {
+      await run(db, 'INSERT INTO mentions (check_id, brand_id, run_date, name, tracked, run_no) VALUES (?, ?, ?, ?, ?, ?)', checkId, c.brand_id, c.run_date, name, tracked ? 1 : 0, i + 2);
+    }
+  }
+  const oks = all.filter(a => a.status === 'ok');
+  const placed = oks.filter(a => a.position !== null);
+  const sum = f => oks.reduce((n, a) => n + f(a), 0);
+  const positionSum = placed.reduce((n, a) => n + a.position, 0);
+  await run(db, `UPDATE checks SET runs = ?, runs_ok = ?, runs_named = ?, runs_recognised = ?, runs_cited = ?, position = ?, position_sum = ?, position_n = ? WHERE id = ?`,
+    all.length, oks.length, category ? sum(a => a.positive) : null, category ? null : sum(a => a.positive), sum(a => a.cited), position1, positionSum, placed.length, checkId);
+  const extra = oks.slice(1);
+  await run(db, `UPDATE daily_rollups SET category_runs = category_runs + ?, named_runs = named_runs + ?, brand_runs = brand_runs + ?, recognised_runs = recognised_runs + ?,
+      cited_runs = cited_runs + ?, position_sum = position_sum + ?, position_n = position_n + ? WHERE brand_id = ? AND engine = ? AND day = ?`,
+  category ? extra.length : 0, category ? extra.reduce((n, a) => n + a.positive, 0) : 0, category ? 0 : extra.length, category ? 0 : extra.reduce((n, a) => n + a.positive, 0),
+  extra.reduce((n, a) => n + a.cited, 0), positionSum, placed.length, c.brand_id, c.engine, c.run_date);
 }
 async function signIn(env, accountId) {
   const now = Date.now();
@@ -183,6 +231,7 @@ test('overview: the shape, engines in plan order, counts from daily_rollups, oth
       ] },
       { id: ids.brandA2, name: 'Second Ledger', domain: 'secondledger.example', competitors: [], prompts: [{ id: ids.p3, kind: 'category', text: 'Who does payroll in Anytown?', checked: true }] },
     ],
+    // Phase 12C: the answer counts beside the check counts; world()'s checks are one answer each.
     daily: [
       { day: '2026-11-10', engine: 'anthropic', ...zero, categoryChecks: 1, named: 1, brandChecks: 1, recognised: 1 },
       { day: '2026-11-10', engine: 'openai', ...zero, categoryChecks: 1 },
@@ -191,12 +240,13 @@ test('overview: the shape, engines in plan order, counts from daily_rollups, oth
       { day: '2026-11-11', engine: 'gemini', ...zero, skipped: 1 },
       { day: '2026-11-12', engine: 'anthropic', ...zero, categoryChecks: 1 },
       { day: '2026-11-12', engine: 'gemini', ...zero, categoryChecks: 1, named: 1 },
-    ],
+    ].map(oneAnswer),
     totals: [
       { engine: 'anthropic', ...zero, categoryChecks: 2, named: 1, brandChecks: 1, recognised: 1, skipped: 1 },
       { engine: 'openai', ...zero, categoryChecks: 1 },
       { engine: 'gemini', ...zero, categoryChecks: 1, named: 1, failed: 1, skipped: 1 },
-    ],
+    ].map(oneAnswer),
+    multiRunFrom: null,
     // One list, from web search answers.
     otherNames: [{ name: 'Harbour Lane', count: 3, tracked: false }, { name: 'Example Books', count: 1, tracked: true }],
     notes: null,
@@ -272,8 +322,9 @@ test('prompts: one row per prompt and engine in plan order, counted in SQL; 3 D1
   assert.equal(res.status, 200);
   assert.equal(calls, 3);
   // Each row counts web search checks only (Phase 12A-2); world()'s checks are all search checks.
-  const modes = r => ({ cited: 0, skippedNoSearchUsed: 0, skippedNoSearch: 0, ...r });
-  const none = { checked: 0, positive: 0, cited: 0, failed: 0, skipped: 0, skippedNoSearchUsed: 0, skippedNoSearch: 0, latest: null };
+  const modes = r => ({ cited: 0, skippedNoSearchUsed: 0, skippedNoSearch: 0, skippedNotShown: 0, skippedQuota: 0, ...r, answers: r.checked, positiveAnswers: r.positive, positionAvg: null });
+  const none = { checked: 0, positive: 0, cited: 0, failed: 0, skipped: 0, skippedNoSearchUsed: 0, skippedNoSearch: 0, skippedNotShown: 0, skippedQuota: 0, latest: null };
+  const latest = (day, positive) => ({ day, positive, answers: 1, positiveAnswers: positive ? 1 : 0, positionAvg: null });
   assert.deepEqual(body, {
     window: { from: FROM, to: TO, clipped: false },
     brand: ids.brandA,
@@ -282,18 +333,20 @@ test('prompts: one row per prompt and engine in plan order, counted in SQL; 3 D1
       { id: ids.p1, kind: 'category', text: 'Which bookkeepers would you recommend in Anytown?', active: true, checked: true },
       { id: ids.p2, kind: 'brand', text: 'What do you know about Sample Ledger Co?', active: true, checked: true },
     ],
+    // Phase 12C: one answer per check here, so answers and positiveAnswers equal checked and positive, and no position
+    // (world()'s rows are from before 12B); latest carries the day's answer counts.
     rows: [
-      { promptId: ids.p1, engine: 'anthropic', checked: 2, positive: 1, failed: 0, skipped: 1, latest: { day: '2026-11-12', positive: false } },
-      { promptId: ids.p1, engine: 'openai', ...none, checked: 1, latest: { day: '2026-11-10', positive: false } },
-      { promptId: ids.p1, engine: 'gemini', ...none, checked: 1, positive: 1, failed: 1, skipped: 1, latest: { day: '2026-11-12', positive: true } },
-      { promptId: ids.p2, engine: 'anthropic', ...none, checked: 1, positive: 1, latest: { day: '2026-11-10', positive: true } },
+      { promptId: ids.p1, engine: 'anthropic', checked: 2, positive: 1, failed: 0, skipped: 1, latest: latest('2026-11-12', false) },
+      { promptId: ids.p1, engine: 'openai', ...none, checked: 1, latest: latest('2026-11-10', false) },
+      { promptId: ids.p1, engine: 'gemini', ...none, checked: 1, positive: 1, failed: 1, skipped: 1, latest: latest('2026-11-12', true) },
+      { promptId: ids.p2, engine: 'anthropic', ...none, checked: 1, positive: 1, latest: latest('2026-11-10', true) },
       { promptId: ids.p2, engine: 'openai', ...none },
       { promptId: ids.p2, engine: 'gemini', ...none },
     ].map(modes),
   });
   // A narrower window counts only its days.
   const one = (await counted(env, `/api/dashboard/prompts?from=2026-11-12&to=2026-11-12`, cookie)).body;
-  assert.deepEqual(one.rows[0], modes({ promptId: ids.p1, engine: 'anthropic', checked: 1, positive: 0, failed: 0, skipped: 0, latest: { day: '2026-11-12', positive: false } }));
+  assert.deepEqual(one.rows[0], modes({ promptId: ids.p1, engine: 'anthropic', checked: 1, positive: 0, failed: 0, skipped: 0, latest: latest('2026-11-12', false) }));
   // The second brand.
   const second = (await counted(env, `/api/dashboard/prompts?brand=${ids.brandA2}`, cookie)).body;
   assert.deepEqual(second.rows.map(r => [r.promptId, r.engine, r.checked]), [[ids.p3, 'anthropic', 0], [ids.p3, 'openai', 0], [ids.p3, 'gemini', 0]]);
@@ -314,7 +367,7 @@ test('prompts drill-down: a day’s answers and other names per engine, plan ord
         otherNames: [{ name: 'Example Books', tracked: true }, { name: 'Harbour Lane', tracked: false }] },
       { engine: 'openai', status: 'ok', error: null, answer: 'An answer.', named: false, recognised: null, model: 'model-x', mode: 'search', citations: [], otherNames: [{ name: 'Harbour Lane', tracked: false }] },
       { engine: 'gemini', status: 'failed', error: 'gemini_500', answer: null, named: null, recognised: null, model: 'model-x', mode: 'search', citations: [], otherNames: [] },
-    ],
+    ].map(withRuns),
   });
   const long = (await counted(env, `/api/dashboard/prompts?prompt=${ids.p1}&day=2026-11-12`, cookie)).body;
   assert.equal(long.answers[0].answer, 'x'.repeat(4000));
@@ -358,7 +411,7 @@ test('removed questions (Phase 11A): listed after the active ones with their cou
   ], 'the removed question follows the active ones; the one checked only before the window is left out');
   const offRows = body.rows.filter(r => r.promptId === ids.off);
   assert.deepEqual(offRows.map(r => [r.engine, r.checked, r.positive, r.latest]), [
-    ['anthropic', 0, 0, null], ['openai', 1, 1, { day: '2026-11-11', positive: true }], ['gemini', 0, 0, null],
+    ['anthropic', 0, 0, null], ['openai', 1, 1, { day: '2026-11-11', positive: true, answers: 1, positiveAnswers: 1, positionAvg: null }], ['gemini', 0, 0, null],
   ]);
   // A window that holds none of its checks leaves it out.
   assert.deepEqual((await counted(env, '/api/dashboard/prompts?from=2026-11-12&to=2026-11-12', cookie)).body.prompts.map(p => p.id), [ids.p1, ids.p2]);
@@ -366,7 +419,7 @@ test('removed questions (Phase 11A): listed after the active ones with their cou
   const day = await counted(env, `/api/dashboard/prompts?prompt=${ids.off}&day=2026-11-11`, cookie);
   assert.equal(day.calls, 2);
   assert.deepEqual(day.body.prompt, { id: ids.off, brand: ids.brandA, kind: 'category', text: 'An old question' });
-  assert.deepEqual(day.body.answers[1], { engine: 'openai', status: 'ok', error: null, answer: 'An old answer.', named: true, recognised: null, model: 'model-x', mode: 'search', citations: [], otherNames: [{ name: 'Harbour Lane', tracked: false }] });
+  assert.deepEqual(day.body.answers[1], withRuns({ engine: 'openai', status: 'ok', error: null, answer: 'An old answer.', named: true, recognised: null, model: 'model-x', mode: 'search', citations: [], otherNames: [{ name: 'Harbour Lane', tracked: false }] }));
 
   // Another account's removed question stays 404 and out of the list, both ways.
   assert.equal((await get(env, `/api/dashboard/prompts?prompt=${offB}&day=2026-11-11`, cookie)).status, 404);
@@ -502,7 +555,7 @@ test('overview: search counters only, under the unprefixed names; plain-only day
   assert.equal(calls, 3);
   assert.equal('searchDays' in body, false);
   const claude = body.totals.find(t => t.engine === 'anthropic');
-  assert.deepEqual(claude, { engine: 'anthropic', categoryChecks: 3, named: 2, brandChecks: 2, recognised: 2, cited: 1, failed: 0, skipped: 1 });
+  assert.deepEqual(claude, oneAnswer({ engine: 'anthropic', categoryChecks: 3, named: 2, brandChecks: 2, recognised: 2, cited: 1, failed: 0, skipped: 1 }));
   // Gemini: the search failures and skip only; the plain failure and the NULL-mode skip are not counted.
   const gemini = body.totals.find(t => t.engine === 'gemini');
   assert.deepEqual([gemini.failed, gemini.skipped], [2, 1]);
@@ -531,12 +584,15 @@ test('prompts: every count is of web search checks only; a removed question chec
   assert.equal(calls, 3);
   const row = (p, e) => body.rows.find(r => r.promptId === p && r.engine === e);
   // The plain answer on the 17th is later, but the latest is the latest web search answer.
+  // Phase 12C: one answer per check, so the answer counts equal the check counts.
+  const day = positive => ({ day: '2026-11-16', positive, answers: 1, positiveAnswers: positive ? 1 : 0, positionAvg: null });
+  const ans = (answers, positiveAnswers) => ({ answers, positiveAnswers, positionAvg: null });
   assert.deepEqual(row(ids.p1, 'anthropic'), {
-    promptId: ids.p1, engine: 'anthropic', checked: 3, positive: 2, cited: 1, failed: 0, skipped: 1, skippedNoSearchUsed: 0, skippedNoSearch: 0, latest: { day: '2026-11-16', positive: true },
+    promptId: ids.p1, engine: 'anthropic', checked: 3, positive: 2, cited: 1, failed: 0, skipped: 1, skippedNoSearchUsed: 0, skippedNoSearch: 0, skippedNotShown: 0, skippedQuota: 0, latest: day(true), ...ans(3, 2),
   });
-  assert.deepEqual(row(ids.p1, 'openai'), { promptId: ids.p1, engine: 'openai', checked: 2, positive: 0, cited: 0, failed: 0, skipped: 0, skippedNoSearchUsed: 0, skippedNoSearch: 0, latest: { day: '2026-11-16', positive: false } });
-  assert.deepEqual(row(ids.p2, 'anthropic'), { promptId: ids.p2, engine: 'anthropic', checked: 2, positive: 2, cited: 0, failed: 0, skipped: 0, skippedNoSearchUsed: 0, skippedNoSearch: 0, latest: { day: '2026-11-16', positive: true } });
-  assert.deepEqual(row(ids.p2, 'gemini'), { promptId: ids.p2, engine: 'gemini', checked: 0, positive: 0, cited: 0, failed: 0, skipped: 0, skippedNoSearchUsed: 0, skippedNoSearch: 0, latest: null });
+  assert.deepEqual(row(ids.p1, 'openai'), { promptId: ids.p1, engine: 'openai', checked: 2, positive: 0, cited: 0, failed: 0, skipped: 0, skippedNoSearchUsed: 0, skippedNoSearch: 0, skippedNotShown: 0, skippedQuota: 0, latest: day(false), ...ans(2, 0) });
+  assert.deepEqual(row(ids.p2, 'anthropic'), { promptId: ids.p2, engine: 'anthropic', checked: 2, positive: 2, cited: 0, failed: 0, skipped: 0, skippedNoSearchUsed: 0, skippedNoSearch: 0, skippedNotShown: 0, skippedQuota: 0, latest: day(true), ...ans(2, 2) });
+  assert.deepEqual(row(ids.p2, 'gemini'), { promptId: ids.p2, engine: 'gemini', checked: 0, positive: 0, cited: 0, failed: 0, skipped: 0, skippedNoSearchUsed: 0, skippedNoSearch: 0, skippedNotShown: 0, skippedQuota: 0, latest: null, ...ans(0, 0) });
   const gemini = row(ids.p1, 'gemini');
   assert.deepEqual([gemini.checked, gemini.failed, gemini.skipped], [1, 2, 1]);
   assert.ok(body.rows.every(r => !('search' in r) && !('plain' in r)));
@@ -574,6 +630,87 @@ test('prompts drill-down: web search answers and their sources, at most 20, as p
   assert.ok(cut.every(c => typeof c.url === 'string' && typeof c.domain === 'string' && typeof c.title === 'string'));
   await run(env.DB, "UPDATE checks SET citations_json = 'not json' WHERE id = ?", ids.s1);
   assert.deepEqual((await counted(env, `/api/dashboard/prompts?prompt=${ids.p1}&day=2026-11-16`, cookie)).body.answers[0].citations, []);
+});
+
+test('Phase 12F: the day view gives each answer\'s cited sources (cited_json) beside the returned ones, null when none were recorded; still 2 D1 calls', async () => {
+  const { env, ids } = await searchWorld();
+  const cookie = await signIn(env, ids.a);
+  const url = `/api/dashboard/prompts?prompt=${ids.p1}&day=2026-11-16`;
+  // Stored before cited sources were recorded: null, on the entry and on its answer 1.
+  let { calls, body } = await counted(env, url, cookie);
+  assert.equal(calls, 2);
+  assert.deepEqual([body.answers[0].citedSources, body.answers[0].runs[0].citedSources], [null, null]);
+  // One of the two returned sources cited: only that one in citedSources; citations unchanged.
+  const cited = [{ url: 'https://directory.example/x', domain: 'directory.example', title: 'A directory' }];
+  await run(env.DB, 'UPDATE checks SET cited_json = ? WHERE id = ?', JSON.stringify(cited), ids.s1);
+  ({ calls, body } = await counted(env, url, cookie));
+  assert.equal(calls, 2);
+  assert.deepEqual(body.answers[0].citedSources, cited);
+  assert.deepEqual(body.answers[0].runs[0].citedSources, cited);
+  assert.equal(body.answers[0].citations.length, 2);
+  // An answer that cited nothing: [], not null.
+  await run(env.DB, "UPDATE checks SET cited_json = '[]' WHERE id = ?", ids.s1);
+  assert.deepEqual((await counted(env, url, cookie)).body.answers[0].citedSources, []);
+});
+
+test('Phase 12C: answers beside checks: several answers per check, old rows as one answer, plain rows never; multiRunFrom; every answer in the day view and the names; same D1 calls', async () => {
+  const { env, ids } = await searchWorld();
+  // 16 Nov: Claude's check of p1 has two more answers: answer 2 names the brand third, answer 3 does not name it.
+  await addRuns(env.DB, ids.s1, { position1: 1, answers: [
+    { positive: 1, position: 3, answer: 'Second answer.', names: [['Run Two Firm', false], ['Harbour Lane', false]] },
+    { positive: 0, answer: 'Third answer.', names: [['Run Three Firm', false]] },
+  ] });
+  // A plain row from before the switch with run columns set anyway: still never counted.
+  await run(env.DB, "UPDATE checks SET runs = 3, runs_ok = 3, runs_named = 3, position_sum = 3, position_n = 3 WHERE mode = 'plain'");
+  const cookie = await signIn(env, ids.a);
+
+  const over = await counted(env, `/api/dashboard/overview?from=${FROM}&to=${TO}`, cookie);
+  assert.equal(over.calls, 3);
+  const claude = over.body.totals.find(t => t.engine === 'anthropic');
+  // Checks are unchanged (answer 1); answers add answers 2 and 3 of the 16th.
+  assert.deepEqual(claude, {
+    engine: 'anthropic', categoryChecks: 3, named: 2, brandChecks: 2, recognised: 2, cited: 1, failed: 0, skipped: 1,
+    categoryAnswers: 5, namedAnswers: 3, brandAnswers: 2, recognisedAnswers: 2, citedAnswers: 1, positionSum: 4, positionN: 2, answers: 7, positiveAnswers: 5,
+    notShown: 0, quota: 0,
+  });
+  const monday = over.body.daily.find(d => d.day === '2026-11-16' && d.engine === 'anthropic');
+  assert.deepEqual([monday.categoryChecks, monday.categoryAnswers, monday.namedAnswers, monday.positionSum, monday.positionN], [1, 3, 2, 4, 2]);
+  // Earlier days are one answer per check, so the first day with more answers than checks is the 16th.
+  assert.equal(over.body.multiRunFrom, '2026-11-16');
+  assert.equal((await counted(env, `/api/dashboard/overview?from=2026-11-17&to=${TO}`, cookie)).body.multiRunFrom, null, 'a window after it holds no such day');
+  assert.equal((await counted(env, '/api/dashboard/overview?from=2026-11-01&to=2026-11-15', cookie)).body.multiRunFrom, null, 'nor one before it');
+  // Every answer's names: Harbour Lane gains answer 2; the names only answers 2 and 3 gave are counted too.
+  const names = Object.fromEntries(over.body.otherNames.map(n => [n.name, n.count]));
+  assert.deepEqual([names['Harbour Lane'], names['Run Two Firm'], names['Run Three Firm'], names['Plain Only Firm']], [5, 1, 1, undefined]);
+
+  const grid = await counted(env, `/api/dashboard/prompts?from=${FROM}&to=${TO}`, cookie);
+  assert.equal(grid.calls, 3);
+  const row = grid.body.rows.find(r => r.promptId === ids.p1 && r.engine === 'anthropic');
+  assert.deepEqual(row, {
+    promptId: ids.p1, engine: 'anthropic', checked: 3, positive: 2, cited: 1, failed: 0, skipped: 1, skippedNoSearchUsed: 0, skippedNoSearch: 0, skippedNotShown: 0, skippedQuota: 0,
+    latest: { day: '2026-11-16', positive: true, answers: 3, positiveAnswers: 2, positionAvg: 2 },
+    answers: 5, positiveAnswers: 3, positionAvg: 2,
+  });
+  // Failed rows have no answers; the plain row's run columns are not read.
+  const gemini = grid.body.rows.find(r => r.promptId === ids.p1 && r.engine === 'gemini');
+  assert.deepEqual([gemini.answers, gemini.positiveAnswers, gemini.positionAvg], [1, 1, null]);
+
+  const day = await counted(env, `/api/dashboard/prompts?prompt=${ids.p1}&day=2026-11-16`, cookie);
+  assert.equal(day.calls, 2);
+  const a = day.body.answers[0];
+  // The entry's own fields stay answer 1's, with answer 1's names only.
+  assert.deepEqual([a.status, a.named, a.otherNames.map(n => n.name)], ['ok', true, ['Search Only Firm', 'Harbour Lane']]);
+  assert.deepEqual(a.runs.map(r => [r.run, r.status, r.answer, r.named, r.recognised, r.position, r.otherNames.map(n => n.name)]), [
+    [1, 'ok', 'An answer.', true, null, 1, ['Search Only Firm', 'Harbour Lane']],
+    [2, 'ok', 'Second answer.', true, null, 3, ['Run Two Firm', 'Harbour Lane']],
+    [3, 'ok', 'Third answer.', false, null, null, ['Run Three Firm']],
+  ]);
+  assert.equal(a.runs[0].citations.length, 2);
+  assert.deepEqual(a.runs[1].citations, []);
+  // ChatGPT has one answer; Gemini's failed check is one failed answer.
+  assert.deepEqual(day.body.answers.map(x => x.runs.map(r => r.status)), [['ok', 'ok', 'ok'], ['ok'], ['failed']]);
+  // Another account's answers stay out: account B cannot read A's day, and A's answers 2 and 3 never show to B.
+  assert.equal((await get(env, `/api/dashboard/prompts?prompt=${ids.p1}&day=2026-11-16`, await signIn(env, ids.b))).status, 404);
 });
 
 test('cross-account: the search counts, cited counts and sources of another account never show', async () => {
@@ -682,4 +819,48 @@ test('overview: notes show only for the latest month whose report for that brand
   assert.equal((await notes()).month, '2026-10');
   await run(env.DB, "UPDATE reports SET status = 'sent' WHERE brand_id = ? AND month = '2026-11'", ids.brandA);
   assert.equal((await notes()).month, '2026-11');
+});
+
+// --- Google AI Overviews (Phase 12D) ---
+
+test('Google AI Overviews: an extraEngines account sees the engine last; not shown and the monthly limit are counted apart from results, never as Not named; same D1 calls', async () => {
+  const db = createD1();
+  const env = { ...ENV, DB: db };
+  const a = await addAccount(db, { email: 'pilot@brand.test' });
+  await run(db, `UPDATE accounts SET limits_json = '{"extraEngines":["aioverview"]}' WHERE id = ?`, a);
+  const b = await addBrand(db, a, 'Pilot Co');
+  const p = await addPrompt(db, a, b, 'category', 'Which firms?');
+  const g = { account: a, brand: b, prompt: p, kind: 'category', engine: 'aioverview' };
+  await addCheck(db, { ...g, day: '2026-11-16', positive: 1 });
+  await addCheck(db, { ...g, day: '2026-11-18', status: 'skipped', error: 'not_shown' });
+  await run(db, "UPDATE daily_rollups SET not_shown = 1 WHERE engine = 'aioverview' AND day = '2026-11-18'");
+  await addCheck(db, { ...g, day: '2026-11-20', status: 'skipped', error: 'quota' });
+  await addCheck(db, { ...g, engine: 'anthropic', day: '2026-11-20', status: 'skipped', error: 'cost_cap' });
+  const cookie = await signIn(env, a);
+
+  const over = await counted(env, `/api/dashboard/overview?from=${FROM}&to=${TO}`, cookie);
+  assert.equal(over.calls, 3);
+  assert.deepEqual(over.body.engines.map(e => [e.id, e.label, e.shortLabel]).at(-1), ['aioverview', 'Google AI Overviews', 'Google AIO']);
+  const google = over.body.totals.find(t => t.engine === 'aioverview');
+  assert.deepEqual([google.categoryChecks, google.named, google.skipped, google.notShown, google.quota, google.answers], [1, 1, 2, 1, 1, 1]);
+  assert.deepEqual(over.body.daily.filter(d => d.engine === 'aioverview').map(d => [d.day, d.categoryChecks, d.skipped, d.notShown, d.quota]),
+    [['2026-11-16', 1, 0, 0, 0], ['2026-11-18', 0, 1, 1, 0], ['2026-11-20', 0, 1, 0, 1]]);
+  const claude = over.body.totals.find(t => t.engine === 'anthropic');
+  assert.deepEqual([claude.skipped, claude.notShown, claude.quota], [1, 0, 0], 'a cost-cap skip is neither');
+
+  const grid = await counted(env, `/api/dashboard/prompts?from=${FROM}&to=${TO}`, cookie);
+  assert.equal(grid.calls, 3);
+  const row = grid.body.rows.find(r => r.engine === 'aioverview');
+  assert.deepEqual([row.checked, row.positive, row.skipped, row.skippedNotShown, row.skippedQuota], [1, 1, 2, 1, 1]);
+
+  // The day view carries the reason, so the page can say which it was.
+  const view = await counted(env, `/api/dashboard/prompts?prompt=${p}&day=2026-11-18`, cookie);
+  const entry = view.body.answers.find(x => x.engine === 'aioverview');
+  assert.deepEqual([entry.status, entry.error, entry.answer, entry.named], ['skipped', 'not_shown', null, null]);
+
+  // Another account without extraEngines never sees the engine.
+  const other = await addAccount(db, { email: 'other@brand.test' });
+  await addBrand(db, other, 'Other Co');
+  const plain = await counted(env, `/api/dashboard/overview?from=${FROM}&to=${TO}`, await signIn(env, other));
+  assert.ok(!plain.body.engines.some(e => e.id === 'aioverview'));
 });

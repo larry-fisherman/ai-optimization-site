@@ -1,28 +1,34 @@
 // Plan limits, the engines each plan asks (in display order) and what an account's status allows.
-import { engineById } from './engines/index.js';
+import { engineById, ENGINE_IDS } from './engines/index.js';
 
 // prompts: checked on each check day (checkDaysFor), a total across all of the account's brands. engines: how many engines the plan asks.
 // brands: brands on the plan. competitors: per brand.
 export const COMPETITORS_PER_BRAND = 10;
 // Phase 12A (owner, 2026-11-23): Growth 20 and Pro 45 questions. Phase 12A-3 (owner, O-Q12, 2026-11-24): Starter 15,
 // checked on Mondays, Wednesdays and Fridays only (checkDaysFor), so every plan keeps a 40% margin or better with
-// live web search on every check. Engine counts change in Phase 12D.
+// live web search on every check. Phase 12D: engine counts 4/5/5, room for Google AI Overviews on top of each plan's
+// ENGINES_* list; while it is in pilot it is in no ENGINES_* var and an account gets it only through
+// limits_json.extraEngines (enginesFor), so the engines a plan actually asks are unchanged.
 export const PLAN_LIMITS = Object.freeze({
-  starter: Object.freeze({ prompts: 15, engines: 3, brands: 1, competitors: COMPETITORS_PER_BRAND }),
-  growth: Object.freeze({ prompts: 20, engines: 4, brands: 3, competitors: COMPETITORS_PER_BRAND }),
-  pro: Object.freeze({ prompts: 45, engines: 4, brands: 10, competitors: COMPETITORS_PER_BRAND }),
+  starter: Object.freeze({ prompts: 15, engines: 4, brands: 1, competitors: COMPETITORS_PER_BRAND }),
+  growth: Object.freeze({ prompts: 20, engines: 5, brands: 3, competitors: COMPETITORS_PER_BRAND }),
+  pro: Object.freeze({ prompts: 45, engines: 5, brands: 10, competitors: COMPETITORS_PER_BRAND }),
 });
 export const LIMIT_KEYS = Object.freeze(['prompts', 'engines', 'brands', 'competitors']);
 // Each plan's monthly price in US dollars, for the owner area's projected spend against it (Phase 12A). Enterprise
-// is priced per agreement: null. Keep in step with the Stripe Prices and packages.html (prices change in Phase 12F).
-export const PLAN_PRICE_USD = Object.freeze({ starter: 69, growth: 149, pro: 349, enterprise: null });
+// is priced per agreement: null. Keep in step with the Stripe Prices (tools/stripe-setup.mjs) and packages.html
+// (Phase 12F, owner O-Q1 and O-Q12: Starter $79, Growth $199, Pro $449).
+export const PLAN_PRICE_USD = Object.freeze({ starter: 79, growth: 199, pro: 449, enterprise: null });
 // Also allowed in an account's limits_json: its own monthly API spend cap in US dollars (see costCapUsd).
 export const COST_CAP_KEY = 'costCapUsd';
+// And (Phase 12D) engines the account is asked on top of its tier's ENGINES_* list: an array of registry ids, each at
+// most once (the Google AI Overviews pilot: ["aioverview"]). Set by the owner (owner area or the token API's limits).
+export const EXTRA_ENGINES_KEY = 'extraEngines';
 
-// Enterprise is agreed by hand: it must carry prompts, brands and competitors in limits_json. It always asks all
-// four engines (ENTERPRISE_ENGINES), whatever limits_json says about engines.
+// Enterprise is agreed by hand: it must carry prompts, brands and competitors in limits_json. Its engine count is
+// always ENTERPRISE_ENGINES (5 since Phase 12D: every engine of ENGINES_PRO plus one extra), whatever limits_json says.
 export const ACCOUNT_TIERS = Object.freeze(['starter', 'growth', 'pro', 'enterprise']);
-export const ENTERPRISE_ENGINES = 4;
+export const ENTERPRISE_ENGINES = 5;
 
 // Stripe subscription statuses. Checks run for RUN_STATUSES only. READ_STATUSES can sign in and read (read-only
 // once checks have stopped, until retention deletes the data); a subscription that never completed cannot.
@@ -34,11 +40,18 @@ export const canRun = status => RUN_STATUSES.includes(status);
 export const canRead = status => READ_STATUSES.includes(status);
 
 // A limits override: an object whose LIMIT_KEYS entries, where present, are whole numbers of at least 1
-// (competitors may be 0). Returns the clean object, or null if anything else is in it.
+// (competitors may be 0); costCapUsd a number; extraEngines (Phase 12D) an array of registry engine ids without
+// repeats (empty is allowed and means none). Returns the clean object, or null if anything else is in it.
 export function parseLimits(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
   const out = {};
   for (const [k, v] of Object.entries(input)) {
+    if (k === EXTRA_ENGINES_KEY) {
+      if (!Array.isArray(v) || v.length > ENGINE_IDS.length) return null;
+      if (!v.every(id => typeof id === 'string' && ENGINE_IDS.includes(id)) || new Set(v).size !== v.length) return null;
+      out[k] = [...v];
+      continue;
+    }
     if (k === COST_CAP_KEY) {
       if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > 1000000) return null;
       out[k] = v;
@@ -100,15 +113,25 @@ export function costCapUsd(env, account) {
   return capOf(env && env[`COST_CAP_USD_${tier}`]);
 }
 
-// Engine ids for the account, in the order of its tier's ENGINES_<TIER> var (the display order),
-// cut to the account's engine count. Enterprise reads ENGINES_PRO and gets all of it (limitsFor sets its engine
-// count to ENTERPRISE_ENGINES). An unknown tier, or Enterprise without its limits, gets none.
+// The account's extraEngines (limits_json), or [] when it has none or its limits_json does not parse.
+export function extraEnginesOf(account) {
+  if (!account || !account.limits_json) return [];
+  try {
+    const parsed = parseLimits(JSON.parse(account.limits_json));
+    return parsed && Array.isArray(parsed[EXTRA_ENGINES_KEY]) ? parsed[EXTRA_ENGINES_KEY] : [];
+  } catch { return []; }
+}
+
+// Engine ids for the account, in the order of its tier's ENGINES_<TIER> var (the display order), then (Phase 12D) the
+// ids its limits_json lists in extraEngines, without repeats, cut to the account's engine count. Enterprise reads
+// ENGINES_PRO and gets all of it (limitsFor sets its engine count to ENTERPRISE_ENGINES). An unknown tier, or
+// Enterprise without its limits, gets none.
 export function enginesFor(env, account) {
   const limits = limitsFor(account);
   if (!limits) return [];
   const tier = account.tier === 'enterprise' ? 'pro' : account.tier;
   const ids = String((env && env[`ENGINES_${tier.toUpperCase()}`]) || '').split(',').map(s => s.trim()).filter(Boolean);
-  return [...new Set(ids)].slice(0, limits.engines);
+  return [...new Set([...ids, ...extraEnginesOf(account)])].slice(0, limits.engines);
 }
 
 // Check days (Phase 12A-3, owner decision O-Q12): Starter accounts are checked on some UTC weekdays only, set by

@@ -14,7 +14,9 @@
 // (migrations/0005_auth.sql) are deleted on every run, whatever the retention vars say: they ride in the daily
 // counts' batch, so they cost no D1 call of their own, and get their own batch only when that part is off. Help
 // requests (migrations/0011_self_serve.sql) resolved more than HELP_RETENTION_DAYS ago ride in the same batch, and an
-// account's help requests go with the account purge, before the account row.
+// account's help requests go with the account purge, before the account row. Weekly AI crawler access results
+// (crawler_checks, Phase 12G) beyond the latest CRAWLER_KEEP per brand ride in the same batch; a purged account's go
+// before its brands.
 import { dayOf } from './pipeline.js';
 import { RUN_STATUSES } from './plans.js';
 
@@ -25,6 +27,7 @@ export const PURGE_ROUNDS = 12;
 export const PURGE_ACCOUNTS = 5;
 export const SUBSCRIPTION_CHUNK = 500;
 export const HELP_RETENTION_DAYS = 90;
+export const CRAWLER_KEEP = 12; // weekly robots.txt results kept per brand (Phase 12G)
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 // A retention period in whole days: digits only, at least 1 ("1e3" and "90days" are not accepted). Empty or
@@ -85,6 +88,11 @@ export async function cleanupTracking(env, now = Date.now()) {
   // Help requests resolved more than HELP_RETENTION_DAYS ago (D18). Open ones stay until resolved or purged with
   // their account. Last in the list, so the counts below keep their places.
   expired.push(db.prepare('DELETE FROM help_requests WHERE resolved_at IS NOT NULL AND resolved_at < ?').bind(now - HELP_RETENTION_DAYS * DAY_MS));
+  // AI crawler access (Phase 12G, migrations/0014_crawler_access.sql): each brand keeps its latest CRAWLER_KEEP weekly
+  // robots.txt results, whatever the retention vars say. After the help requests, so the counts above keep their places.
+  expired.push(db.prepare(`DELETE FROM crawler_checks WHERE id IN (SELECT c.id FROM crawler_checks c
+    WHERE (SELECT COUNT(*) FROM crawler_checks n WHERE n.brand_id = c.brand_id
+      AND (n.checked_at > c.checked_at OR (n.checked_at = c.checked_at AND n.id > c.id))) >= ${CRAWLER_KEEP})`));
   const expiredCounts = results => {
     out.loginTokens = results[0].meta.changes;
     out.sessions = results[1].meta.changes;
@@ -140,6 +148,7 @@ export async function cleanupTracking(env, now = Date.now()) {
           db.prepare(`DELETE FROM usage_daily WHERE account_id = ? AND ${empty}`).bind(id, id),
           db.prepare(`DELETE FROM competitors WHERE brand_id IN (${brands}) AND ${empty}`).bind(id, id),
           db.prepare(`DELETE FROM team_notes WHERE brand_id IN (${brands}) AND ${empty}`).bind(id, id),
+          db.prepare(`DELETE FROM crawler_checks WHERE brand_id IN (${brands}) AND ${empty}`).bind(id, id),
           db.prepare(`DELETE FROM reports WHERE (account_id = ? OR brand_id IN (${brands})) AND ${empty}`).bind(id, id, id),
           db.prepare(`DELETE FROM prompts WHERE account_id = ? AND ${empty}`).bind(id, id),
           db.prepare(`DELETE FROM brands WHERE account_id = ? AND ${empty}`).bind(id, id),

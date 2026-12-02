@@ -722,13 +722,14 @@ test('monthly: a month of checks, the 03:00 cron on the 2nd, a draft, the team�
   assert.ok(sent[0].text.includes('\nhttps://legibletechnologies.com/dashboard\n'), 'no SITE_URL in this env: the default');
   for (const line of [
     'This summary covers Sample Ledger Co. for January 2027: checks ran on 31 days, from 1 Jan 2027 to 31 Jan 2027 (UTC).',
-    'Claude named Sample Ledger Co. in 124 of 124 checks of questions about your field, and recognised it in 31 of 31 checks of questions about the brand itself.',
-    'ChatGPT (via API) named Sample Ledger Co. in 0 of 124 checks of questions about your field, and recognised it in 0 of 31 checks of questions about the brand itself.',
-    'Gemini named Sample Ledger Co. in 62 of 124 checks of questions about your field, and recognised it in 31 of 31 checks of questions about the brand itself.',
+    'Claude named Sample Ledger Co. in 124 of 124 answers to questions about your field (average position 1 when named), and recognised it in 31 of 31 answers to questions about the brand itself.',
+    'ChatGPT (via API) named Sample Ledger Co. in 0 of 124 answers to questions about your field, and recognised it in 0 of 31 answers to questions about the brand itself.',
+    'Gemini named Sample Ledger Co. in 62 of 124 answers to questions about your field (average position 1 when named), and recognised it in 31 of 31 answers to questions about the brand itself.',
     // Every check uses web search: the brand question's answers on Claude and Gemini cite the brand's own site.
-    '  Claude: ✓ Recognised (31 of 31 days), your site cited on 31 days; Legible team review: described correctly',
-    '  Gemini: ✓ Recognised (31 of 31 days), your site cited on 31 days; Legible team review: described with outdated details',
-    'Claude named Sample Ledger Co. in 124 of 124 checks of questions about your field, and recognised it in 31 of 31 checks of questions about the brand itself. Your site cited as a source in 31 of 155 search answers.',
+    // Phase 12C: counted in answers (one per check here: RUNS_PER_CHECK is unset), with the average position.
+    '  Claude: ✓ Recognised in 31 of 31 answers, your site cited in 31 answers; Legible team review: described correctly',
+    '  Gemini: ✓ Recognised in 31 of 31 answers, your site cited in 31 answers; Legible team review: described with outdated details',
+    'Claude named Sample Ledger Co. in 124 of 124 answers to questions about your field (average position 1 when named), and recognised it in 31 of 31 answers to questions about the brand itself. Your site cited as a source in 31 of 155 search answers.',
     `HOW THESE RESULTS ARE MADE\n${MONTHLY_DISCLAIMER_SEARCH}\n`,
     '- Example Books & Tax (a competitor you listed): in 124 answers',
     `1. ${NOTES.recommendations[0]}`,

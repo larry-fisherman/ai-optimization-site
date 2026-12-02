@@ -9,6 +9,8 @@
 // /api/owner/brand/domain), and each brand's category and location in the setup form. A customer's help message is
 // shown as text only. Phase 11C: this is the Accounts section of the app shell; the open requests across accounts
 // moved to their own section (owner-help.js), and "Back to accounts" returns from one account to the table.
+// Phase 12D: "Google AI Overviews (pilot)" switches the engine on for one account (POST /api/owner/account/engines,
+// limits_json.extraEngines), while it is on no plan.
 import { api } from './api.js';
 import { isPlainClick } from './shell.js';
 import {
@@ -16,7 +18,7 @@ import {
   SORT_KEYS, sortAccounts, nextSort, filterAccounts,
   setupModel, emptyBrand, emptyPrompt, emptyCompetitor, promptCount, setupBody, setupProblems, saveErrorText,
   PROMPT_KINDS, KIND_LABELS, NOTE_STATUSES, MAX_NAME, MAX_PROMPT, MAX_NOTE,
-  checkTable, checkCountText, earlierPlainText, notesBody, recentMonths,
+  checkTable, checkCountText, answerCountText, earlierPlainText, notesBody, recentMonths,
   withOpenHelp, helpFlag, setupByText, helpLine, helpState, sendStep, domainOf, brandNameOf,
 } from './owner-data.js';
 
@@ -204,6 +206,7 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged, on
       fact('Stripe customer', a.customerId || 'None (set up by hand)'),
     );
     renderChecks();
+    renderGoogle();
     renderAccountHelp();
     renderSites();
     model = setupModel(current);
@@ -251,7 +254,7 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged, on
   function renderChecks() {
     const c = current.checks;
     const earlier = earlierPlainText(c.earlierPlain);
-    $('[data-oa-checks-note]').textContent = `Web search checks stored from ${c.from} to ${c.to} (UTC), by AI assistant: ok, failed and skipped.${earlier ? ` ${earlier}` : ''}`;
+    $('[data-oa-checks-note]').textContent = `Web search checks stored from ${c.from} to ${c.to} (UTC), by AI assistant: ok, failed and skipped, with the answers they asked beneath.${earlier ? ` ${earlier}` : ''}`;
     const rows = checkTable(c.rows, current.account.engines, current.engineLabels);
     const body = $('[data-oa-checks]');
     if (!rows.length) {
@@ -266,15 +269,53 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged, on
       const tr = el('tr');
       const th = el('th', null, r.label);
       th.scope = 'row';
-      const cell = counts => {
+      const cell = (counts, answers) => {
         const td = el('td', null, checkCountText(counts));
         if (counts.failed || counts.skipped) td.classList.add('owner__flag');
+        // Phase 12C: the answers those checks asked, beneath.
+        td.append(el('br'), el('span', 'dash__note', answerCountText(answers)));
         return td;
       };
-      tr.append(th, cell(r.search));
+      tr.append(th, cell(r.search, r.answers));
       return tr;
     }));
   }
+
+  // --- Google AI Overviews pilot (Phase 12D) ---
+
+  const googleBox = $('[data-oa-google]');
+  const googleSave = $('[data-oa-google-save]');
+  const googleState = $('[data-oa-google-state]');
+  const GOOGLE = 'aioverview';
+  const extraOf = account => (account.limitsOverride && Array.isArray(account.limitsOverride.extraEngines) ? account.limitsOverride.extraEngines : []);
+  function renderGoogle() {
+    googleBox.checked = extraOf(current.account).includes(GOOGLE);
+    googleSave.disabled = false;
+    say(googleState, '');
+  }
+  googleSave.addEventListener('click', async () => {
+    if (!current) return;
+    const others = extraOf(current.account).filter(id => id !== GOOGLE);
+    const on = googleBox.checked;
+    googleSave.disabled = true;
+    say(googleState, 'Saving…');
+    try {
+      const res = await api('/api/owner/account/engines', { method: 'POST', body: { accountId: current.account.id, extraEngines: on ? [...others, GOOGLE] : others }, stayOn401: true });
+      if (res.status === 401) { signedOut(); return; }
+      if (!res.ok || !res.data.ok) {
+        fail(googleState, 'Not saved: the request was refused. Please reload the account and try again.');
+        googleSave.disabled = false;
+        return;
+      }
+      const done = on ? 'Saved: this account is checked on Google AI Overviews from its next check day.' : 'Saved: this account is no longer checked on Google AI Overviews.';
+      await reloadAccount();
+      say(googleState, done);
+    } catch (err) {
+      console.error(err);
+      fail(googleState, 'Not saved: the request failed. Please try again.');
+      googleSave.disabled = false;
+    }
+  });
 
   // --- The setup form ---
 

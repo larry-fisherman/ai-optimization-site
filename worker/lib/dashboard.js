@@ -9,14 +9,25 @@
 // names (categoryChecks, named, ...), and checks rows with mode = 'search'. A day that had only plain checks reads
 // as a day with no checks. The kind is always taken from the stored rows, never from config.
 //
+// Answers (Phase 12C): since Phase 12B each check asks its engine several times (RUNS_PER_CHECK). Beside the check
+// counts, every read adds answer counts: the overview from daily_rollups' *_runs and position counters, the prompt
+// grid and the day view from the checks' run columns (worker/lib/runs.js), where a row from before 12B is one answer.
+// The other names count the names of every answer (mentions of every run_no), so "in N answers" is what it says.
+//
+// Google AI Overviews (Phase 12D, engine 'aioverview', for the accounts whose limits_json lists it): two kinds of
+// skipped check are counted apart, never as results and never as "Not named": notShown (Google showed no AI Overview,
+// daily_rollups.not_shown, migrations/0013) and quota (not checked: the month's Google calls had reached
+// GOOGLE_MONTHLY_CALL_LIMIT; counted from the raw checks rows, error = 'quota', so only within raw retention). Both
+// are also in `skipped`, which they are part of.
+//
 // D1 calls: at most 3 per request including the session lookup (every read of a step goes in one db.batch), well
 // inside D1 Free's 50 queries per invocation. Rows read are another matter, and are billed: counting is done in
 // SQL on the existing indexes, but the raw tables are large. Worst case per load, for a Pro brand holding all
 // 300 prompts on 4 engines:
 //   - the prompt grid reads every check of the brand in its window, capped at 31 days: 300 x 4 x 31 = 37,200 rows;
 //   - the overview's other names read every mention of the brand in the same 31-day cap (up to 20 per category
-//     check, about 8 in practice) plus each mention's check by primary key: about 600,000 rows at 8 per check,
-//     up to about 1.5 million at 20;
+//     answer, about 8 in practice) plus each mention's check by primary key: about 600,000 rows at 8 per answer,
+//     up to about 1.5 million at 20, and since Phase 12B up to RUNS_PER_CHECK (3) times that, one set per answer;
 //   - the overview's day and engine counts read daily_rollups over up to 24 months: at most 4 x 731 = 2,924 rows.
 // A Starter brand (50 prompts, 3 engines) is about a sixth of that. Fine on Workers Paid (D1 bills rows read per
 // million); on D1 Free (5 million rows read a day, shared with the checks) a few Pro loads could use the day's
@@ -25,6 +36,7 @@ import { jsonResponse } from './http.js';
 import { canRun, limitsFor, enginesFor, promptWithinLimit, checkedPromptIds, checkDaysFor } from './plans.js';
 import { engineById } from './engines/index.js';
 import { dayOf, isDay } from './pipeline.js';
+import { OK_RUNS, POSITIVE_RUNS, CITED_RUNS, POSITION_SUM, POSITION_N, avgPosition } from './runs.js';
 
 export const DEFAULT_WINDOW_DAYS = 30;
 export const MAX_WINDOW_DAYS = 731; // 24 months: a longer range is cut to the latest 731 days
@@ -103,6 +115,33 @@ export function latestNotes(rows, engineIds) {
   return { month: rows[0].month, readability, recommendations, descriptions };
 }
 
+// The answer counts of a daily_rollups row (Phase 12C; migrations/0012_runs.sql): the ok web search answers of
+// questions about the field and about the brand, those that named or recognised the brand, those that cited its own
+// site, and the sum and count of its positions. A day from before 12B was backfilled with one answer per check.
+// answers, positiveAnswers and citedAnswers are over both kinds of question.
+export function answerCounts(r) {
+  const n = v => Number(v) || 0;
+  const out = {
+    categoryAnswers: n(r.category_runs), namedAnswers: n(r.named_runs),
+    brandAnswers: n(r.brand_runs), recognisedAnswers: n(r.recognised_runs),
+    citedAnswers: n(r.cited_runs), positionSum: n(r.position_sum), positionN: n(r.position_n),
+  };
+  return {
+    ...out,
+    answers: out.categoryAnswers + out.brandAnswers,
+    positiveAnswers: out.namedAnswers + out.recognisedAnswers,
+  };
+}
+
+// The first day (YYYY-MM-DD) among the overview's daily rows with more answers than checks, or null: from then on a
+// question was asked more than once a day (Phase 12B). The chart marks it.
+export function firstMultiRunDay(daily) {
+  for (const r of daily || []) {
+    if (r.answers > r.categoryChecks + r.brandChecks) return r.day;
+  }
+  return null;
+}
+
 // D1 calls: the session lookup, one batch for the account's brands, prompts and competitors, and (when it has a
 // brand) one batch for that brand's counts, other names, last check, cost-cap skips and the team's latest notes.
 // 3 at most.
@@ -131,26 +170,30 @@ export async function handleOverview(request, env, ctx, account, deps = {}) {
     let lastCheckAt = null;
     let costCapped = false;
     let notes = null;
+    let multiRunFrom = null;
     if (brand && engineIds.length) {
       const inEngines = marks(engineIds);
-      const [d, t, m, last, capped, n] = await db.batch([
+      const [d, t, m, last, capped, n, quota] = await db.batch([
         // Per day and engine, from daily_rollups (its primary key is brand_id, engine, day): the search counters only.
         // A day with no search check at all (a day from before the switch with only plain checks) has no row here.
-        db.prepare(`SELECT day, engine, search_category_checks, search_named, search_brand_checks, search_recognised, cited, search_failed, search_skipped
+        db.prepare(`SELECT day, engine, search_category_checks, search_named, search_brand_checks, search_recognised, cited, search_failed, search_skipped,
+            category_runs, named_runs, brand_runs, recognised_runs, cited_runs, position_sum, position_n, not_shown
           FROM daily_rollups
           WHERE brand_id = ? AND engine IN (${inEngines}) AND day >= ? AND day <= ?
             AND search_category_checks + search_brand_checks + search_failed + search_skipped > 0 ORDER BY day`).bind(brand.id, ...engineIds, s.from, s.to),
         // The same, summed per engine over the window.
         db.prepare(`SELECT engine, SUM(search_category_checks) AS search_category_checks, SUM(search_named) AS search_named,
             SUM(search_brand_checks) AS search_brand_checks, SUM(search_recognised) AS search_recognised, SUM(cited) AS cited,
-            SUM(search_failed) AS search_failed, SUM(search_skipped) AS search_skipped FROM daily_rollups
+            SUM(search_failed) AS search_failed, SUM(search_skipped) AS search_skipped,
+            SUM(category_runs) AS category_runs, SUM(named_runs) AS named_runs, SUM(brand_runs) AS brand_runs, SUM(recognised_runs) AS recognised_runs,
+            SUM(cited_runs) AS cited_runs, SUM(position_sum) AS position_sum, SUM(position_n) AS position_n, SUM(not_shown) AS not_shown FROM daily_rollups
           WHERE brand_id = ? AND engine IN (${inEngines}) AND day >= ? AND day <= ? GROUP BY engine`).bind(brand.id, ...engineIds, s.from, s.to),
         // The most frequent other names given by the plan's engines in web search answers, in the latest 31 days of
         // the window: the top TOP_OTHER_NAMES, ranked in SQL. Mentions of plain checks (before the switch) are left out.
-        // Answer 1's names only (Phase 12B; answers 2..N are read from 12C on): NULL run_no is an older row, answer 1.
+        // Every answer's names (Phase 12C): n is the number of answers that gave the name.
         db.prepare(`SELECT m.name AS name, COUNT(*) AS n, MAX(m.tracked) AS tracked
             FROM mentions m JOIN checks c ON c.id = m.check_id
-            WHERE m.brand_id = ? AND m.run_date >= ? AND m.run_date <= ? AND c.engine IN (${inEngines}) AND c.mode = 'search' AND COALESCE(m.run_no, 1) = 1
+            WHERE m.brand_id = ? AND m.run_date >= ? AND m.run_date <= ? AND c.engine IN (${inEngines}) AND c.mode = 'search'
             GROUP BY m.name ORDER BY n DESC, m.name LIMIT ${TOP_OTHER_NAMES}`).bind(brand.id, names.from, names.to, ...engineIds),
         // When the brand was last checked: the latest web search row of its latest day with one (Phase 12A-2: a day
         // with only plain checks reads as no checks, so it is not the last check either).
@@ -162,19 +205,29 @@ export async function handleOverview(request, env, ctx, account, deps = {}) {
           .bind(brand.id, account.id, brand.id, ...engineIds, s.from, s.to),
         // The team's notes for the latest month with a sent report (migrations/0006_reports.sql), on the (brand_id, month) indexes.
         db.prepare(NOTES_SQL).bind(brand.id, brand.id),
+        // Checks not made because the month's Google calls had reached GOOGLE_MONTHLY_CALL_LIMIT (Phase 12D), per day and
+        // engine, on checks' (brand_id, run_date) index.
+        db.prepare(`SELECT run_date AS day, engine, COUNT(*) AS n FROM checks WHERE brand_id = ? AND account_id = ? AND run_date >= ? AND run_date <= ?
+            AND engine IN (${inEngines}) AND mode = 'search' AND status = 'skipped' AND error = 'quota' GROUP BY run_date, engine`)
+          .bind(brand.id, account.id, s.from, s.to, ...engineIds),
       ]);
       const order = id => engineIds.indexOf(id);
-      // The search counters under the unprefixed names.
+      // The search counters under the unprefixed names, then the answer counters (Phase 12C).
       const counts = r => ({
         categoryChecks: r.search_category_checks || 0, named: r.search_named || 0,
         brandChecks: r.search_brand_checks || 0, recognised: r.search_recognised || 0, cited: r.cited || 0,
         failed: r.search_failed || 0, skipped: r.search_skipped || 0,
+        ...answerCounts(r),
+        // Phase 12D: of the skipped, Google showed no AI Overview (notShown) or the monthly Google limit was reached (quota).
+        notShown: r.not_shown || 0,
       });
+      const quotaOf = (day, engine) => quota.results.filter(q => q.engine === engine && (day === null || q.day === day)).reduce((t, q) => t + q.n, 0);
       daily = d.results
         .sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : order(a.engine) - order(b.engine)))
-        .map(r => ({ day: r.day, engine: r.engine, ...counts(r) }));
+        .map(r => ({ day: r.day, engine: r.engine, ...counts(r), quota: quotaOf(r.day, r.engine) }));
       const byEngine = new Map(t.results.map(r => [r.engine, r]));
-      totals = engineIds.map(id => ({ engine: id, ...counts(byEngine.get(id) || {}) }));
+      totals = engineIds.map(id => ({ engine: id, ...counts(byEngine.get(id) || {}), quota: quotaOf(null, id) }));
+      multiRunFrom = firstMultiRunDay(daily);
       otherNames = m.results.map(r => ({ name: r.name, count: r.n, tracked: r.tracked === 1 }));
       const at = last.results[0] && last.results[0].at;
       lastCheckAt = at == null ? null : new Date(at).toISOString();
@@ -215,6 +268,8 @@ export async function handleOverview(request, env, ctx, account, deps = {}) {
       })),
       daily,
       totals,
+      // Phase 12C: the first day of the window with more answers than checks (several answers per question), or null.
+      multiRunFrom,
       otherNames,
       notes,
     }, 200);
@@ -234,10 +289,22 @@ export async function handleOverview(request, env, ctx, account, deps = {}) {
 // positive, cited, failed, skipped, latest } are of web search checks only (mode = 'search'). Each of `prompts`
 // has `checked` (Phase 12A): false for an active question beyond the account-wide question limit (paused), counted
 // brand by brand then by id as the daily fan-out counts them (plans.js), and for a removed one.
+// Phase 12C: each row also has `answers` (the ok answers in the window), `positiveAnswers` (those that named or
+// recognised the brand) and `positionAvg` (the brand's average position over the answers that named it, one decimal,
+// or null), and `latest` adds that day's `answers`, `positiveAnswers` and `positionAvg`. A row from before 12B is one
+// answer (worker/lib/runs.js).
 // With `prompt=<id>&day=<YYYY-MM-DD>`: that day's answers and other names, one entry per engine of the plan, each
 // with its `mode` ('search', or null for no web search row that day) and `citations`. Only mode = 'search' rows are
 // read: a day that had only a plain check (before the switch) reads as no check that day. The prompt may
 // be a removed one (inactive) of an active brand of the account, so its past answers stay readable.
+// Phase 12C: each entry's fields are answer 1's, as before, and `runs` lists every answer of the check:
+// [{ run, status, error, answer, named, recognised, position, citations, otherNames }], answer 1 from `checks`, answers
+// 2..N from `check_runs`, each with the names that answer gave (mentions grouped by COALESCE(run_no, 1)); [] when the
+// engine has no web search row that day.
+// Phase 12F: each entry and each run also has `citedSources`, the sources that answer actually cited (`cited_json`,
+// migrations/0013_google.sql), or null when the answer was stored before they were recorded (or did not come back);
+// `citations` stays every source returned with it. The page shows the cited ones, and the returned ones, labelled
+// so, only when `citedSources` is null.
 // D1 calls: the session lookup and one batch. 2.
 export async function handlePrompts(request, env, ctx, account, deps = {}) {
   const now = deps.now || Date.now();
@@ -258,7 +325,9 @@ export async function handlePrompts(request, env, ctx, account, deps = {}) {
     if (!brand) return jsonResponse({ ...base, prompts: [], rows: [] }, 200);
 
     // latest: the latest day with an ok search answer and its result, as 'YYYY-MM-DD' plus '1' or '0', so one MAX
-    // finds both. Every count is of mode = 'search' rows.
+    // finds both, then (Phase 12C) '|'-separated that day's ok answers, positive answers and position sum and count.
+    // One row per prompt, engine and day (checks' unique key), so the day decides the MAX. Every count is of
+    // mode = 'search' rows.
     const inEngines = engineIds.length ? marks(engineIds) : "''";
     const [p, c, ahead] = await db.batch([
       // The active prompts, then the removed ones with a check in the raw window (on checks' (prompt_id, engine,
@@ -274,7 +343,14 @@ export async function handlePrompts(request, env, ctx, account, deps = {}) {
           SUM(status = 'skipped') AS skipped,
           SUM(status = 'skipped' AND error = 'no_search_used') AS skipped_no_search_used,
           SUM(status = 'skipped' AND error = 'no_search') AS skipped_no_search,
-          MAX(CASE WHEN status = 'ok' THEN run_date || COALESCE(named, recognised, 0) END) AS latest
+          SUM(status = 'skipped' AND error = 'not_shown') AS skipped_not_shown,
+          SUM(status = 'skipped' AND error = 'quota') AS skipped_quota,
+          MAX(CASE WHEN status = 'ok' THEN run_date || COALESCE(named, recognised, 0)
+            || '|' || ${OK_RUNS} || '|' || ${POSITIVE_RUNS} || '|' || ${POSITION_SUM} || '|' || ${POSITION_N} END) AS latest,
+          SUM(${OK_RUNS}) AS answers,
+          SUM(${POSITIVE_RUNS}) AS positive_answers,
+          SUM(${POSITION_SUM}) AS position_sum,
+          SUM(${POSITION_N}) AS position_n
         FROM checks WHERE brand_id = ? AND account_id = ? AND run_date >= ? AND run_date <= ?
           AND engine IN (${inEngines}) AND mode = 'search'
         GROUP BY prompt_id, engine`).bind(brand.id, account.id, w.from, w.to, ...engineIds),
@@ -305,7 +381,13 @@ export async function handlePrompts(request, env, ctx, account, deps = {}) {
           // Of the skipped: answered without searching (no_search_used) and engine cannot search (no_search).
           skippedNoSearchUsed: r ? r.skipped_no_search_used || 0 : 0,
           skippedNoSearch: r ? r.skipped_no_search || 0 : 0,
+          // Phase 12D (Google AI Overviews): no AI Overview shown, and not checked at the monthly Google limit.
+          skippedNotShown: r ? r.skipped_not_shown || 0 : 0,
+          skippedQuota: r ? r.skipped_quota || 0 : 0,
           latest: latestOf(r && r.latest),
+          answers: r ? r.answers || 0 : 0,
+          positiveAnswers: r ? r.positive_answers || 0 : 0,
+          positionAvg: r ? avgPosition(r.position_sum, r.position_n) : null,
         });
       }
     }
@@ -316,7 +398,12 @@ export async function handlePrompts(request, env, ctx, account, deps = {}) {
   }
 }
 
-const latestOf = v => (v ? { day: v.slice(0, 10), positive: v.slice(10) === '1' } : null);
+// The `latest` value of the grouped count: { day, positive, answers, positiveAnswers, positionAvg }, or null.
+export function latestOf(v) {
+  if (!v) return null;
+  const [flag, ok, positive, sum, n] = String(v).slice(10).split('|');
+  return { day: v.slice(0, 10), positive: flag === '1', answers: Number(ok) || 0, positiveAnswers: Number(positive) || 0, positionAvg: avgPosition(sum, n) };
+}
 
 // A stored citations_json as [{ url, domain, title }] of strings, at most MAX_CITATIONS; [] for anything else.
 // The values come from model output: the page shows them as text only, never as links.
@@ -340,13 +427,17 @@ async function promptDay(request, env, account, q) {
   const db = env.DB;
   const engines = planEngines(env, account);
   try {
-    const [p, c, m] = await db.batch([
+    const ofDay = "SELECT id FROM checks WHERE prompt_id = ? AND run_date = ? AND account_id = ? AND mode = 'search'";
+    const [p, c, m, extra] = await db.batch([
       db.prepare('SELECT p.id, p.brand_id, p.kind, p.text FROM prompts p JOIN brands b ON b.id = p.brand_id WHERE p.id = ? AND p.account_id = ? AND b.account_id = ? AND b.active = 1')
         .bind(promptId, account.id, account.id),
-      db.prepare("SELECT id, engine, status, error, answer, named, recognised, model, mode, citations_json FROM checks WHERE prompt_id = ? AND run_date = ? AND account_id = ? AND mode = 'search'")
+      db.prepare("SELECT id, engine, status, error, answer, named, recognised, position, model, mode, citations_json, cited_json FROM checks WHERE prompt_id = ? AND run_date = ? AND account_id = ? AND mode = 'search'")
         .bind(promptId, day, account.id),
-      // Answer 1's names only, matching the answer shown (Phase 12B; the other answers come in 12C).
-      db.prepare("SELECT m.check_id, m.name, m.tracked FROM mentions m WHERE m.check_id IN (SELECT id FROM checks WHERE prompt_id = ? AND run_date = ? AND account_id = ? AND mode = 'search') AND COALESCE(m.run_no, 1) = 1 ORDER BY m.id")
+      // Every answer's names (Phase 12C), with the answer that gave each: NULL run_no is an older row, answer 1.
+      db.prepare(`SELECT m.check_id, COALESCE(m.run_no, 1) AS run_no, m.name, m.tracked FROM mentions m WHERE m.check_id IN (${ofDay}) ORDER BY m.id`)
+        .bind(promptId, day, account.id),
+      // Answers 2..N of the day's checks (Phase 12B's check_runs), in order.
+      db.prepare(`SELECT check_id, run_no, status, error, answer, named, recognised, position, citations_json, cited_json FROM check_runs WHERE check_id IN (${ofDay}) ORDER BY check_id, run_no`)
         .bind(promptId, day, account.id),
     ]);
     const row = p.results[0];
@@ -354,9 +445,22 @@ async function promptDay(request, env, account, q) {
     const brandId = q.get('brand');
     if (brandId !== null && (!ID.test(brandId) || Number(brandId) !== row.brand_id)) return fail('not_found', 404);
     const byEngine = new Map(c.results.map(r => [r.engine, r]));
+    const namesOf = (checkId, run) => m.results.filter(x => x.check_id === checkId && x.run_no === run).map(x => ({ name: x.name, tracked: x.tracked === 1 }));
+    const runOf = (checkId, run, r) => ({
+      run,
+      status: r.status,
+      error: r.error ?? null,
+      answer: typeof r.answer === 'string' ? r.answer.slice(0, MAX_ANSWER) : null,
+      named: r.named == null ? null : r.named === 1,
+      recognised: r.recognised == null ? null : r.recognised === 1,
+      position: r.position ?? null,
+      citations: r.citations_json == null ? [] : citationsOf(r.citations_json),
+      citedSources: r.cited_json == null ? null : citationsOf(r.cited_json),
+      otherNames: namesOf(checkId, run),
+    });
     const answers = engines.map(e => {
       const r = byEngine.get(e.id);
-      if (!r) return { engine: e.id, status: null, error: null, answer: null, named: null, recognised: null, model: null, mode: null, citations: [], otherNames: [] };
+      if (!r) return { engine: e.id, status: null, error: null, answer: null, named: null, recognised: null, model: null, mode: null, citations: [], citedSources: null, otherNames: [], runs: [] };
       return {
         engine: e.id,
         status: r.status,
@@ -367,7 +471,9 @@ async function promptDay(request, env, account, q) {
         model: r.model ?? null,
         mode: 'search',
         citations: r.citations_json == null ? [] : citationsOf(r.citations_json),
-        otherNames: m.results.filter(x => x.check_id === r.id).map(x => ({ name: x.name, tracked: x.tracked === 1 })),
+        citedSources: r.cited_json == null ? null : citationsOf(r.cited_json),
+        otherNames: namesOf(r.id, 1),
+        runs: [runOf(r.id, 1, r), ...extra.results.filter(x => x.check_id === r.id).map(x => runOf(r.id, x.run_no, x))],
       };
     });
     return jsonResponse({ prompt: { id: row.id, brand: row.brand_id, kind: row.kind, text: row.text }, day, engines, answers }, 200);

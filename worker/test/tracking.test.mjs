@@ -7,7 +7,7 @@ import {
 } from '../lib/plans.js';
 import { requireAdmin, handleAdminAccounts, handleAdminAccount, setupAccount } from '../lib/admin.js';
 import { countD1 } from './_queue.mjs';
-import { cleanupTracking, HELP_RETENTION_DAYS } from '../lib/retention.js';
+import { cleanupTracking, HELP_RETENTION_DAYS, CRAWLER_KEEP } from '../lib/retention.js';
 import worker from '../index.js';
 import { parseBrand, parsePrompt, parseCompetitor, parseDomain, cleanText } from '../lib/validate.js';
 
@@ -86,14 +86,15 @@ test('the D1 fake: first, all, run and a batch that rolls back as one', async ()
 // --- Plan limits (worker/lib/plans.js) ---
 
 test('plan limits and engines per tier, in the var order', () => {
-  assert.deepEqual(PLAN_LIMITS.starter, { prompts: 15, engines: 3, brands: 1, competitors: 10 });
-  assert.deepEqual(PLAN_LIMITS.growth, { prompts: 20, engines: 4, brands: 3, competitors: 10 });
-  assert.deepEqual(PLAN_LIMITS.pro, { prompts: 45, engines: 4, brands: 10, competitors: 10 });
+  // Phase 12D: engine counts 4/5/5 (room for Google AI Overviews through extraEngines; the ENGINES_* lists are unchanged).
+  assert.deepEqual(PLAN_LIMITS.starter, { prompts: 15, engines: 4, brands: 1, competitors: 10 });
+  assert.deepEqual(PLAN_LIMITS.growth, { prompts: 20, engines: 5, brands: 3, competitors: 10 });
+  assert.deepEqual(PLAN_LIMITS.pro, { prompts: 45, engines: 5, brands: 10, competitors: 10 });
   assert.deepEqual(enginesFor(ENGINE_VARS, { tier: 'starter' }), ['anthropic', 'openai', 'gemini']);
   assert.deepEqual(enginesFor(ENGINE_VARS, { tier: 'growth' }), ['anthropic', 'openai', 'perplexity', 'gemini']);
   assert.deepEqual(enginesFor(ENGINE_VARS, { tier: 'pro' }), ['anthropic', 'openai', 'perplexity', 'gemini']);
   // The var's order is kept, spaces and repeats are dropped, and the list is cut to the tier's engine count.
-  assert.deepEqual(enginesFor({ ENGINES_STARTER: ' gemini , anthropic,anthropic,openai,perplexity ' }, { tier: 'starter' }), ['gemini', 'anthropic', 'openai']);
+  assert.deepEqual(enginesFor({ ENGINES_STARTER: ' gemini , anthropic,anthropic,openai,perplexity,aioverview ' }, { tier: 'starter' }), ['gemini', 'anthropic', 'openai', 'perplexity']);
   // An override that lowers the engine count keeps Claude first.
   assert.deepEqual(enginesFor(ENGINE_VARS, { tier: 'pro', limits_json: '{"engines":2}' }), ['anthropic', 'openai']);
   assert.deepEqual(enginesFor(ENGINE_VARS, { tier: 'growth', limits_json: '{"engines":1}' }), ['anthropic']);
@@ -142,17 +143,17 @@ test('checkDaysFor (Phase 12A-3): Starter reads CHECK_DAYS_STARTER strictly; emp
 
 test('limitsFor honours limits_json and ignores a broken one', () => {
   assert.deepEqual(limitsFor({ tier: 'starter' }), PLAN_LIMITS.starter);
-  assert.deepEqual(limitsFor({ tier: 'growth', limits_json: '{"prompts":200}' }), { prompts: 200, engines: 4, brands: 3, competitors: 10 });
+  assert.deepEqual(limitsFor({ tier: 'growth', limits_json: '{"prompts":200}' }), { prompts: 200, engines: 5, brands: 3, competitors: 10 });
   assert.deepEqual(limitsFor({ tier: 'growth', limits_json: 'not json' }), PLAN_LIMITS.growth);
   assert.deepEqual(limitsFor({ tier: 'growth', limits_json: '{"prompts":-1}' }), PLAN_LIMITS.growth);
   assert.equal(limitsFor({ tier: 'enterprise' }), null);
   assert.equal(limitsFor({ tier: 'enterprise', limits_json: '{"prompts":1000}' }), null);
   assert.equal(limitsFor({ tier: 'enterprise', limits_json: '{"prompts":1000,"engines":4,"brands":25}' }), null, 'competitors still required');
   assert.deepEqual(limitsFor({ tier: 'enterprise', limits_json: '{"prompts":1000,"brands":25,"competitors":10}' }),
-    { prompts: 1000, engines: 4, brands: 25, competitors: 10 }, 'engines not required');
-  assert.deepEqual(limitsFor({ tier: 'enterprise', limits_json: '{"prompts":1000,"engines":1,"brands":25,"competitors":10}' }).engines, 4);
+    { prompts: 1000, engines: 5, brands: 25, competitors: 10 }, 'engines not required');
+  assert.deepEqual(limitsFor({ tier: 'enterprise', limits_json: '{"prompts":1000,"engines":1,"brands":25,"competitors":10}' }).engines, 5);
   assert.deepEqual(limitsFor({ tier: 'enterprise', limits_json: '{"prompts":1000,"engines":4,"brands":25,"competitors":10}' }),
-    { prompts: 1000, engines: 4, brands: 25, competitors: 10 });
+    { prompts: 1000, engines: 5, brands: 25, competitors: 10 });
   assert.equal(limitsFor({ tier: 'platinum' }), null);
   assert.equal(limitsFor(null), null);
   assert.deepEqual(parseLimits({ prompts: 60 }), { prompts: 60 });
@@ -357,7 +358,7 @@ test('admin: setup creates the account through the router without an Origin head
   assert.equal(out.account.tier, 'starter');
   assert.equal(out.account.status, 'active');
   assert.equal(out.account.customerId, null);
-  assert.deepEqual(out.account.limits, { prompts: 15, engines: 3, brands: 1, competitors: 10 });
+  assert.deepEqual(out.account.limits, { prompts: 15, engines: 4, brands: 1, competitors: 10 });
   assert.equal(out.account.limitsOverride, null);
   assert.deepEqual(out.account.engines, ['anthropic', 'openai', 'gemini']);
   assert.equal(out.account.promptsUsed, 5);
@@ -484,7 +485,7 @@ test('admin: a setup over the plan limit is refused with the limit named and not
   res = await setup(env, growth);
   assert.equal(res.status, 200);
   const raised = await res.json();
-  assert.deepEqual(raised.account.limits, { prompts: 150, engines: 4, brands: 3, competitors: 10 });
+  assert.deepEqual(raised.account.limits, { prompts: 150, engines: 5, brands: 3, competitors: 10 });
   assert.deepEqual(raised.account.limitsOverride, { prompts: 150 });
   const enterprise = { email: 'big@brand.test', tier: 'enterprise', brands: [] };
   res = await setup(env, enterprise);
@@ -498,7 +499,7 @@ test('admin: a setup over the plan limit is refused with the limit named and not
   res = await setup(env, enterprise);
   assert.equal(res.status, 200);
   const big = await res.json();
-  assert.deepEqual(big.account.limits, { prompts: 1000, engines: 4, brands: 25, competitors: 10 });
+  assert.deepEqual(big.account.limits, { prompts: 1000, engines: 5, brands: 25, competitors: 10 });
   assert.deepEqual(big.account.engines, ['anthropic', 'openai', 'perplexity', 'gemini']);
 });
 
@@ -1017,4 +1018,101 @@ test('0012 catch-up (12B review): the one-off SQL in the migration header fills 
   ]);
   db.sqlite.exec(sql);
   assert.deepEqual(read(), once, 'a second run changes nothing');
+});
+
+// --- migrations/0013_google.sql (Phase 12D) ---
+
+test('0013: applies on 0012-era data; daily_rollups gains not_shown, 0 on every existing row; checks and check_runs gain only cited_json (NULL); nothing else changes', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { join, dirname } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const dir = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'migrations');
+  assert.equal(migrationFiles().indexOf('0013_google.sql'), 12, 'applied after 0012_runs.sql');
+  const db = createD1({ migrate: false });
+  for (const name of migrationFiles().filter(n => n < '0013')) db.sqlite.exec(readFileSync(join(dir, name), 'utf8'));
+  db.sqlite.exec(`INSERT INTO accounts (id, email, normalised_email, tier, status, created_at, updated_at) VALUES (1, 'a@brand.test', 'a@brand.test', 'growth', 'active', 1, 1)`);
+  db.sqlite.exec(`INSERT INTO brands (id, account_id, name, domain, created_at) VALUES (1, 1, 'A Co.', 'a.example', 1)`);
+  db.sqlite.exec(`INSERT INTO daily_rollups (brand_id, engine, day, search_category_checks, search_named, search_skipped, category_runs, named_runs) VALUES
+    (1, 'anthropic', '2026-11-30', 4, 2, 1, 12, 5), (1, 'gemini', '2026-12-01', 2, 0, 0, 6, 0)`);
+  const before = (await db.prepare('SELECT * FROM daily_rollups ORDER BY day, engine').all()).results;
+  const checksBefore = db.sqlite.prepare('PRAGMA table_info(checks)').all().map(c => c.name);
+  const runsBefore = db.sqlite.prepare('PRAGMA table_info(check_runs)').all().map(c => c.name);
+  db.sqlite.exec(readFileSync(join(dir, '0013_google.sql'), 'utf8'));
+  assert.deepEqual((await db.prepare('SELECT * FROM daily_rollups ORDER BY day, engine').all()).results, before.map(r => ({ ...r, not_shown: 0 })));
+  // Phase 12E (orchestrator's decision, 2026-12-01): the sources each answer cited, nullable, added at the end.
+  assert.deepEqual(db.sqlite.prepare('PRAGMA table_info(checks)').all().map(c => c.name), [...checksBefore, 'cited_json'], 'checks gains cited_json only');
+  assert.deepEqual(db.sqlite.prepare('PRAGMA table_info(check_runs)').all().map(c => c.name), [...runsBefore, 'cited_json'], 'check_runs gains cited_json only');
+  for (const t of ['checks', 'check_runs']) {
+    const c = db.sqlite.prepare(`PRAGMA table_info(${t})`).all().find(x => x.name === 'cited_json');
+    assert.equal(c.notnull, 0);
+    assert.equal(c.dflt_value, null);
+  }
+  const col = db.sqlite.prepare('PRAGMA table_info(daily_rollups)').all().find(c => c.name === 'not_shown');
+  assert.equal(col.notnull, 1);
+  assert.equal(col.dflt_value, '0');
+  // A new row without the column gets 0.
+  db.sqlite.exec(`INSERT INTO daily_rollups (brand_id, engine, day) VALUES (1, 'aioverview', '2026-12-01')`);
+  assert.equal(await db.prepare("SELECT not_shown FROM daily_rollups WHERE engine = 'aioverview'").first('not_shown'), 0);
+});
+
+// --- migrations/0014_crawler_access.sql (Phase 12G) ---
+
+test('0014: applies on 0013-era data; adds crawler_checks with its brand index and status check; nothing else changes', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { join, dirname } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const dir = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'migrations');
+  assert.equal(migrationFiles().indexOf('0014_crawler_access.sql'), 13, 'applied after 0013_google.sql');
+  const db = createD1({ migrate: false });
+  for (const name of migrationFiles().filter(n => n < '0014')) db.sqlite.exec(readFileSync(join(dir, name), 'utf8'));
+  db.sqlite.exec(`INSERT INTO accounts (id, email, normalised_email, tier, status, created_at, updated_at) VALUES (1, 'a@brand.test', 'a@brand.test', 'growth', 'active', 1, 1)`);
+  db.sqlite.exec(`INSERT INTO brands (id, account_id, name, domain, created_at) VALUES (1, 1, 'A Co.', 'a.example', 1)`);
+  const tables = () => db.sqlite.prepare("SELECT name, sql FROM sqlite_master WHERE type IN ('table', 'index') AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(r => ({ ...r }));
+  const before = tables();
+  const brands = (await db.prepare('SELECT * FROM brands').all()).results;
+  db.sqlite.exec(readFileSync(join(dir, '0014_crawler_access.sql'), 'utf8'));
+  const after = tables();
+  assert.deepEqual(after.filter(t => !t.name.includes('crawler')), before, 'no other table or index changes');
+  assert.deepEqual(after.filter(t => t.name.includes('crawler')).map(t => t.name), ['crawler_checks', 'idx_crawler_checks_brand']);
+  assert.deepEqual(db.sqlite.prepare('PRAGMA table_info(crawler_checks)').all().map(c => [c.name, c.notnull]),
+    [['id', 0], ['brand_id', 1], ['checked_at', 1], ['status', 1], ['rules_json', 0]]);
+  assert.deepEqual(db.sqlite.prepare('PRAGMA index_info(idx_crawler_checks_brand)').all().map(c => c.name), ['brand_id', 'checked_at']);
+  assert.deepEqual((await db.prepare('SELECT * FROM brands').all()).results, brands);
+  for (const status of ['ok', 'no_robots', 'error']) db.sqlite.exec(`INSERT INTO crawler_checks (brand_id, checked_at, status, rules_json) VALUES (1, 1, '${status}', '{}')`);
+  assert.throws(() => db.sqlite.exec("INSERT INTO crawler_checks (brand_id, checked_at, status) VALUES (1, 1, 'visited')"), /CHECK/);
+  db.sqlite.exec('PRAGMA foreign_keys = ON');
+  assert.throws(() => db.sqlite.exec("INSERT INTO crawler_checks (brand_id, checked_at, status) VALUES (99, 1, 'ok')"), /FOREIGN KEY/);
+});
+
+test('retention: each brand keeps its latest 12 crawler results (no extra D1 call); the account purge deletes them before the brands', async () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  const db = createD1();
+  const env = { ...ADMIN_ENV, DB: db, RAW_RETENTION_DAYS: '90', ROLLUP_RETENTION_DAYS: '730', CANCELLED_RETENTION_DAYS: '30' };
+  await setup(env, seed()); // account 1, active
+  await setup(env, { ...seed(), email: 'gone@brand.test', status: 'canceled' }, NOW - 40 * DAY); // account 2, inactive 40 days
+  const brandOf = account => db.prepare('SELECT id FROM brands WHERE account_id = ? ORDER BY id').bind(account).first('id');
+  const kept = await brandOf(1);
+  const gone = await brandOf(2);
+  const add = (brand, at) => db.prepare("INSERT INTO crawler_checks (brand_id, checked_at, status, rules_json) VALUES (?, ?, 'ok', '{}')").bind(brand, at).run();
+  assert.equal(CRAWLER_KEEP, 12);
+  for (let w = 0; w < 15; w++) await add(kept, NOW - w * 7 * DAY);
+  await add(kept, NOW); // two rows at the same time: the later id is the newer
+  for (let w = 0; w < 3; w++) await add(gone, NOW - w * 7 * DAY);
+
+  const counted = countD1(db);
+  const out = await cleanupTracking({ ...env, DB: counted }, NOW);
+  assert.equal(out.accounts, 1, 'the cancelled account is purged, its crawler rows first (foreign keys on)');
+  assert.equal(counted.counter.calls, out.rounds, 'one D1 call per round, as before: the crawler deletes add none');
+  const left = (await db.prepare('SELECT brand_id, checked_at FROM crawler_checks ORDER BY checked_at DESC, id DESC').all()).results;
+  assert.equal(left.length, 12);
+  assert.ok(left.every(r => r.brand_id === kept));
+  assert.equal(left[11].checked_at, NOW - 10 * 7 * DAY, 'the newest 12: both rows at NOW and the 10 weeks before');
+  assert.equal(await count(db, `SELECT COUNT(*) AS n FROM brands WHERE id = ${gone}`), 0);
+
+  // With every retention var off the trim still runs, in the expired rows' own batch.
+  await add(kept, NOW + DAY);
+  const off = await cleanupTracking({ ...env, ROLLUP_RETENTION_DAYS: '', RAW_RETENTION_DAYS: '', CANCELLED_RETENTION_DAYS: '' }, NOW);
+  assert.equal(off.rounds, 1);
+  assert.equal(await count(db, 'SELECT COUNT(*) AS n FROM crawler_checks'), 12);
+  assert.equal(await count(db, `SELECT MIN(checked_at) AS n FROM crawler_checks`), NOW - 9 * 7 * DAY);
 });

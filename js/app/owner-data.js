@@ -225,16 +225,20 @@ export const helpState = r => (r && r.resolvedAt ? `Resolved on ${formatWhen(r.r
 
 // GET /api/owner/account's checks.rows as a table: one row per engine (in `engines` order, then any other), with
 // the ok, failed and skipped counts of its web search checks (Phase 12A-2: a row of any other mode is not counted).
-// [{ engine, label, search: { ok, failed, skipped } }].
+// [{ engine, label, search: { ok, failed, skipped }, answers: { ok, failed, skipped } }]: Phase 12C adds the answers
+// those checks asked (a row without `answers`, from an older Worker, counts one per check).
 export function checkTable(rows, engines, labels) {
   const label = id => ((labels || []).find(l => l.id === id) || {}).label || id;
   const searchRows = (rows || []).filter(r => r.mode === 'search');
   const ids = [...(engines || [])];
   for (const r of searchRows) if (!ids.includes(r.engine)) ids.push(r.engine);
   return ids.map(id => {
-    const row = { engine: id, label: label(id), search: { ok: 0, failed: 0, skipped: 0 } };
+    const row = { engine: id, label: label(id), search: { ok: 0, failed: 0, skipped: 0 }, answers: { ok: 0, failed: 0, skipped: 0 } };
     for (const r of searchRows) {
-      if (r.engine === id && Object.hasOwn(row.search, r.status)) row.search[r.status] += r.n;
+      if (r.engine === id && Object.hasOwn(row.search, r.status)) {
+        row.search[r.status] += r.n;
+        row.answers[r.status] += typeof r.answers === 'number' ? r.answers : r.n;
+      }
     }
     return row;
   });
@@ -243,6 +247,8 @@ export function checkTable(rows, engines, labels) {
 export const earlierPlainText = n => (n > 0 ? `${n} earlier ${n === 1 ? 'check' : 'checks'} without web search, not shown.` : '');
 // "12 ok · 1 failed · 0 skipped".
 export const checkCountText = c => `${c.ok} ok · ${c.failed} failed · ${c.skipped} skipped`;
+// Phase 12C (wording item 12C-17, owner-only): the answers beside the checks, "Answers: 36 · 3 · 0" in the same order.
+export const answerCountText = a => `Answers: ${a.ok} · ${a.failed} · ${a.skipped}`;
 
 // --- Team notes ---
 

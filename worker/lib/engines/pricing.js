@@ -22,6 +22,14 @@ export const PRICES = {
   perplexity: {
     'perplexity/sonar': { input: 1.00, output: 1.00, request: 0.005 },
   },
+  // Google AI Overviews (Phase 12D): priced per provider call, keyed by the provider (the adapters' `model`). These are
+  // fallbacks only: the SerpApi adapter reports 0 on the free plan (GOOGLE_MONTHLY_CALL_LIMIT set) and DataForSEO
+  // reports each task's cost. ESTIMATES as of 2026-11-23: SerpApi paid plans about $0.009 to $0.015 a search ($0.01
+  // here, which keeps DEFAULT_PRICE dearer than every listed price), DataForSEO about $0.004 a live advanced call.
+  aioverview: {
+    serpapi: { input: 0, output: 0, request: 0.01 },
+    dataforseo: { input: 0, output: 0, request: 0.004 },
+  },
 };
 
 // A model that is not in the table is priced high on purpose, so a cost cap trips early rather than late.
@@ -36,8 +44,9 @@ export const DEFAULT_PRICE = { input: 5.00, output: 25.00, request: 0.01 };
 //   perplexity  0 here: its API reports each call's real cost (usage.cost.total_cost), which wins. Live on
 //               2026-11-19: about $0.005 a search check (tool_calls_cost $0.0025 of a $0.00489 total) and about
 //               $0.0004 a plain one. Its table fallback above ($0.005 a request) covers either.
+//   aioverview  0 here: a Google AI Overviews call is the search, priced per call above (Phase 12D).
 // An engine not listed gets the dearest fee.
-export const SEARCH_FEES = { anthropic: 0.010, openai: 0.010, gemini: 0.014, perplexity: 0 };
+export const SEARCH_FEES = { anthropic: 0.010, openai: 0.010, gemini: 0.014, perplexity: 0, aioverview: 0 };
 export const DEFAULT_SEARCH_FEE = 0.014;
 export const searchFeeFor = engine => (Object.hasOwn(SEARCH_FEES, engine) ? SEARCH_FEES[engine] : DEFAULT_SEARCH_FEE);
 

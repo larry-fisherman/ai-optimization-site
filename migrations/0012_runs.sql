@@ -3,7 +3,9 @@
 -- worker/lib/audit.js, worker/lib/retention.js, worker/index.js), or every check and every free preview fails.
 -- Deploy straight after applying it, and not between 05:30 and 07:00 UTC: checks the old code stores in between get
 -- daily_rollups rows whose answer counters stay 0. If that happens, run once after the deploy (it is safe to run again;
--- <DEPLOY_DAY> is the UTC day of the deploy, YYYY-MM-DD):
+-- <DEPLOY_DAY> is the UTC day of the deploy, YYYY-MM-DD). It fixes only rollup rows the new code has not touched yet
+-- (answer counters still 0): if the new code has already added to a row the old code started (a retry run, or a
+-- check stored after the deploy on the same day and engine), that row keeps the old code's checks uncounted as answers.
 --   UPDATE daily_rollups SET category_runs = search_category_checks, named_runs = search_named,
 --     brand_runs = search_brand_checks, recognised_runs = search_recognised, cited_runs = cited
 --   WHERE day <= '<DEPLOY_DAY>' AND category_runs + brand_runs = 0 AND search_category_checks + search_brand_checks > 0;

@@ -243,7 +243,7 @@ class SitemapAndCanonical(unittest.TestCase):
 # page -> words allowed there (empty: no page may use them)
 CLAIM_WORD_ALLOW = {}
 PRICE_PAGES = {'packages.html', 'terms.html', 'pricing-thanks.html'}
-PRICES_ALLOWED = {'$69', '$149', '$349'}
+PRICES_ALLOWED = {'$79', '$199', '$449'}  # Phase 12F (O-Q1, O-Q12)
 LENS_PRICE = '$18'  # the fictional Lens demo on index.html
 
 
@@ -300,26 +300,28 @@ class Pricing(unittest.TestCase):
                     self.assertIn('class="tier__desc"', li)
 
     def test_pro_items(self):
-        # Phase 10A: site improvements done with the customer, and more in-depth AI searches, on the page, in the
-        # Pro Offer and in llms.txt; the copy never says on how many days Pro searches.
+        # Phase 10A, rewritten in Phase 12F: site improvements done with the customer on the page, in the Pro Offer and
+        # in llms.txt; "more in-depth AI searches" is gone (O-Q10). Pro is checked every day, so its copy never names
+        # weekdays or a number of days a week (only Starter's does, O-Q12). Google AI Overviews is a pilot: no plan
+        # lists it.
         src = read('packages.html')
-        pro = re.search(r'<li class="tier" id="pro".*?<ul class="checklist tier__list">(.*?)</ul>', src, re.S).group(1)
-        items = re.findall(r'<li>(.*?)</li>', pro, re.S)
-        for name in ('Site improvements, done with you', 'More in-depth AI searches'):
-            with self.subTest(item=name):
-                li = next((i for i in items if i.startswith(name + ' <span class="tier__desc">')), None)
-                self.assertIsNotNone(li)
-                self.assertRegex(li, r'<span class="tier__desc">[^<]+\.</span>$')
+        pro = re.search(r'<li class="tier" id="pro".*?</li>\s*<li class="tier" id="enterprise"', src, re.S).group(0)
+        items = re.findall(r'<li>(.*?)</li>', re.search(r'<ul class="checklist tier__list">(.*?)</ul>', pro, re.S).group(1), re.S)
+        li = next((i for i in items if i.startswith('Site improvements, done with you <span class="tier__desc">')), None)
+        self.assertIsNotNone(li)
+        self.assertRegex(li, r'<span class="tier__desc">[^<]+\.</span>$')
         offer = next(json.loads(b) for b in ld_blocks(src) if '#offer-pro' in b)
         offer = next(o for o in offer['@graph'] if o.get('@id', '').endswith('#offer-pro'))
-        self.assertIn('more in-depth AI searches', offer['description'])
         self.assertIn('adjusting your site for AI assistants', offer['description'])
         llms_pro = next(l for l in read('llms.txt').splitlines() if l.startswith('- Pro:'))
         self.assertIn('site improvements done with the customer', llms_pro)
-        self.assertIn('more in-depth AI searches', llms_pro)
+        weekday = r'(?i)monday|tuesday|wednesday|thursday|friday|saturday|sunday|\b(?:mon|wed|fri)\b|(?:two|three|2|3) (?:days|times) a week|twice a week'
+        for name, text in (('pro tier', pro), ('pro offer', offer['description']), ('llms pro', llms_pro)):
+            with self.subTest(text=name):
+                self.assertNotRegex(text, weekday)
         for p in ('packages.html', 'llms.txt', 'terms.html'):
             with self.subTest(page=p):
-                self.assertNotRegex(read(p), r'(?i)wednesday|three (?:days|times) a week|3 days a week')
+                self.assertNotRegex(read(p), r'(?i)more in-depth|AI Overview')
 
 
 class Terms(unittest.TestCase):
@@ -995,7 +997,7 @@ class Dashboard(unittest.TestCase):
         self.assertEqual(re.findall(r'fetch\(([^,)]*)', api_code), ['path'])
         self.assertIn("'?' + new URLSearchParams(", api_code)
         views = self.code_only(read('js/app/views.js'))
-        for path in ('/api/dashboard/overview', '/api/dashboard/prompts', '/api/auth/logout'):
+        for path in ('/api/dashboard/overview', '/api/dashboard/prompts', '/api/dashboard/sources', '/api/dashboard/crawlers', '/api/auth/logout'):
             self.assertIn("api('%s'" % path, views)
         # Phase 11A-2: the setup, suggestion and help endpoints are called from setup.js only, and setup.js calls
         # nothing else.

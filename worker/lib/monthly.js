@@ -3,7 +3,9 @@
 // model. This module imports nothing from pipeline.js or retention.js (pipeline.js imports it).
 import { canRun, enginesFor, RUN_STATUSES, checkDaysFor, weekdaysAnd } from './plans.js';
 import { engineById } from './engines/index.js';
+import { ENGINE as GOOGLE_ENGINE } from './engines/google.js';
 import { escapeHtml } from './report.js';
+import { OK_RUNS, POSITIVE_RUNS, CITED_RUNS, POSITION_SUM, POSITION_N, avgPosition } from './runs.js';
 import { sendEmail } from './resend.js';
 import {
   C, FONT, DEFAULT_SITE_URL, siteUrl, dashboardUrl, emailHtml, textFooter, h1, h2, eyebrow, p, list, button, fallbackLink, panel, divider,
@@ -39,9 +41,9 @@ export function previousMonth(month) {
 // (10 listed names plus up to 10 entered competitors), so up to 744,000, each with one primary-key read of its
 // check for the engine filter: up to about 1.5 million rows in all. At about 8 names per answer it is about
 // 37,200 + 2 x 297,600, roughly 630,000. A preview or a send reads none of these again. Since Phase 12B each check
-// stores the names of every answer (RUNS_PER_CHECK, 3): the names query keeps answer 1's only, but it reads the
-// other answers' mention rows to skip them, so the mentions part is up to about three times the figures above
-// (worst case about 4.5 million rows; about 1.8 million at 8 names an answer).
+// stores the names of every answer (RUNS_PER_CHECK, 3), and since Phase 12C the names query counts them all, so the
+// mentions part is up to about three times the figures above (worst case about 4.5 million rows; about 1.8 million
+// at 8 names an answer).
 
 const MONTH_NAMES = Object.freeze(['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December']);
 const SHORT_MONTHS = Object.freeze(['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']);
@@ -108,23 +110,29 @@ export async function queryReport(env, context, month) {
           AND CAST(strftime('%w', day) AS INTEGER) NOT IN (${marks(checkDays)})`).bind(b, ...engines, from, to, ...checkDays)
     : db.prepare('SELECT 0 AS n');
   const [rollups, days, cells, prompts, names, notes, off] = await db.batch([
+    // Phase 12C: with the answer counters (migrations/0012_runs.sql; a day before 12B was backfilled one per check).
     db.prepare(`SELECT engine, SUM(search_category_checks) AS category_checks, SUM(search_named) AS named,
         SUM(search_brand_checks) AS brand_checks, SUM(search_recognised) AS recognised, SUM(cited) AS cited,
-        SUM(search_failed) AS failed, SUM(search_skipped) AS skipped FROM daily_rollups
+        SUM(search_failed) AS failed, SUM(search_skipped) AS skipped,
+        SUM(category_runs) AS category_runs, SUM(named_runs) AS named_runs, SUM(brand_runs) AS brand_runs, SUM(recognised_runs) AS recognised_runs,
+        SUM(cited_runs) AS cited_runs, SUM(position_sum) AS position_sum, SUM(position_n) AS position_n, SUM(not_shown) AS not_shown FROM daily_rollups
       WHERE brand_id = ? AND engine IN (${inE}) AND day >= ? AND day <= ? GROUP BY engine`).bind(b, ...engines, from, to),
     // The days with a web search answer.
     db.prepare(`SELECT MIN(day) AS first, MAX(day) AS last, COUNT(DISTINCT day) AS days FROM daily_rollups
       WHERE brand_id = ? AND engine IN (${inE}) AND day >= ? AND day <= ? AND search_category_checks + search_brand_checks > 0`).bind(b, ...engines, from, to),
     db.prepare(`SELECT prompt_id, engine, SUM(status = 'ok') AS checked, SUM(status = 'ok' AND COALESCE(named, recognised, 0) = 1) AS positive,
-        SUM(status = 'ok' AND cited = 1) AS cited
+        SUM(status = 'ok' AND cited = 1) AS cited,
+        SUM(${OK_RUNS}) AS answers, SUM(${POSITIVE_RUNS}) AS positive_answers, SUM(${CITED_RUNS}) AS cited_answers,
+        SUM(${POSITION_SUM}) AS position_sum, SUM(${POSITION_N}) AS position_n,
+        SUM(status = 'skipped' AND error = 'not_shown') AS not_shown, SUM(status = 'skipped' AND error = 'quota') AS quota
       FROM checks WHERE brand_id = ? AND account_id = ? AND run_date >= ? AND run_date <= ? AND engine IN (${inE}) AND mode = 'search'
       GROUP BY prompt_id, engine`).bind(b, context.account_id, from, to, ...engines),
     db.prepare('SELECT id, kind, text FROM prompts WHERE brand_id = ? ORDER BY id').bind(b),
-    // The most frequent other names in web search answers, the top TOP_NAMES, ranked in SQL. Answer 1's names only
-    // (Phase 12B; NULL run_no is an older row, answer 1), so the counts mean what they meant before 12B until 12C.
+    // The most frequent other names in web search answers, the top TOP_NAMES, ranked in SQL. Every answer's names
+    // (Phase 12C): n is the number of answers that gave the name.
     db.prepare(`SELECT m.name AS name, COUNT(*) AS n, MAX(m.tracked) AS tracked
         FROM mentions m JOIN checks c ON c.id = m.check_id
-        WHERE m.brand_id = ? AND m.run_date >= ? AND m.run_date <= ? AND c.engine IN (${inE}) AND c.mode = 'search' AND COALESCE(m.run_no, 1) = 1
+        WHERE m.brand_id = ? AND m.run_date >= ? AND m.run_date <= ? AND c.engine IN (${inE}) AND c.mode = 'search'
         GROUP BY m.name ORDER BY n DESC, m.name LIMIT ${TOP_NAMES}`).bind(b, from, to, ...engines),
     db.prepare(NOTES_SQL).bind(b, month),
     offDays,
@@ -155,6 +163,21 @@ export function cellResult(kind, checked, positive) {
   return positive ? `Named on some days ${days}` : `Not named ${days}`;
 }
 
+// Phase 12C (wording item 12C-13): one cell of a snapshot with answers (hasRuns): "Named in 41 of 90 answers
+// (average position 2)", "Not named (0 of 30 answers)", "Recognised in 2 of 3 answers". The position is for
+// questions about the field only, and only when some answer named the brand. Google AI Overviews (Phase 12D, wording
+// items 12D-04 and 12D-05): a cell with no answer but checks without an overview, or checks not made at the monthly
+// Google limit, says so (`google`: { notShown, quota }), never "Not named".
+export function runCellResult(kind, answers, positive, positionAvg = null, google = null) {
+  if (!answers && google && google.notShown) return 'No AI Overview shown';
+  if (!answers && google && google.quota) return 'Not checked (monthly Google limit)';
+  if (!answers) return 'No answer this month';
+  const of = plural(answers, 'answer', 'answers');
+  if (!positive) return kind === 'brand' ? `Not recognised (0 of ${of})` : `Not named (0 of ${of})`;
+  if (kind === 'brand') return `Recognised in ${positive} of ${of}`;
+  return `Named in ${positive} of ${of}${typeof positionAvg === 'number' ? ` (average position ${positionAvg})` : ''}`;
+}
+
 // The snapshot from its query results. Pure. Returns null when the month has no answered check.
 // input: { context, engines: [id], month, rollups, days, cells, prompts, names } (as queryReport returns).
 // It is what data_json stores: { month, monthLabel, brand, period, engines, totals, rows, otherNames, searchOnly }.
@@ -163,6 +186,12 @@ export function cellResult(kind, checked, positive) {
 // render as they did: Phase 7b's two kinds (hasModes), or the earliest flat one. Phase 12A-3: a plan that is not
 // checked every day (Starter) also stores its checkDays (UTC weekdays, 0 Sunday) as they were when the snapshot was
 // built; a plan checked every day stores none, so its snapshot is as before.
+// Phase 12C: hasRuns is true, each total adds the answer counts (categoryAnswers, namedAnswers, brandAnswers,
+// recognisedAnswers, citedAnswers, positionSum, positionN) and each cell adds answers, positiveAnswers, citedAnswers
+// and positionAvg, its result worded in answers (runCellResult). Input without answer counts (a check from before
+// 12B is one answer) reads its check counts as answers.
+// Phase 12D: Google AI Overviews' total and cells (engine 'aioverview' only) add notShown (Google showed no AI
+// Overview) and quota (not checked at the monthly Google limit), which are part of skipped and counted apart.
 export function assembleReport(input) {
   const { context, month } = input;
   const days = input.days;
@@ -170,10 +199,18 @@ export function assembleReport(input) {
   const engines = input.engines.map(id => engineById(id)).filter(Boolean).map(e => ({ id: e.id, label: e.label }));
   const totals = engines.map(e => {
     const r = input.rollups.find(x => x.engine === e.id) || {};
+    const or = (v, fallback) => (v == null ? fallback || 0 : v);
     return {
       engine: e.id, label: e.label,
       categoryChecks: r.category_checks || 0, named: r.named || 0, brandChecks: r.brand_checks || 0,
       recognised: r.recognised || 0, cited: r.cited || 0, failed: r.failed || 0, skipped: r.skipped || 0,
+      categoryAnswers: or(r.category_runs, r.category_checks), namedAnswers: or(r.named_runs, r.named),
+      brandAnswers: or(r.brand_runs, r.brand_checks), recognisedAnswers: or(r.recognised_runs, r.recognised),
+      citedAnswers: or(r.cited_runs, r.cited), positionSum: r.position_sum || 0, positionN: r.position_n || 0,
+      ...(e.id === GOOGLE_ENGINE ? {
+        notShown: r.not_shown || 0,
+        quota: input.cells.filter(c => c.engine === e.id).reduce((n, c) => n + (c.quota || 0), 0),
+      } : {}),
     };
   });
   const cells = new Map(input.cells.map(c => [`${c.prompt_id}:${c.engine}`, c]));
@@ -184,7 +221,16 @@ export function assembleReport(input) {
       const c = cells.get(`${p.id}:${e.id}`);
       const checked = c ? c.checked || 0 : 0;
       const positive = c ? c.positive || 0 : 0;
-      return { engine: e.id, checked, positive, cited: c ? c.cited || 0 : 0, result: cellResult(p.kind, checked, positive) };
+      const answers = c && c.answers != null ? c.answers : checked;
+      const positiveAnswers = c && c.positive_answers != null ? c.positive_answers : positive;
+      const positionAvg = p.kind === 'brand' || !c ? null : avgPosition(c.position_sum, c.position_n);
+      const google = e.id === GOOGLE_ENGINE ? { notShown: c ? c.not_shown || 0 : 0, quota: c ? c.quota || 0 : 0 } : null;
+      return {
+        engine: e.id, checked, positive, cited: c ? c.cited || 0 : 0,
+        answers, positiveAnswers, citedAnswers: c && c.cited_answers != null ? c.cited_answers : (c ? c.cited || 0 : 0), positionAvg,
+        ...(google || {}),
+        result: runCellResult(p.kind, answers, positiveAnswers, positionAvg, google),
+      };
     }),
   }));
   return {
@@ -197,6 +243,7 @@ export function assembleReport(input) {
     rows,
     otherNames: input.names.map(n => ({ name: n.name, count: n.n, tracked: n.tracked === 1 })),
     searchOnly: true,
+    hasRuns: true,
     ...(validCheckDays(input.checkDays) ? { checkDays: [...input.checkDays] } : {}),
   };
 }
@@ -243,8 +290,9 @@ export async function buildReport(env, brandId, month, context) {
 // and "From built-in knowledge"; one without them (a draft built before web search days), or a month with no
 // answered search check, renders exactly as before, with the disclaimer of that time (showsModes).
 
-// Web search only (Phase 12A-2, wording item 12A2-02): one sentence on how each assistant is asked.
-export const MONTHLY_DISCLAIMER_SEARCH = 'How these results are made: each assistant is asked through its API with live web search, so its answers reflect what it finds online and may differ from what its own app shows a person. “Named” and “recognised” are simple text checks on each answer. These are observations of what the assistants answered this month, not a guarantee of what they will answer.';
+// Web search only (Phase 12A-2, wording item 12A2-02): one sentence on how each assistant is asked. Phase 12F
+// (wording item 12F-08, owner O-Q7): the closing sentence is the two-line honesty copy.
+export const MONTHLY_DISCLAIMER_SEARCH = 'How these results are made: each assistant is asked through its API with live web search, so its answers may differ from what its own app shows a person. “Named” and “recognised” are simple text checks on each answer. Your dashboard has every answer, exactly as the AI gave it, with the sources it cited. No one can guarantee an AI assistant will mention or cite you.';
 // The disclaimer of the reports built with Phase 7b's two kinds of result, kept for their unsent drafts. Their
 // schedule differed by plan and phase and is not in the snapshot, so it names no days (wording item 12A2-21; sent
 // reports are frozen text and unchanged).
@@ -273,6 +321,14 @@ export const DOT_CAP = 20;
 
 // Whether a snapshot is web search only (built from Phase 12A-2): one kind of result, every count a search answer.
 export const isSearchOnly = data => data.searchOnly === true;
+// Whether a snapshot counts answers (built from Phase 12C): several answers per question per check, each counted,
+// with the average position when named. Older snapshots keep counting checks and days.
+export const hasRuns = data => isSearchOnly(data) && data.hasRuns === true;
+// "Average position 2.1 when named" (wording item 12C-02), or '' when no answer named the brand.
+export const positionLine = (sum, n) => {
+  const avg = avgPosition(sum, n);
+  return avg === null ? '' : `Average position ${avg} when named`;
+};
 // Whether a snapshot has Phase 7b's web search fields (built after web search days began, before Phase 12A-2).
 export const hasModes = data => Array.isArray(data.totals) && data.totals.some(t => t && typeof t.searchCategoryChecks === 'number');
 // Whether the report shows the two kinds of result: the snapshot has the fields and the month has at least one
@@ -315,9 +371,11 @@ export const citedLine = m => (m.searchAnswers
 // order: [{ prompt, cells: [{ engine, label, cited, checked }] }]. Empty when there are none (or no web search data).
 export function citedRows(data) {
   if (isSearchOnly(data)) {
+    // Phase 12C: over answers.
+    const runs = hasRuns(data);
     return data.rows.map(row => ({
       prompt: row.prompt,
-      cells: row.cells.map((c, k) => ({ engine: c.engine, label: data.engines[k].label, cited: c.cited || 0, checked: c.checked || 0 })).filter(c => c.cited > 0),
+      cells: row.cells.map((c, k) => ({ engine: c.engine, label: data.engines[k].label, cited: (runs ? c.citedAnswers : c.cited) || 0, checked: (runs ? c.answers : c.checked) || 0 })).filter(c => c.cited > 0),
     })).filter(r => r.cells.length);
   }
   if (!showsModes(data)) return [];
@@ -342,6 +400,21 @@ export function summaryLines(data) {
     }
     return lines;
   }
+  if (hasRuns(data)) {
+    // Phase 12C (wording item 12C-14): answers, with the average position when named.
+    for (const t of data.totals) {
+      const pos = positionLine(t.positionSum, t.positionN);
+      const field = t.categoryAnswers
+        ? `named ${data.brand.name} in ${t.namedAnswers} of ${plural(t.categoryAnswers, 'answer', 'answers')} to questions about your field${pos ? ` (${pos.replace(/^A/, 'a')})` : ''}`
+        : 'had no answers to questions about your field';
+      const brand = t.brandAnswers
+        ? `recognised it in ${t.recognisedAnswers} of ${plural(t.brandAnswers, 'answer', 'answers')} to questions about the brand itself`
+        : 'had no answers to questions about the brand itself';
+      const google = googleLines(t).map(x => ` ${x}.`).join('');
+      lines.push(`${t.label} ${field}, and ${brand}. ${citedLine({ searchAnswers: t.categoryAnswers + t.brandAnswers, cited: t.citedAnswers || 0 })}.${notCounted(t)}${google}`);
+    }
+    return lines;
+  }
   for (const t of data.totals) {
     const field = t.categoryChecks
       ? `named ${data.brand.name} in ${t.named} of ${plural(t.categoryChecks, 'check', 'checks')} of questions about your field`
@@ -356,11 +429,26 @@ export function summaryLines(data) {
   return lines;
 }
 
+// Google AI Overviews' skips (Phase 12D: notShown and quota) are counted apart (googleLines), so not here.
 function notCounted(t) {
   const missed = [];
+  const skipped = Math.max(0, (t.skipped || 0) - (t.notShown || 0) - (t.quota || 0));
   if (t.failed) missed.push(plural(t.failed, 'failed check', 'failed checks'));
-  if (t.skipped) missed.push(plural(t.skipped, 'skipped check', 'skipped checks'));
+  if (skipped) missed.push(plural(skipped, 'skipped check', 'skipped checks'));
   return missed.length ? ` Not counted: ${missed.join(' and ')}.` : '';
+}
+
+// Google AI Overviews (Phase 12D, wording items 12D-01 to 12D-03): a total that carries notShown (the Google engine's)
+// gets "Google showed an AI Overview for 12 of 15 checks" (left out when Google was searched for none), "No AI
+// Overview shown: 3" and "Not checked (monthly Google limit): 0". [] for every other total.
+export function googleLines(t) {
+  if (!t || typeof t.notShown !== 'number') return [];
+  const shown = (t.categoryChecks || 0) + (t.brandChecks || 0);
+  const searched = shown + t.notShown;
+  const lines = [];
+  if (searched) lines.push(`Google showed an AI Overview for ${shown} of ${plural(searched, 'check', 'checks')}`);
+  lines.push(`No AI Overview shown: ${t.notShown}`, `Not checked (monthly Google limit): ${t.quota || 0}`);
+  return lines;
 }
 
 // With the two kinds shown: the checks of each kind that were not counted, each kind in its own sentence (with its
@@ -428,6 +516,27 @@ const cellText = (kind, c) => {
   return `${m.mark} ${m.word}${m.days ? ` (${m.days})` : ''}${cited}${c.review ? `; Legible team review: ${c.review}` : ''}`;
 };
 export const LEGEND = '✓ on every day it was checked · ◐ on some days · ✗ on none of them · – no answer this month. Day counts are in brackets.';
+// Phase 12C (wording item 12C-15): a snapshot with answers.
+export const LEGEND_RUNS = '✓ in every answer · ◐ in some answers · ✗ in none of them · – no answer this month. Each question is asked several times a day, and every answer is counted.';
+// One cell of a snapshot with answers as a mark, a word and its line beneath: "41 of 90 answers · average position 2".
+export function runCellMark(kind, c) {
+  const brand = kind === 'brand';
+  const n = c.answers || 0;
+  const p = c.positiveAnswers || 0;
+  if (!n && c.notShown) return { mark: '–', word: 'No AI Overview shown', days: '', level: 'none' };
+  if (!n && c.quota) return { mark: '–', word: 'Not checked (monthly Google limit)', days: '', level: 'none' };
+  if (!n) return { mark: '–', word: 'No answer this month', days: '', level: 'none' };
+  const pos = !brand && typeof c.positionAvg === 'number' && p ? ` · average position ${c.positionAvg}` : '';
+  const days = `${p} of ${plural(n, 'answer', 'answers')}${pos}`;
+  if (p === n) return { mark: '✓', word: brand ? 'Recognised' : 'Named', days, level: 'all' };
+  if (p) return { mark: '◐', word: brand ? 'Recognised in some answers' : 'Named in some answers', days, level: 'some' };
+  return { mark: '✗', word: brand ? 'Not recognised' : 'Not named', days, level: 'no' };
+}
+const runCellText = (kind, c) => {
+  const m = runCellMark(kind, c);
+  const cited = c.citedAnswers ? `, your site cited in ${plural(c.citedAnswers, 'answer', 'answers')}` : '';
+  return `${m.mark} ${c.result}${cited}${c.review ? `; Legible team review: ${c.review}` : ''}`;
+};
 export const LEGEND_MODES = `✓ on every day it was checked · ◐ on some days · ✗ on none of them · – no answer this month. The large mark is the result ${SEARCH_LABEL.toLowerCase()}; the line beneath it is the result ${PLAIN_LABEL.toLowerCase()}.`;
 
 // A cell with web search data, as text: the search result first, then built-in knowledge.
@@ -513,25 +622,35 @@ ${modeHalf(`Questions about ${b}`, 'Recognised', { n: m.search.recognised, m: m.
 </td></tr></table>`);
       continue;
     }
-    const named = t.categoryChecks ? `Named in ${t.named} of ${plural(t.categoryChecks, 'check', 'checks')}` : 'No checks this month';
-    const recognised = t.brandChecks ? `Recognised in ${t.recognised} of ${plural(t.brandChecks, 'check', 'checks')}` : 'No checks this month';
+    // Phase 12C: a snapshot with answers counts answers (dots per answer) and gives the average position when named.
+    const runs = hasRuns(data);
+    const f = runs ? { n: t.namedAnswers, m: t.categoryAnswers, r: t.recognisedAnswers, rm: t.brandAnswers, unit: ['answer', 'answers'], none: 'No answers this month', cited: t.citedAnswers }
+      : { n: t.named, m: t.categoryChecks, r: t.recognised, rm: t.brandChecks, unit: ['check', 'checks'], none: 'No checks this month', cited: t.cited };
+    const named = f.m ? `Named in ${f.n} of ${plural(f.m, ...f.unit)}` : f.none;
+    const recognised = f.rm ? `Recognised in ${f.r} of ${plural(f.rm, ...f.unit)}` : f.none;
     const missed = notCounted(t).trim();
+    const pos = runs ? positionLine(t.positionSum, t.positionN) : '';
     // A web-search-only snapshot: how many of the assistant's answers cited the brand's own site, under the halves.
     const citedHtml = isSearchOnly(data)
-      ? `<p class="em-text em-line" style="margin:12px 0 0;padding-top:10px;border-top:1px solid ${C.line};${S};font-size:14px;line-height:20px;font-weight:600;color:${C.charcoal}">${escapeHtml(citedLine({ searchAnswers: t.categoryChecks + t.brandChecks, cited: t.cited || 0 }))}</p>`
+      ? `<p class="em-text em-line" style="margin:12px 0 0;padding-top:10px;border-top:1px solid ${C.line};${S};font-size:14px;line-height:20px;font-weight:600;color:${C.charcoal}">${escapeHtml(citedLine({ searchAnswers: f.m + f.rm, cited: f.cited || 0 }))}</p>`
       : '';
     html.push(`<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" class="em-tint em-line" bgcolor="${C.tint}" style="background-color:${C.tint};border:1px solid ${C.line};border-radius:10px;margin:0 0 12px"><tr><td style="padding:16px 18px">
 <p class="em-text" style="margin:0 0 12px;${S};font-size:17px;line-height:22px;font-weight:700;color:${C.charcoal}">${escapeHtml(t.label)}</p>
 <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0"><tr>
-${half('Questions about your field', named, t.named, t.categoryChecks, false)}
-${half(`Questions about ${b}`, recognised, t.recognised, t.brandChecks, true)}
-</tr></table>${citedHtml}${missed ? `<p class="em-muted" style="margin:12px 0 0;${S};font-size:13px;line-height:18px;color:${C.muted}">${escapeHtml(missed)}</p>` : ''}
+${half('Questions about your field', named, f.n, f.m, false)}
+${half(`Questions about ${b}`, recognised, f.r, f.rm, true)}
+</tr></table>${pos ? small(pos, '8px 0 0') : ''}${citedHtml}${missed ? `<p class="em-muted" style="margin:12px 0 0;${S};font-size:13px;line-height:18px;color:${C.muted}">${escapeHtml(missed)}</p>` : ''}${googleLines(t).map((x, i) => small(x, i ? '2px 0 0' : '8px 0 0')).join('')}
 </td></tr></table>`);
   }
   const dotWhat = modes ? 'live web search check' : 'check';
-  html.push(p(scaled
-    ? `Each filled dot is a ${dotWhat} whose answer named or recognised ${b}. Rows with more than ${DOT_CAP} checks are drawn to scale; the counts above are exact.`
-    : `Each filled dot is a ${dotWhat} whose answer named or recognised ${b}; each empty dot is one that did not.`, { muted: true, small: true }));
+  // Phase 12C (wording item 12C-16): a dot per answer.
+  html.push(p(hasRuns(data)
+    ? (scaled
+      ? `Each filled dot is an answer that named or recognised ${b}. Rows with more than ${DOT_CAP} answers are drawn to scale; the counts above are exact.`
+      : `Each filled dot is an answer that named or recognised ${b}; each empty dot is one that did not.`)
+    : scaled
+      ? `Each filled dot is a ${dotWhat} whose answer named or recognised ${b}. Rows with more than ${DOT_CAP} checks are drawn to scale; the counts above are exact.`
+      : `Each filled dot is a ${dotWhat} whose answer named or recognised ${b}; each empty dot is one that did not.`, { muted: true, small: true }));
 
   // Question by question: prompts as rows, assistants as columns; stacked on narrow screens.
   html.push(h2('Question by question'));
@@ -546,8 +665,9 @@ ${half(`Questions about ${b}`, recognised, t.recognised, t.brandChecks, true)}
         text.push(`  ${data.engines[k].label}: ${modeCellText(kind, c)}`);
         return modeCell(kind, c, k === row.cells.length - 1, data.engines[k].label);
       }
-      const m = cellMark(kind, c.checked, c.positive);
-      text.push(`  ${data.engines[k].label}: ${cellText(kind, c)}`);
+      const runs = hasRuns(data);
+      const m = runs ? runCellMark(kind, c) : cellMark(kind, c.checked, c.positive);
+      text.push(`  ${data.engines[k].label}: ${runs ? runCellText(kind, c) : cellText(kind, c)}`);
       const pos = m.level === 'all';
       const last = k === row.cells.length - 1 ? ' rt-last' : '';
       return `<td class="rt-c em-line${pos ? ' em-pos' : ''}${last}"${pos ? ` bgcolor="${C.positive}"` : ''} style="${cellStyle}${pos ? `;background-color:${C.positive}` : ''}">`
@@ -555,14 +675,16 @@ ${half(`Questions about ${b}`, recognised, t.recognised, t.brandChecks, true)}
         + `<span class="em-${m.level === 'no' || m.level === 'none' ? 'muted' : 'mark'}" style="font-weight:700;color:${m.level === 'no' || m.level === 'none' ? C.muted : C.blue700}">${escapeHtml(m.mark)}</span> `
         + `<span class="em-text" style="font-weight:600;color:${C.charcoal}">${escapeHtml(m.word)}</span>`
         + (m.days ? `<br><span class="em-muted" style="font-size:13px;color:${C.muted}">${escapeHtml(m.days)}</span>` : '')
-        + (c.cited ? `<br><span class="em-muted" style="font-size:13px;color:${C.muted}">${escapeHtml(`Your site cited on ${plural(c.cited, 'day', 'days')}`)}</span>` : '')
+        + (runs
+          ? (c.citedAnswers ? `<br><span class="em-muted" style="font-size:13px;color:${C.muted}">${escapeHtml(`Your site cited in ${plural(c.citedAnswers, 'answer', 'answers')}`)}</span>` : '')
+          : (c.cited ? `<br><span class="em-muted" style="font-size:13px;color:${C.muted}">${escapeHtml(`Your site cited on ${plural(c.cited, 'day', 'days')}`)}</span>` : ''))
         + (c.review ? `<br><span class="em-muted" style="font-size:13px;color:${C.muted}">Team review: ${escapeHtml(c.review)}</span>` : '')
         + '</td>';
     });
     return `<tr><td class="rt-q em-line" style="${cellStyle}"><span class="em-text" style="font-weight:600;color:${C.charcoal}">${escapeHtml(row.prompt.text)}</span><br><span class="em-muted" style="font-size:13px;color:${C.muted}">${escapeHtml(KIND_LABEL[kind])}</span></td>${cells.join('')}</tr>`;
   });
   html.push(`<table role="presentation" class="rt em-line" width="100%" cellspacing="0" cellpadding="0" border="0" style="border:1px solid ${C.line};border-radius:10px;border-collapse:separate;margin:0 0 10px">${head}${body.join('')}</table>`);
-  const legend = modes ? LEGEND_MODES : LEGEND;
+  const legend = modes ? LEGEND_MODES : hasRuns(data) ? LEGEND_RUNS : LEGEND;
   html.push(p(`Key: ${legend}`, { muted: true, small: true }));
   text.push(`Key: ${legend}`);
 

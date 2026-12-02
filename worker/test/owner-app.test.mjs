@@ -9,7 +9,7 @@ import {
   formatUsd, formatWhen, monthName, statusLabel, isRunning, latestReportText, usedOf, planName,
   sortAccounts, nextSort, filterAccounts, SORT_KEYS,
   setupModel, setupBody, setupProblems, promptCount, domainOf, splitAliases, emptyBrand, saveErrorText,
-  checkTable, checkCountText, earlierPlainText, notesBody, linesOf, recentMonths, sendStep, canSend, digestRows, digestDays,
+  checkTable, checkCountText, answerCountText, earlierPlainText, notesBody, linesOf, recentMonths, sendStep, canSend, digestRows, digestDays,
 } from '../../js/app/owner-data.js';
 
 const ACCOUNTS = [
@@ -143,6 +143,12 @@ test('owner: recent web search checks per engine, the plan’s engines first; pl
   assert.deepEqual(t[1].search, { ok: 0, failed: 0, skipped: 0 });
   assert.ok(t.every(r => !('plain' in r)));
   assert.equal(checkCountText(t[0].search), '4 ok · 1 failed · 0 skipped');
+  // Phase 12C: answers beside the checks; a row without `answers` (an older Worker) counts one per check.
+  assert.deepEqual(t[0].answers, { ok: 4, failed: 1, skipped: 0 });
+  const runs = checkTable([{ engine: 'anthropic', mode: 'search', status: 'ok', n: 4, answers: 12 }, { engine: 'anthropic', mode: 'search', status: 'failed', n: 1, answers: 3 },
+    { engine: 'anthropic', mode: 'plain', status: 'ok', n: 2, answers: 2 }], ['anthropic'], labels);
+  assert.deepEqual([runs[0].search, runs[0].answers], [{ ok: 4, failed: 1, skipped: 0 }, { ok: 12, failed: 3, skipped: 0 }]);
+  assert.equal(answerCountText(runs[0].answers), 'Answers: 12 · 3 · 0');
   assert.equal(earlierPlainText(12), '12 earlier checks without web search, not shown.');
   assert.equal(earlierPlainText(1), '1 earlier check without web search, not shown.');
   assert.equal(earlierPlainText(0), '');

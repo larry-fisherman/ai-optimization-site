@@ -7,7 +7,7 @@ import { fakeQueue, countD1 } from './_queue.mjs';
 import { handleAdminAccounts, handleAdminNotes, handleAdminReports, handleAdminTrigger } from '../lib/admin.js';
 import {
   buildReport, assembleReport, withNotes, rawExpired, loginUrl, renderMonthly, cellResult, MONTHLY_DISCLAIMER, MONTHLY_DISCLAIMER_PLAIN, MONTHLY_DISCLAIMER_SEARCH,
-  isMonth, previousMonth, monthOf, hasModes, citedRows, LEGEND, LEGEND_MODES,
+  isMonth, previousMonth, monthOf, hasModes, citedRows, LEGEND, LEGEND_MODES, LEGEND_RUNS, runCellResult, hasRuns,
   enqueueMonthly, handleReportMessage, handleReportNotice, NOTICE_DELAY_SECONDS,
 } from '../lib/monthly.js';
 import { handleQueue, CRON_CLEANUP } from '../lib/pipeline.js';
@@ -149,7 +149,8 @@ const run = (env, sql, ...args) => env.DB.prepare(sql).bind(...args).run();
 // One check row with its mentions and rollup, as the pipeline stores them.
 // `mode` is 'search' (every check since Phase 12A-2, the default), 'plain' or null (rows from before the switch, and
 // from before migrations/0008); a 'search' check may carry `cited` (0 or 1), counted in the rollup's search columns
-// (search_failed and search_skipped included) as the pipeline does.
+// (search_failed and search_skipped included) as the pipeline does, and its answer counters (migrations/0012) one
+// answer per search check, as the 0012 backfill and RUNS_PER_CHECK=1 store them.
 async function addCheck(env, { account = 1, brand = 1, prompt, kind, engine, day, status = 'ok', positive = 0, names = [], mode = 'search', cited = null }) {
   const category = kind === 'category';
   const ok = status === 'ok';
@@ -159,16 +160,25 @@ async function addCheck(env, { account = 1, brand = 1, prompt, kind, engine, day
   for (const [name, tracked] of names) await run(env, 'INSERT INTO mentions (check_id, brand_id, run_date, name, tracked) VALUES (?, ?, ?, ?, ?)', res.meta.last_row_id, brand, day, name, tracked ? 1 : 0);
   const s = ok && mode === 'search';
   await run(env, `INSERT INTO daily_rollups (brand_id, engine, day, category_checks, named, brand_checks, recognised, failed, skipped,
-      search_category_checks, search_named, search_brand_checks, search_recognised, cited, search_failed, search_skipped) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      search_category_checks, search_named, search_brand_checks, search_recognised, cited, search_failed, search_skipped,
+      category_runs, named_runs, brand_runs, recognised_runs, cited_runs) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(brand_id, engine, day) DO UPDATE SET category_checks = category_checks + excluded.category_checks, named = named + excluded.named,
     brand_checks = brand_checks + excluded.brand_checks, recognised = recognised + excluded.recognised, failed = failed + excluded.failed, skipped = skipped + excluded.skipped,
     search_category_checks = search_category_checks + excluded.search_category_checks, search_named = search_named + excluded.search_named,
     search_brand_checks = search_brand_checks + excluded.search_brand_checks, search_recognised = search_recognised + excluded.search_recognised, cited = cited + excluded.cited,
-    search_failed = search_failed + excluded.search_failed, search_skipped = search_skipped + excluded.search_skipped`,
+    search_failed = search_failed + excluded.search_failed, search_skipped = search_skipped + excluded.search_skipped,
+    category_runs = category_runs + excluded.category_runs, named_runs = named_runs + excluded.named_runs, brand_runs = brand_runs + excluded.brand_runs,
+    recognised_runs = recognised_runs + excluded.recognised_runs, cited_runs = cited_runs + excluded.cited_runs`,
   brand, engine, day, ok && category ? 1 : 0, ok && category ? positive : 0, ok && !category ? 1 : 0, ok && !category ? positive : 0, status === 'failed' ? 1 : 0, status === 'skipped' ? 1 : 0,
   s && category ? 1 : 0, s && category ? positive : 0, s && !category ? 1 : 0, s && !category ? positive : 0, s && cited === 1 ? 1 : 0,
-  mode === 'search' && status === 'failed' ? 1 : 0, mode === 'search' && status === 'skipped' ? 1 : 0);
+  mode === 'search' && status === 'failed' ? 1 : 0, mode === 'search' && status === 'skipped' ? 1 : 0,
+  s && category ? 1 : 0, s && category ? positive : 0, s && !category ? 1 : 0, s && !category ? positive : 0, s && cited === 1 ? 1 : 0);
+  return res.meta.last_row_id;
 }
+
+// A snapshot cell of one answer per check (Phase 12C): its answer counts equal its check counts; no position (rows
+// from before 12B have none).
+const oneAnswerCell = c => ({ ...c, answers: c.checked, positiveAnswers: c.positive, citedAnswers: c.cited, positionAvg: null });
 
 // A Starter brand set up on 20 November: 11 days of checks (a partial month) on its three engines, plus a day of
 // October and one of December that the November report must not count. Prompt 1 is a category question, prompt 2
@@ -206,25 +216,27 @@ test('buildReport: a partial month of a Starter brand, engines in plan order, co
     brand: { id: 1, name: 'Sample Ledger Co.', domain: 'sampleledger.example' },
     period: { first: '2026-11-20', last: '2026-11-30', days: 11 },
     engines: [{ id: 'anthropic', label: 'Claude' }, { id: 'openai', label: 'ChatGPT (via API)' }, { id: 'gemini', label: 'Gemini' }],
+    // Phase 12C: the answer counts beside the check counts (one answer per check here) and results in answers.
     totals: [
       { engine: 'anthropic', label: 'Claude', categoryChecks: 11, named: 11, brandChecks: 11, recognised: 11, ...zero },
       { engine: 'openai', label: 'ChatGPT (via API)', categoryChecks: 11, named: 0, brandChecks: 11, recognised: 0, ...zero },
       { engine: 'gemini', label: 'Gemini', categoryChecks: 10, named: 5, brandChecks: 11, recognised: 11, cited: 0, failed: 1, skipped: 0 },
-    ],
+    ].map(t => ({ ...t, categoryAnswers: t.categoryChecks, namedAnswers: t.named, brandAnswers: t.brandChecks, recognisedAnswers: t.recognised, citedAnswers: t.cited, positionSum: 0, positionN: 0 })),
     rows: [
       { prompt: { id: 1, kind: 'category', text: 'Which bookkeepers would you recommend in Anytown?' }, cells: [
-        { engine: 'anthropic', checked: 11, positive: 11, result: 'Named (11 of 11 days)', ...search, review: null },
-        { engine: 'openai', checked: 11, positive: 0, result: 'Not named (0 of 11 days)', ...search, review: null },
-        { engine: 'gemini', checked: 10, positive: 5, result: 'Named on some days (5 of 10 days)', ...search, review: null },
-      ] },
+        { engine: 'anthropic', checked: 11, positive: 11, result: 'Named in 11 of 11 answers', ...search, review: null },
+        { engine: 'openai', checked: 11, positive: 0, result: 'Not named (0 of 11 answers)', ...search, review: null },
+        { engine: 'gemini', checked: 10, positive: 5, result: 'Named in 5 of 10 answers', ...search, review: null },
+      ].map(oneAnswerCell) },
       { prompt: { id: 2, kind: 'brand', text: 'What do you know about Sample Ledger Co.?' }, cells: [
-        { engine: 'anthropic', checked: 11, positive: 11, result: 'Recognised (11 of 11 days)', ...search, review: 'described correctly' },
-        { engine: 'openai', checked: 11, positive: 0, result: 'Not recognised (0 of 11 days)', ...search, review: null },
-        { engine: 'gemini', checked: 11, positive: 11, result: 'Recognised (11 of 11 days)', ...search, review: 'described with outdated details' },
-      ] },
+        { engine: 'anthropic', checked: 11, positive: 11, result: 'Recognised in 11 of 11 answers', ...search, review: 'described correctly' },
+        { engine: 'openai', checked: 11, positive: 0, result: 'Not recognised (0 of 11 answers)', ...search, review: null },
+        { engine: 'gemini', checked: 11, positive: 11, result: 'Recognised in 11 of 11 answers', ...search, review: 'described with outdated details' },
+      ].map(oneAnswerCell) },
     ],
     otherNames: [{ name: 'Harbour Lane', count: 22, tracked: false }, { name: 'Example Books & Tax', count: 11, tracked: true }],
     searchOnly: true,
+    hasRuns: true,
     notes: {
       readability: ['The services list is an image.', 'No structured data on the homepage.'],
       recommendations: ['State the service, the customer and the area in the first sentence.'],
@@ -265,13 +277,13 @@ test('assembleReport: pure; four engines in plan order; descriptions only for th
     notes: [{ kind: 'description', position: 1, engine: 'bing', status: 'correct', text: 'x' }],
   };
   const snapshot = assembleReport(input);
-  assert.deepEqual(Object.keys(snapshot), ['month', 'monthLabel', 'brand', 'period', 'engines', 'totals', 'rows', 'otherNames', 'searchOnly'], 'the snapshot holds no notes and no account');
+  assert.deepEqual(Object.keys(snapshot), ['month', 'monthLabel', 'brand', 'period', 'engines', 'totals', 'rows', 'otherNames', 'searchOnly', 'hasRuns'], 'the snapshot holds no notes and no account');
   assert.ok(snapshot.rows.every(r => r.cells.every(c => !('review' in c))));
   assert.deepEqual(JSON.parse(JSON.stringify(snapshot)), snapshot, 'it survives data_json');
   const data = withNotes(snapshot, input.notes);
   assert.deepEqual(data.engines.map(e => e.label), ['Claude', 'ChatGPT (via API)', 'Perplexity', 'Gemini']);
   assert.deepEqual(data.rows.map(r => r.prompt.id), [4, 5], 'only prompts with a check this month');
-  assert.deepEqual(data.rows[0].cells.map(c => c.result), ['No answer this month', 'No answer this month', 'Named (2 of 2 days)', 'No answer this month']);
+  assert.deepEqual(data.rows[0].cells.map(c => c.result), ['No answer this month', 'No answer this month', 'Named in 2 of 2 answers', 'No answer this month']);
   assert.deepEqual(data.rows[1].cells[0].result, 'No answer this month');
   assert.deepEqual(data.notes, { readability: [], recommendations: [], descriptions: [] });
   assert.equal(data.totals[2].skipped, 1);
@@ -332,18 +344,18 @@ test('renderMonthly: both parts, sections in order with the disclaimer near the 
   assert.ok(cols.every((x, i) => x > 0 && (i === 0 || x > cols[i - 1])), JSON.stringify(cols));
   const cards = ['>Claude</p>', '>ChatGPT (via API)</p>', '>Gemini</p>'].map(h => mail.html.indexOf(h));
   assert.ok(cards.every((x, i) => x > 0 && (i === 0 || x > cards[i - 1])) && cards[2] < cols[0], JSON.stringify(cards));
-  // The counts: cards, sentences, cells with marks and words.
-  assert.ok(mail.html.includes('Named in 5 of 10 checks') && mail.html.includes('Recognised in 11 of 11 checks'));
+  // The counts: cards, sentences, cells with marks and words (Phase 12C: in answers; one answer per check here).
+  assert.ok(mail.html.includes('Named in 5 of 10 answers') && mail.html.includes('Recognised in 11 of 11 answers'));
   assert.ok(mail.html.includes('Not counted: 1 failed check.'));
   assert.ok(mail.text.includes('This summary covers Sample <b>Ledger</b> & Co. for November 2026: checks ran on 11 days, from 20 Nov 2026 to 30 Nov 2026 (UTC).'));
-  assert.ok(mail.text.includes('Gemini named Sample <b>Ledger</b> & Co. in 5 of 10 checks of questions about your field, and recognised it in 11 of 11 checks of questions about the brand itself. Your site cited as a source in 0 of 21 search answers. Not counted: 1 failed check.'));
+  assert.ok(mail.text.includes('Gemini named Sample <b>Ledger</b> & Co. in 5 of 10 answers to questions about your field, and recognised it in 11 of 11 answers to questions about the brand itself. Your site cited as a source in 0 of 21 search answers. Not counted: 1 failed check.'));
   assert.ok(mail.html.includes('Your site cited as a source in 0 of 22 search answers'), 'Claude’s card');
-  assert.ok(mail.text.includes('  Claude: ✓ Named (11 of 11 days)'));
-  assert.ok(mail.text.includes('  ChatGPT (via API): ✗ Not named (0 of 11 days)'));
-  assert.ok(mail.text.includes('  Gemini: ◐ Named on some days (5 of 10 days)'));
-  assert.ok(mail.text.includes('  Gemini: ✓ Recognised (11 of 11 days); Legible team review: described with outdated details'));
+  assert.ok(mail.text.includes('  Claude: ✓ Named in 11 of 11 answers'));
+  assert.ok(mail.text.includes('  ChatGPT (via API): ✗ Not named (0 of 11 answers)'));
+  assert.ok(mail.text.includes('  Gemini: ◐ Named in 5 of 10 answers'));
+  assert.ok(mail.text.includes('  Gemini: ✓ Recognised in 11 of 11 answers; Legible team review: described with outdated details'));
   assert.ok(mail.html.includes('Team review: described with outdated details'));
-  assert.ok(mail.text.includes('Key: ✓ on every day it was checked'));
+  assert.ok(mail.text.includes('Key: ✓ in every answer'));
   assert.ok(mail.text.includes('- Harbour Lane: in 22 answers'));
   assert.ok(mail.text.includes('- Example Books & Tax (a competitor you listed): in 11 answers'));
   assert.ok(mail.text.includes('The assistants chose these names; Legible does not.'));
@@ -386,7 +398,7 @@ test('renderMonthly: four engines in plan order (Growth and Pro)', () => {
   const mail = renderMonthly(withNotes(snapshot, []), 'https://staging.site.test/dashboard');
   const cols = ['>Claude</th>', '>ChatGPT (via API)</th>', '>Perplexity</th>', '>Gemini</th>'].map(h => mail.html.indexOf(h));
   assert.ok(cols.every((x, i) => x > 0 && (i === 0 || x > cols[i - 1])), JSON.stringify(cols));
-  assert.ok(mail.text.includes('  Perplexity: ◐ Named on some days (1 of 2 days)'));
+  assert.ok(mail.text.includes('  Perplexity: ◐ Named in 1 of 2 answers'));
   assert.ok(mail.text.includes('  Claude: – No answer this month'));
   assert.ok(mail.text.includes('No other names were given this month.'));
   assert.ok(mail.html.includes('href="https://staging.site.test/dashboard"'));
@@ -403,6 +415,9 @@ async function recountSearch(env) {
   const stat = status => `(SELECT COUNT(*) FROM checks c WHERE c.brand_id = daily_rollups.brand_id AND c.engine = daily_rollups.engine
     AND c.run_date = daily_rollups.day AND c.status = '${status}' AND c.mode = 'search')`;
   await run(env, `UPDATE daily_rollups SET search_failed = ${stat('failed')}, search_skipped = ${stat('skipped')}`);
+  // The answer counters (Phase 12C), one answer per search check, as the 0012 backfill counts them.
+  await run(env, `UPDATE daily_rollups SET category_runs = search_category_checks, named_runs = search_named, brand_runs = search_brand_checks,
+    recognised_runs = search_recognised, cited_runs = cited`);
 }
 
 // partialMonth with the switch on 24 November: 20 to 22 November plain checks (mode 'plain'), 23 November rows from
@@ -431,9 +446,9 @@ test('buildReport: a month mixing old plain, NULL-mode and new search rows count
     { engine: 'anthropic', label: 'Claude', categoryChecks: 7, named: 7, brandChecks: 7, recognised: 7, cited: 3, failed: 0, skipped: 0 },
     { engine: 'openai', label: 'ChatGPT (via API)', categoryChecks: 7, named: 0, brandChecks: 7, recognised: 0, cited: 0, failed: 0, skipped: 0 },
     { engine: 'gemini', label: 'Gemini', categoryChecks: 6, named: 1, brandChecks: 7, recognised: 7, cited: 0, failed: 1, skipped: 0 },
-  ]);
-  assert.deepEqual(snapshot.rows[0].cells.map(c => [c.engine, c.checked, c.positive, c.cited, c.result]), [
-    ['anthropic', 7, 7, 2, 'Named (7 of 7 days)'], ['openai', 7, 0, 0, 'Not named (0 of 7 days)'], ['gemini', 6, 1, 0, 'Named on some days (1 of 6 days)'],
+  ].map(t => ({ ...t, categoryAnswers: t.categoryChecks, namedAnswers: t.named, brandAnswers: t.brandChecks, recognisedAnswers: t.recognised, citedAnswers: t.cited, positionSum: 0, positionN: 0 })));
+  assert.deepEqual(snapshot.rows[0].cells.map(c => [c.engine, c.checked, c.positive, c.cited, c.result, c.answers, c.citedAnswers]), [
+    ['anthropic', 7, 7, 2, 'Named in 7 of 7 answers', 7, 2], ['openai', 7, 0, 0, 'Not named (0 of 7 answers)', 7, 0], ['gemini', 6, 1, 0, 'Named in 1 of 6 answers', 6, 0],
   ]);
   assert.deepEqual(snapshot.rows[1].cells.map(c => [c.engine, c.checked, c.cited]), [['anthropic', 7, 1], ['openai', 7, 0], ['gemini', 7, 0]]);
   assert.deepEqual(snapshot.otherNames, [{ name: 'Harbour Lane', count: 14, tracked: false }, { name: 'Example Books & Tax', count: 7, tracked: true }]);
@@ -458,15 +473,15 @@ test('renderMonthly: web search only: one kind of result, the cited line and sec
   await handleAdminNotes(adminReq('/api/admin/notes', NOTES), env, {}, { now: NOW });
   const { data } = await buildReport(env, 1, '2026-11');
   const mail = renderMonthly(data);
-  assert.ok(mail.html.includes('Named in 7 of 7 checks') && mail.html.includes('Recognised in 7 of 7 checks'));
+  assert.ok(mail.html.includes('Named in 7 of 7 answers') && mail.html.includes('Recognised in 7 of 7 answers'));
   assert.ok(mail.html.includes('Your site cited as a source in 3 of 14 search answers'));
-  assert.ok(mail.text.includes('Claude named Sample Ledger Co. in 7 of 7 checks of questions about your field, and recognised it in 7 of 7 checks of questions about the brand itself. Your site cited as a source in 3 of 14 search answers.'));
+  assert.ok(mail.text.includes('Claude named Sample Ledger Co. in 7 of 7 answers to questions about your field, and recognised it in 7 of 7 answers to questions about the brand itself. Your site cited as a source in 3 of 14 search answers.'));
   assert.ok(mail.text.includes('This summary covers Sample Ledger Co. for November 2026: checks ran on 7 days, from 24 Nov 2026 to 30 Nov 2026 (UTC).\n'));
-  assert.ok(mail.text.includes('  Claude: ✓ Named (7 of 7 days), your site cited on 2 days'));
-  assert.ok(mail.html.includes('Your site cited on 2 days'));
-  assert.ok(mail.html.includes('Each filled dot is a check whose answer'));
+  assert.ok(mail.text.includes('  Claude: ✓ Named in 7 of 7 answers, your site cited in 2 answers'));
+  assert.ok(mail.html.includes('Your site cited in 2 answers'));
+  assert.ok(mail.html.includes('Each filled dot is an answer that named'));
   // The key without the "line beneath it", and the one-sentence disclaimer.
-  assert.ok(mail.text.includes(`Key: ${LEGEND}`));
+  assert.ok(mail.text.includes(`Key: ${LEGEND_RUNS}`));
   assert.ok(mail.text.includes(`HOW THESE RESULTS ARE MADE\n${MONTHLY_DISCLAIMER_SEARCH}\nChatGPT results come from OpenAI’s API`));
   assert.ok(MONTHLY_DISCLAIMER_SEARCH.includes('asked through its API with live web search'));
   // Where your site was cited, then one list of names under the neutral heading.
@@ -932,7 +947,7 @@ test('admin reports: list; preview and send render the stored snapshot with the 
   assert.deepEqual(Object.keys(out.body), ['ok', 'id', 'month', 'status', 'brand', 'to', 'sentAt', 'subject', 'text', 'html']);
   assert.equal(out.body.status, 'draft');
   assert.ok(out.body.text.includes('SITE READABILITY FINDINGS'));
-  assert.ok(out.body.text.includes('  Claude: ✓ Named (11 of 11 days)'), 'the table from the snapshot');
+  assert.ok(out.body.text.includes('  Claude: ✓ Named in 11 of 11 answers'), 'the table from the snapshot');
   assert.ok(out.body.text.includes('- Harbour Lane: in 22 answers'), 'the names from the snapshot');
   assert.ok(out.body.html.includes('Prioritised recommendations'));
   assert.equal(box.mail.length, 0);
@@ -1116,4 +1131,102 @@ test('retention: a Stripe record with no account and a status that cannot run go
     assert.equal((await cleanupTracking({ ...env, SUBSCRIPTION_RETENTION_DAYS: v }, NOW + 60 * DAY_MS)).subscriptions, 0, v);
   }
   assert.ok((await left()).includes('cus_ancient'));
+});
+
+// --- Phase 12C: answers and positions ---
+
+test('Phase 12C: a month with several answers per check counts every answer, with the average position; every answer\'s names; a 12A-2 snapshot renders as before', async () => {
+  const env = makeEnv();
+  await partialMonth(env);
+  // From 28 November Claude's category check asks three times: two of three answers name the brand, at positions 1
+  // and 3; the third names another business only. Answers 2 and 3 are stored as the pipeline stores them.
+  for (const day of ['2026-11-28', '2026-11-29', '2026-11-30']) {
+    const id = (await rows(env, "SELECT id FROM checks WHERE prompt_id = 1 AND engine = 'anthropic' AND run_date = ?", day))[0].id;
+    await run(env, 'UPDATE checks SET runs = 3, runs_ok = 3, runs_named = 2, runs_cited = 1, position = 1, position_sum = 4, position_n = 2 WHERE id = ?', id);
+    await run(env, "INSERT INTO check_runs (check_id, run_no, status, answer, named, position, cited, created_at) VALUES (?, 2, 'ok', 'Two.', 1, 3, 1, 1), (?, 3, 'ok', 'Three.', 0, NULL, 0, 1)", id, id);
+    await run(env, "INSERT INTO mentions (check_id, brand_id, run_date, name, tracked, run_no) VALUES (?, 1, ?, 'Run Three Firm', 0, 3), (?, 1, ?, 'Harbour Lane', 0, 2)", id, day, id, day);
+    await run(env, "UPDATE daily_rollups SET category_runs = category_runs + 2, named_runs = named_runs + 1, cited_runs = cited_runs + 1, position_sum = position_sum + 4, position_n = position_n + 2 WHERE brand_id = 1 AND engine = 'anthropic' AND day = ?", day);
+  }
+  const db = countD1(env.DB);
+  const { data, snapshot } = await buildReport({ ...env, DB: db }, 1, '2026-11');
+  assert.equal(db.counter.calls, 2, 'still the brand with its account and one batch');
+  assert.equal(hasRuns(snapshot), true);
+  const claude = snapshot.totals[0];
+  // 11 checks, 17 answers (6 more on three days); named in 11 - 3 + 6 = 14; positions 4 per day over 2 answers.
+  assert.deepEqual([claude.categoryChecks, claude.named, claude.categoryAnswers, claude.namedAnswers, claude.citedAnswers, claude.positionSum, claude.positionN], [11, 11, 17, 14, 3, 12, 6]);
+  const cell = snapshot.rows[0].cells[0];
+  assert.deepEqual([cell.checked, cell.positive, cell.answers, cell.positiveAnswers, cell.citedAnswers, cell.positionAvg, cell.result],
+    [11, 11, 17, 14, 3, 2, 'Named in 14 of 17 answers (average position 2)']);
+  // A brand question never has a position.
+  assert.equal(snapshot.rows[1].cells[0].positionAvg, null);
+  // Every answer's names: Harbour Lane gains three answers; the name only answer 3 gave is counted.
+  assert.deepEqual(snapshot.otherNames.slice(0, 2), [{ name: 'Harbour Lane', count: 25, tracked: false }, { name: 'Example Books & Tax', count: 11, tracked: true }]);
+  assert.ok(snapshot.otherNames.some(n => n.name === 'Run Three Firm' && n.count === 3));
+  const mail = renderMonthly(data);
+  assert.ok(mail.text.includes('Claude named Sample Ledger Co. in 14 of 17 answers to questions about your field (average position 2 when named), and recognised it in 11 of 11 answers to questions about the brand itself. Your site cited as a source in 3 of 28 search answers.'));
+  assert.ok(mail.text.includes('  Claude: ◐ Named in 14 of 17 answers (average position 2), your site cited in 3 answers'));
+  assert.ok(mail.html.includes('Named in 14 of 17 answers') && mail.html.includes('Average position 2 when named'));
+  assert.ok(mail.html.includes('14 of 17 answers · average position 2'));
+  assert.ok(mail.text.includes(`Key: ${LEGEND_RUNS}`));
+  // No percentage in the email (allowed, not used), as before.
+  for (const part of [mail.subject, mail.text, visible(mail.html)]) assert.doesNotMatch(part, /%|percent/i);
+  // The same month's snapshot as 12A-2 stored it (searchOnly, no hasRuns, no answer fields) renders as before.
+  const old = JSON.parse(JSON.stringify(snapshot));
+  delete old.hasRuns;
+  for (const t of old.totals) for (const k of ['categoryAnswers', 'namedAnswers', 'brandAnswers', 'recognisedAnswers', 'citedAnswers', 'positionSum', 'positionN']) delete t[k];
+  for (const r of old.rows) for (const c of r.cells) { delete c.answers; delete c.positiveAnswers; delete c.citedAnswers; delete c.positionAvg; c.result = cellResult(r.prompt.kind, c.checked, c.positive); }
+  const before = renderMonthly(withNotes(old, []));
+  assert.ok(before.text.includes('Claude named Sample Ledger Co. in 11 of 11 checks of questions about your field'));
+  assert.ok(before.text.includes('  Claude: ✓ Named (11 of 11 days)'));
+  assert.ok(before.text.includes(`Key: ${LEGEND}`));
+  assert.ok(!before.text.includes('of 17 answers') && !before.text.includes('average position'));
+  // runCellResult's words.
+  assert.equal(runCellResult('category', 0, 0), 'No answer this month');
+  assert.equal(runCellResult('category', 3, 0, null), 'Not named (0 of 3 answers)');
+  assert.equal(runCellResult('brand', 1, 1), 'Recognised in 1 of 1 answer');
+  assert.equal(runCellResult('category', 90, 41, 2.3), 'Named in 41 of 90 answers (average position 2.3)');
+});
+
+// --- Google AI Overviews (Phase 12D) ---
+
+test('assembleReport and the email (12D): Google\'s total and cells count no-overview and monthly-limit checks apart, never as Not named; other engines unchanged', () => {
+  const input = {
+    context: { brand_id: 7, name: 'Northside Books', domain: 'northsidebooks.example', account_id: 3, email: 'n@brand.test' },
+    engines: ['anthropic', 'openai', 'gemini', 'aioverview'],
+    month: '2026-12',
+    rollups: [
+      { engine: 'anthropic', category_checks: 2, named: 1, brand_checks: 0, recognised: 0, failed: 0, skipped: 0, category_runs: 6, named_runs: 3 },
+      { engine: 'aioverview', category_checks: 2, named: 1, brand_checks: 0, recognised: 0, failed: 0, skipped: 4, category_runs: 2, named_runs: 1, not_shown: 3 },
+    ],
+    days: { first: '2026-12-01', last: '2026-12-05', days: 5 },
+    cells: [
+      { prompt_id: 4, engine: 'anthropic', checked: 2, positive: 1, answers: 6, positive_answers: 3, not_shown: 0, quota: 0 },
+      { prompt_id: 4, engine: 'aioverview', checked: 2, positive: 1, answers: 2, positive_answers: 1, not_shown: 1, quota: 0 },
+      { prompt_id: 5, engine: 'aioverview', checked: 0, positive: 0, answers: 0, positive_answers: 0, not_shown: 2, quota: 0 },
+      { prompt_id: 6, engine: 'aioverview', checked: 0, positive: 0, answers: 0, positive_answers: 0, not_shown: 0, quota: 1 },
+    ],
+    prompts: [{ id: 4, kind: 'category', text: 'Asked' }, { id: 5, kind: 'category', text: 'No overview' }, { id: 6, kind: 'category', text: 'Over the limit' }],
+    names: [],
+    notes: [],
+  };
+  const snapshot = assembleReport(input);
+  const google = snapshot.totals.find(t => t.engine === 'aioverview');
+  assert.deepEqual([google.label, google.skipped, google.notShown, google.quota], ['Google AI Overviews', 4, 3, 1]);
+  assert.ok(!('notShown' in snapshot.totals[0]) && !('quota' in snapshot.totals[0]), 'other engines keep their shape');
+  const cell = (prompt, engine) => snapshot.rows.find(r => r.prompt.id === prompt).cells.find(c => c.engine === engine);
+  assert.equal(cell(4, 'aioverview').result, 'Named in 1 of 2 answers');
+  assert.equal(cell(5, 'aioverview').result, 'No AI Overview shown');
+  assert.equal(cell(6, 'aioverview').result, 'Not checked (monthly Google limit)');
+  assert.ok(!('notShown' in cell(4, 'anthropic')));
+  const mail = renderMonthly(withNotes(snapshot, []));
+  for (const line of ['Google showed an AI Overview for 2 of 5 checks', 'No AI Overview shown: 3', 'Not checked (monthly Google limit): 1']) {
+    assert.ok(mail.text.includes(line), line);
+    assert.ok(mail.html.includes(line), line);
+  }
+  assert.ok(mail.text.includes('  Google AI Overviews: – No AI Overview shown'));
+  assert.ok(mail.text.includes('  Google AI Overviews: – Not checked (monthly Google limit)'));
+  // Google's skips are not in its "Not counted" line (it has none left), nor counted as Not named anywhere.
+  const googleSummary = mail.text.split('\n').find(l => l.startsWith('Google AI Overviews named'));
+  assert.ok(googleSummary && !googleSummary.includes('Not counted'), googleSummary);
+  assert.ok(!/Google AI Overviews: ✗/.test(mail.text));
 });

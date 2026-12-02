@@ -34,12 +34,14 @@ SECRET_PATTERNS = [
     # OpenAI project keys, Perplexity keys, and the two Gemini key shapes (AIza..., AQ. ...).
     r'sk-proj-[A-Za-z0-9_-]{20,}', r'pplx-[A-Za-z0-9]{20,}',
     r'AIza[0-9A-Za-z_-]{30,}', r'AQ\.[0-9A-Za-z_-]{30,}',
+    # SerpApi keys (Phase 12D): 64 lowercase hex characters.
+    r'(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])',
 ]
 # Secret names that .dev.vars.example must list, each with an empty value.
 DEV_VARS_SECRETS = [
     'ANTHROPIC_API_KEY', 'RESEND_API_KEY', 'TURNSTILE_SECRET', 'OWNER_NOTIFY_EMAIL', 'STRIPE_SECRET_KEY',
     'STRIPE_WEBHOOK_SECRET', 'OPENAI_API_KEY', 'PERPLEXITY_API_KEY', 'GEMINI_API_KEY', 'ADMIN_API_TOKEN',
-    'SESSION_SECRET', 'OWNER_EMAILS',
+    'SESSION_SECRET', 'OWNER_EMAILS', 'SERPAPI_API_KEY', 'DATAFORSEO_LOGIN', 'DATAFORSEO_PASSWORD',
 ]
 SECRET_SKIP_DIRS = {'.venv', '.git', 'dist', 'node_modules', '.wrangler'}
 SECRET_SKIP_FILES = {'.env', '.dev.vars'}
@@ -272,6 +274,14 @@ class Guardrails(unittest.TestCase):
             # Three answers per check on every plan (Phase 12B, O-Q2); one var, no per-tier value.
             self.assertEqual(env_vars['RUNS_PER_CHECK'], '3')
             self.assertEqual([k for k in env_vars if k.startswith('RUNS_PER_CHECK')], ['RUNS_PER_CHECK'])
+            # Google AI Overviews (Phase 12D): SerpApi's free plan, at most 240 calls a month; in no plan's ENGINES_*
+            # list while in pilot (accounts get it through limits_json.extraEngines).
+            self.assertEqual(env_vars['GOOGLE_AI_PROVIDER'], 'serpapi')
+            self.assertEqual(env_vars['GOOGLE_MONTHLY_CALL_LIMIT'], '240')
+            for name in ('ENGINES_STARTER', 'ENGINES_GROWTH', 'ENGINES_PRO'):
+                self.assertNotIn('aioverview', env_vars[name])
+            for secret in ('SERPAPI_API_KEY', 'DATAFORSEO_LOGIN', 'DATAFORSEO_PASSWORD'):
+                self.assertNotIn(secret, env_vars)
             # Spend caps per account per month by plan (Phase 12A-3: Starter 15 questions with web search on three days
             # a week; about 1.3 times the estimated spend).
             self.assertEqual([env_vars[k] for k in ('COST_CAP_USD_STARTER', 'COST_CAP_USD_GROWTH', 'COST_CAP_USD_PRO')], ['30', '105', '240'])

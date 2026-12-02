@@ -11,11 +11,13 @@ import {
   handleOwnerRequest, handleOwnerVerify, handleOwnerLogout, requireOwner,
 } from './lib/auth.js';
 import { handleOverview, handlePrompts, handleReports } from './lib/dashboard.js';
+import { handleSources } from './lib/sources.js';
+import { handleCrawlers, enqueueCrawlers } from './lib/crawlers.js';
 import { handleSetupRead, handleSetupSave, handleSuggest, handleHelp } from './lib/self-serve.js';
 import {
   handleOwnerMe, handleOwnerAccounts, handleOwnerAccount, handleOwnerSetup, handleOwnerViewAs, handleOwnerNotesRead,
   handleOwnerNotesSave, handleOwnerReports, handleOwnerReport, handleOwnerReportSend, handleOwnerToday,
-  handleOwnerHelp, handleOwnerHelpResolve, handleOwnerBrandDomain, handleOwnerBrandName,
+  handleOwnerHelp, handleOwnerHelpResolve, handleOwnerBrandDomain, handleOwnerBrandName, handleOwnerAccountEngines,
 } from './lib/owner.js';
 
 export { jsonResponse };
@@ -59,6 +61,10 @@ export const routes = {
   '/api/dashboard/overview': { methods: ['GET'], auth: true, handler: (request, env, ctx, account) => handleOverview(request, env, ctx, account) },
   '/api/dashboard/prompts': { methods: ['GET'], auth: true, handler: (request, env, ctx, account) => handlePrompts(request, env, ctx, account) },
   '/api/dashboard/reports': { methods: ['GET'], auth: true, handler: (request, env, ctx, account) => handleReports(request, env, ctx, account) },
+  // "Why them, not me?" (worker/lib/sources.js, Phase 12E): the sources cited in answers that named others.
+  '/api/dashboard/sources': { methods: ['GET'], auth: true, handler: (request, env, ctx, account) => handleSources(request, env, ctx, account) },
+  // "Can AI crawlers read your site?" (worker/lib/crawlers.js, Phase 12G): the brand's latest weekly robots.txt result.
+  '/api/dashboard/crawlers': { methods: ['GET'], auth: true, handler: (request, env, ctx, account) => handleCrawlers(request, env, ctx, account) },
   // The customer's own setup (worker/lib/self-serve.js, Phase 11A): signed-in customers only, scoped to their account.
   // Every POST is Origin-checked, and refused (403 owner_view_read_only) in the owner's "View as customer" session.
   '/api/dashboard/setup': {
@@ -77,6 +83,7 @@ export const routes = {
   '/api/owner/accounts': { methods: ['GET'], owner: true, handler: (request, env, ctx, owner) => handleOwnerAccounts(request, env, ctx, owner) },
   '/api/owner/account': { methods: ['GET'], owner: true, handler: (request, env, ctx, owner) => handleOwnerAccount(request, env, ctx, owner) },
   '/api/owner/account/setup': { methods: ['POST'], owner: true, handler: (request, env, ctx, owner) => handleOwnerSetup(request, env, ctx, owner) },
+  '/api/owner/account/engines': { methods: ['POST'], owner: true, handler: (request, env, ctx, owner) => handleOwnerAccountEngines(request, env, ctx, owner) },
   '/api/owner/view-as': { methods: ['POST'], owner: true, handler: (request, env, ctx, owner) => handleOwnerViewAs(request, env, ctx, owner) },
   '/api/owner/notes': {
     methods: ['GET', 'POST'],
@@ -148,7 +155,8 @@ export async function cleanup(env, now = Date.now()) {
 // What each cron does. 06:00 UTC enqueues the day's checks. 03:00 UTC runs the audit cleanup, then the tracking
 // retention, then the owner's digest (not sent while tracking is off and the day has no checks), and on the 2nd of
 // the month (UTC) enqueues the monthly reports for the month before (one D1 query; the queue builds them); one of
-// them failing does not stop the next. Returns the steps that ran.
+// them failing does not stop the next. On Sundays (UTC) it then enqueues the week's AI crawler access checks, one
+// message per brand (worker/lib/crawlers.js, Phase 12G; no cron trigger of its own). Returns the steps that ran.
 export async function runScheduled(cron, env, now = Date.now(), deps = {}) {
   const ran = [];
   const step = async (name, fn) => {
@@ -166,6 +174,7 @@ export async function runScheduled(cron, env, now = Date.now(), deps = {}) {
     await step('cleanupTracking', () => cleanupTracking(env, now));
     await step('digest', () => sendDigest(env, now, deps.fetch || fetch, undefined, { quietWhenOff: true }));
     if (new Date(now).getUTCDate() === 2) await step('monthly', () => enqueueMonthly(env, now));
+    if (new Date(now).getUTCDay() === 0) await step('crawlers', () => enqueueCrawlers(env));
   } else {
     console.error('scheduled_unknown_cron');
   }

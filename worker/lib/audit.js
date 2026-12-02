@@ -178,6 +178,8 @@ export async function processAudit(env, deps, { id, email, url, claim }) {
   } catch (e) {
     console.error('audit_update_failed', id);
     if (status !== 'sent') throw e;
+    // Not retried; but a genuine late duplicate of this message arriving after RECLAIM_MS could still reclaim the row
+    // (still processing) and email a second time.
     return 'sent_unrecorded';
   }
   // Reclaimed between the check and here (the email, if any, has gone): the later delivery's row is left alone.
@@ -329,13 +331,25 @@ export async function handleAuditMessage(env, body, deps = {}, message = null) {
 }
 
 // An audit message that ran out of deliveries: its row, if still pending or processing, is marked failed (so it
-// does not count toward the requester's limit). Logged by id only.
-export async function handleAuditDeadLetter(env, body) {
+// does not count toward the requester's limit). Logged by id only. Phase 12B re-review: a processing row whose claim
+// is younger than RECLAIM_MS is left alone (acked, 'skipped'): a delivery may still be working on it and emailing, so
+// failing it could mark a sent preview failed. If that claim was lost, the nightly cleanup marks the row stale an hour
+// after claimed_at. A processing row without claimed_at (claimed before migration 0012) is failed as before.
+export async function handleAuditDeadLetter(env, body, deps = {}) {
   if (!isId(body && body.id)) {
     console.error('dead_letter_invalid_message');
     return 'invalid';
   }
-  await env.DB.prepare("UPDATE audit_requests SET status = 'failed' WHERE id = ? AND status IN ('pending', 'processing')").bind(body.id).run();
+  const now = deps.now || Date.now();
+  const marked = await env.DB.prepare(`UPDATE audit_requests SET status = 'failed'
+    WHERE id = ? AND (status = 'pending' OR (status = 'processing' AND (claimed_at IS NULL OR claimed_at < ?)))`).bind(body.id, now - RECLAIM_MS).run();
+  if (!marked || !marked.meta || marked.meta.changes !== 1) {
+    const seen = await env.DB.prepare('SELECT status, claimed_at FROM audit_requests WHERE id = ?').bind(body.id).first();
+    if (seen && seen.status === 'processing' && Number.isFinite(seen.claimed_at) && seen.claimed_at >= now - RECLAIM_MS) {
+      console.error('dead_letter_skipped', 'audit', body.id);
+      return 'skipped';
+    }
+  }
   console.error('dead_letter', 'audit', body.id);
   return 'failed';
 }

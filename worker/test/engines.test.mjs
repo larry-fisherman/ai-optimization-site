@@ -7,6 +7,7 @@ import { ask as askAnthropic } from '../lib/engines/anthropic.js';
 import { ask as askOpenai, OPENAI_URL, stripMarkdownLinks } from '../lib/engines/openai.js';
 import { ask as askGemini, geminiUrl } from '../lib/engines/gemini.js';
 import { ask as askPerplexity, PERPLEXITY_URL } from '../lib/engines/perplexity.js';
+import { ask as askGoogle } from '../lib/engines/google.js';
 import { ENGINES, ENGINE_IDS, engineById, configured } from '../lib/engines/index.js';
 import {
   ENGINE_TIMEOUT_MS, MAX_ANSWER, pricedModel, SEARCH_TIMEOUT_MS, timeoutFor, cleanCitations, MAX_CITATIONS, MAX_CITATION_URL, MAX_CITATION_TITLE,
@@ -20,8 +21,11 @@ const ENV = {
   OPENAI_API_KEY: 'fake-openai-key', OPENAI_MODEL: 'gpt-test-model',
   GEMINI_API_KEY: 'fake-gemini-key', GEMINI_MODEL: 'gemini-test-model',
   PERPLEXITY_API_KEY: 'fake-perplexity-key', PERPLEXITY_MODEL: 'perplexity/test-model',
+  GOOGLE_AI_PROVIDER: 'serpapi', SERPAPI_API_KEY: 'fake-serpapi-key', GOOGLE_MONTHLY_CALL_LIMIT: '240',
   ADMIN_API_TOKEN: 'fake-admin-token',
 };
+// The four engines with a key and a model var (Google AI Overviews has its own configured rule, Phase 12D).
+const KEYED = ENGINES.filter(e => e.keyVar);
 const PROMPT = 'Which bookkeepers would you recommend in Anytown?';
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
@@ -241,17 +245,28 @@ test('perplexity: the reported cost is used when it is in US dollars, the price 
 // --- Registry ---
 
 test('registry: order, labels and configured()', () => {
-  assert.deepEqual(ENGINE_IDS, ['anthropic', 'openai', 'perplexity', 'gemini']);
+  assert.deepEqual(ENGINE_IDS, ['anthropic', 'openai', 'perplexity', 'gemini', 'aioverview']);
   assert.deepEqual(ENGINES.map(e => [e.id, e.label, e.shortLabel]), [
     ['anthropic', 'Claude', 'Claude'],
     ['openai', 'ChatGPT (via API)', 'ChatGPT'],
     ['perplexity', 'Perplexity', 'Perplexity'],
     ['gemini', 'Gemini', 'Gemini'],
+    ['aioverview', 'Google AI Overviews', 'Google AIO'],
   ]);
-  assert.deepEqual(ENGINES.map(e => e.ask), [askAnthropic, askOpenai, askPerplexity, askGemini]);
+  assert.deepEqual(ENGINES.map(e => e.ask), [askAnthropic, askOpenai, askPerplexity, askGemini, askGoogle]);
   assert.equal(engineById('openai').label, 'ChatGPT (via API)');
   for (const id of ['nope', '', null, undefined, 'constructor']) assert.equal(engineById(id), null);
-  for (const e of ENGINES) {
+  // Phase 12D: Google always searches, asks once per check, and is configured by provider and its secrets.
+  const google = engineById('aioverview');
+  assert.equal(google.search, true);
+  assert.equal(google.maxRuns, 1);
+  assert.equal(configured(ENV, 'aioverview'), true);
+  for (const patch of [{ GOOGLE_AI_PROVIDER: '' }, { GOOGLE_AI_PROVIDER: 'bing' }, { SERPAPI_API_KEY: ' ' }, { GOOGLE_AI_PROVIDER: 'dataforseo' }]) {
+    assert.equal(configured({ ...ENV, ...patch }, 'aioverview'), false, JSON.stringify(patch));
+  }
+  assert.equal(configured({ ...ENV, GOOGLE_AI_PROVIDER: 'dataforseo', DATAFORSEO_LOGIN: 'fake-login', DATAFORSEO_PASSWORD: 'fake-password' }, 'aioverview'), true);
+  assert.equal(configured({ ...ENV, GOOGLE_AI_PROVIDER: 'dataforseo', DATAFORSEO_LOGIN: 'fake-login' }, 'aioverview'), false);
+  for (const e of KEYED) {
     assert.equal(configured(ENV, e.id), true, e.id);
     assert.equal(configured({ ...ENV, [e.keyVar]: '' }, e.id), false, e.id);
     assert.equal(configured({ ...ENV, [e.modelVar]: ' ' }, e.id), false, e.id);
@@ -271,8 +286,10 @@ test('registry: every engine in every ENGINES_* var of wrangler.jsonc is known, 
     assert.ok(ids.length > 0, name);
     assert.equal(ids[0], 'anthropic', name);
     for (const id of ids) assert.ok(ENGINE_IDS.includes(id), `${name}: ${id}`);
+    // Google AI Overviews is in pilot (Phase 12D): in no plan's list until a paid provider is on.
+    assert.ok(!ids.includes('aioverview'), name);
   }
-  for (const e of ENGINES) {
+  for (const e of KEYED) {
     const set = [...src.matchAll(new RegExp(`"${e.modelVar}":\\s*"([^"]+)"`, 'g'))];
     assert.equal(set.length, 2, e.modelVar);
     assert.ok(!src.includes(`"${e.keyVar}"`), `${e.keyVar} must be a secret, not a var`);
@@ -329,8 +346,9 @@ test('probe: one call per engine, with the answer, usage, cost and latency, and 
 test('probe: unconfigured is 200 ok:false, an engine error is 502 with the code only, bad input is 400', async () => {
   let called = 0;
   const never = async () => { called += 1; return json({}); };
+  const patches = e => (e.keyVar ? [{ [e.keyVar]: '' }, { [e.modelVar]: '' }] : [{ GOOGLE_AI_PROVIDER: '' }, { SERPAPI_API_KEY: '' }]);
   for (const e of ENGINES) {
-    for (const patch of [{ [e.keyVar]: '' }, { [e.modelVar]: '' }]) {
+    for (const patch of patches(e)) {
       const res = await probe({ ...ENV, ...patch }, { engine: e.id, prompt: PROMPT }, never);
       assert.equal(res.status, 200);
       assert.deepEqual(await res.json(), { ok: false, error: 'unconfigured' });
@@ -348,7 +366,7 @@ test('probe: unconfigured is 200 ok:false, an engine error is 502 with the code 
     assert.equal(res.status, 400, error);
     assert.equal((await res.json()).error, error);
   }
-  assert.deepEqual((await (await probe(ENV, { engine: 'bing', prompt: PROMPT }, never)).json()).allowed, ['anthropic', 'openai', 'perplexity', 'gemini']);
+  assert.deepEqual((await (await probe(ENV, { engine: 'bing', prompt: PROMPT }, never)).json()).allowed, ['anthropic', 'openai', 'perplexity', 'gemini', 'aioverview']);
   assert.equal(called, 0);
 
   for (const [id, status] of [['anthropic', 529], ['openai', 429], ['gemini', 403], ['perplexity', 400]]) {
@@ -635,7 +653,7 @@ test('citations: only http(s) URLs of at most 2,000 characters, no credentials, 
 });
 
 test('search pricing: tokens plus the engine fee per search; worked figures from the live usage', () => {
-  assert.deepEqual(SEARCH_FEES, { anthropic: 0.010, openai: 0.010, gemini: 0.014, perplexity: 0 });
+  assert.deepEqual(SEARCH_FEES, { anthropic: 0.010, openai: 0.010, gemini: 0.014, perplexity: 0, aioverview: 0 });
   // Claude: 28,933 in and 1,590 out at $0.10 / $0.50 per million, plus one search at $10 per 1,000.
   assert.equal(estimateCostMicros('anthropic', 'claude-haiku-5-5', { inputTokens: 28933, outputTokens: 1590 }, 1), Math.ceil(28933 * 0.10 + 1590 * 0.50 + 10000));
   assert.equal(estimateCostMicros('anthropic', 'claude-haiku-5-5', { inputTokens: 28933, outputTokens: 1590 }, 1), 13689);
@@ -816,4 +834,156 @@ test('tools/admin.mjs probe (12B): --runs <1-5> is sent as runs, with or without
   } finally {
     server.close();
   }
+});
+
+// --- Google AI Overviews (Phase 12D): the two provider adapters and engines/google.js ---
+// Fictional responses in the shapes a live SerpApi probe returned on 2026-12-01 (DataForSEO's from its documentation).
+
+const SERP_OVERVIEW = {
+  text_blocks: [
+    { type: 'paragraph', snippet: '[Highlight start] There is no single best bookkeeper in Anytown [Highlight end] —it depends on what you need.', reference_indexes: [0] },
+    { type: 'heading', snippet: 'Firms people mention' },
+    { type: 'list', list: [
+      { snippet: 'Sample Ledger Co.: monthly bookkeeping for small firms.', reference_indexes: [0] },
+      { title: 'Harbour Lane Accounts', snippet: 'payroll and year-end.', list: [{ snippet: 'Open on Saturdays.' }] },
+    ] },
+    { type: 'expandable', title: 'Prices', text_blocks: [{ type: 'paragraph', snippet: 'Most charge by the month.' }] },
+    { type: 'table', table: [['Firm', 'From'], ['Sample Ledger Co.', '$200']] },
+  ],
+  references: [
+    { index: 0, title: 'Best bookkeepers in Anytown', link: 'https://www.listings.example/anytown-bookkeepers', source: 'Listings', snippet: 'x' },
+    { index: 1, title: 'Sample Ledger Co.', link: 'https://sampleledger.example/', source: 'Sample Ledger' },
+    { index: 2, title: 'Not a link', link: 'javascript:alert(1)' },
+  ],
+};
+const SERP_TEXT = [
+  'There is no single best bookkeeper in Anytown —it depends on what you need.',
+  'Firms people mention',
+  '- Sample Ledger Co.: monthly bookkeeping for small firms.',
+  '- Harbour Lane Accounts: payroll and year-end.',
+  '  - Open on Saturdays.',
+  'Prices',
+  'Most charge by the month.',
+  'Firm | From',
+  'Sample Ledger Co. | $200',
+].join('\n');
+const GOOGLE_ENV = { GOOGLE_AI_PROVIDER: 'serpapi', SERPAPI_API_KEY: 'fake-serpapi-key', GOOGLE_MONTHLY_CALL_LIMIT: '240' };
+
+test('google (serpapi): an inline overview is one GET; the text in order, references as citations, free-plan cost 0', async () => {
+  const calls = [];
+  const fetchFn = async (url, init) => { calls.push([url, init]); return json({ search_metadata: { status: 'Success' }, ai_overview: SERP_OVERVIEW, organic_results: [] }); };
+  const out = await askGoogle(GOOGLE_ENV, PROMPT, fetchFn);
+  assert.equal(calls.length, 1);
+  const u = new URL(calls[0][0]);
+  assert.equal(u.origin + u.pathname, 'https://serpapi.com/search.json');
+  assert.deepEqual(Object.fromEntries(u.searchParams), { engine: 'google', q: PROMPT, gl: 'us', hl: 'en', google_domain: 'google.com', api_key: 'fake-serpapi-key' });
+  assert.equal(calls[0][1].method, 'GET');
+  assert.equal(out.answer, SERP_TEXT);
+  assert.deepEqual(out.citations, [
+    { url: 'https://www.listings.example/anytown-bookkeepers', domain: 'listings.example', title: 'Best bookkeepers in Anytown' },
+    { url: 'https://sampleledger.example/', domain: 'sampleledger.example', title: 'Sample Ledger Co.' },
+  ]);
+  assert.deepEqual(out.citedSources, out.citations);
+  assert.deepEqual(out.usage, { inputTokens: 0, outputTokens: 0, costMicros: 0 });
+  assert.equal(out.model, 'serpapi');
+  assert.equal(out.pricedAs, 'serpapi');
+  assert.equal(out.calls, 1);
+  assert.equal(out.searched, true);
+  assert.equal(out.searches, 0);
+  assert.equal(out.notShown, undefined);
+  assert.equal(estimateCostMicros('aioverview', out.pricedAs, out.usage, out.searches), 0);
+});
+
+test('google (serpapi): a page_token is followed with a second GET (2 calls); with no monthly limit each call is priced', async () => {
+  const urls = [];
+  const fetchFn = async url => {
+    urls.push(new URL(url));
+    return json(urls.length === 1 ? { ai_overview: { page_token: 'fake-token-1', serpapi_link: 'https://serpapi.com/search.json?engine=google_ai_overview' } } : { ai_overview: SERP_OVERVIEW });
+  };
+  const out = await askGoogle({ ...GOOGLE_ENV, GOOGLE_MONTHLY_CALL_LIMIT: '' }, PROMPT, fetchFn);
+  assert.equal(urls.length, 2);
+  assert.deepEqual(Object.fromEntries(urls[1].searchParams), { engine: 'google_ai_overview', page_token: 'fake-token-1', api_key: 'fake-serpapi-key' });
+  assert.equal(out.answer, SERP_TEXT);
+  assert.equal(out.calls, 2);
+  assert.equal(out.usage.costMicros, 2 * PRICES.aioverview.serpapi.request * 1e6);
+});
+
+test('google (serpapi): no overview is notShown with its calls; errors are aioverview_<code> without the key', async () => {
+  const one = body => async () => json(body);
+  for (const body of [{ organic_results: [{ title: 'x' }] }, { error: "Google hasn't returned any results for this query." }, { ai_overview: { error: 'nothing' } }]) {
+    const out = await askGoogle(GOOGLE_ENV, PROMPT, one(body));
+    assert.deepEqual(out, { notShown: true, usage: { inputTokens: 0, outputTokens: 0, costMicros: 0 }, model: 'serpapi', pricedAs: 'serpapi', calls: 1, searched: true }, JSON.stringify(body));
+  }
+  // A token whose follow-up comes back empty: Google offered an overview, so this is a failure, not "not shown".
+  let n = 0;
+  await assert.rejects(askGoogle(GOOGLE_ENV, PROMPT, async () => json(++n === 1 ? { ai_overview: { page_token: 't' } } : { ai_overview: { error: 'expired' } })),
+    e => e.message === 'aioverview_followup_empty' && e.retryable === false);
+  await assert.rejects(askGoogle(GOOGLE_ENV, PROMPT, one({ error: 'Invalid API key.' })), e => e.message === 'aioverview_provider_error' && e.retryable === false);
+  for (const [status, retryable] of [[401, false], [429, true], [503, true]]) {
+    await assert.rejects(askGoogle(GOOGLE_ENV, PROMPT, async () => json({ error: 'fake-serpapi-key is wrong' }, status)),
+      e => e.message === `aioverview_${status}` && e.retryable === retryable && !e.message.includes('fake-serpapi-key'));
+  }
+  await assert.rejects(askGoogle(GOOGLE_ENV, PROMPT, async () => { throw new Error('https://serpapi.com/search.json?api_key=fake-serpapi-key'); }),
+    e => e.message === 'aioverview_network' && e.retryable === true);
+  // Unconfigured: no call at all.
+  let called = 0;
+  const never = async () => { called += 1; return json({}); };
+  for (const patch of [{ GOOGLE_AI_PROVIDER: '' }, { GOOGLE_AI_PROVIDER: 'other' }, { SERPAPI_API_KEY: '' }]) assert.equal(await askGoogle({ ...GOOGLE_ENV, ...patch }, PROMPT, never), null);
+  assert.equal(called, 0);
+});
+
+const DFS_ENV = { GOOGLE_AI_PROVIDER: 'dataforseo', DATAFORSEO_LOGIN: 'fake-login', DATAFORSEO_PASSWORD: 'fake-password' };
+const dfs = (items, extra = {}) => ({
+  status_code: 20000, cost: 0.0042,
+  tasks: [{ status_code: 20000, status_message: 'Ok.', cost: 0.0042, result: [{ keyword: PROMPT, items }], ...extra }],
+});
+const DFS_ITEM = {
+  type: 'ai_overview',
+  items: [
+    { type: 'ai_overview_element', title: 'Bookkeepers in Anytown', text: 'Sample Ledger Co. and Harbour Lane Accounts are often named.',
+      references: [{ type: 'ai_overview_reference', source: 'Listings', domain: 'www.listings.example', url: 'https://www.listings.example/a', title: 'Anytown list' }] },
+    { type: 'ai_overview_table_element', table: { table_content: [['Firm', 'From'], ['Sample Ledger Co.', '$200']] } },
+  ],
+  references: [{ type: 'ai_overview_reference', domain: 'sampleledger.example', url: 'https://sampleledger.example/', title: 'Sample Ledger Co.' }],
+};
+
+test('google (dataforseo): one POST with Basic auth, US English; the overview item, its references and the reported cost', async () => {
+  const calls = [];
+  const fetchFn = async (url, init) => { calls.push([url, init]); return json(dfs([{ type: 'organic', title: 'x' }, DFS_ITEM])); };
+  const out = await askGoogle(DFS_ENV, PROMPT, fetchFn);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], 'https://api.dataforseo.com/v3/serp/google/organic/live/advanced');
+  assert.equal(calls[0][1].method, 'POST');
+  assert.equal(calls[0][1].headers.Authorization, `Basic ${btoa('fake-login:fake-password')}`);
+  assert.deepEqual(JSON.parse(calls[0][1].body), [{ keyword: PROMPT, location_code: 2840, language_code: 'en', device: 'desktop', load_async_ai_overview: true }]);
+  assert.equal(out.answer, 'Bookkeepers in Anytown\nSample Ledger Co. and Harbour Lane Accounts are often named.\nFirm | From\nSample Ledger Co. | $200');
+  assert.deepEqual(out.citations.map(c => c.url), ['https://sampleledger.example/', 'https://www.listings.example/a']);
+  assert.equal(out.usage.costMicros, 4200);
+  assert.equal(out.model, 'dataforseo');
+  assert.equal(out.calls, 1);
+  // No overview item: not shown, with the cost of the call.
+  const none = await askGoogle(DFS_ENV, PROMPT, async () => json(dfs([{ type: 'organic' }])));
+  assert.equal(none.notShown, true);
+  assert.equal(none.usage.costMicros, 4200);
+  // DataForSEO's own status codes: no balance and bad tasks are not retried, throttling and its server errors are.
+  for (const [code, retryable] of [[40200, false], [40501, false], [40202, true], [50000, true]]) {
+    await assert.rejects(askGoogle(DFS_ENV, PROMPT, async () => json(dfs([], { status_code: code }))), e => e.message === `aioverview_status_${code}` && e.retryable === retryable);
+  }
+  await assert.rejects(askGoogle(DFS_ENV, PROMPT, async () => json({ status_code: 40100, tasks: [] })), e => e.message === 'aioverview_status_40100' && e.retryable === false);
+  assert.equal(await askGoogle({ ...DFS_ENV, DATAFORSEO_PASSWORD: '' }, PROMPT, async () => json({})), null);
+});
+
+test('probe aioverview: one provider call, the overview with its citations, cost 0 on the free plan', async () => {
+  const fetchFn = async () => json({ ai_overview: SERP_OVERVIEW });
+  const res = await probe(ENV, { engine: 'aioverview', prompt: PROMPT, search: true }, fetchFn);
+  assert.equal(res.status, 200);
+  const out = await res.json();
+  assert.equal(out.engine, 'aioverview');
+  assert.equal(out.label, 'Google AI Overviews');
+  assert.equal(out.answer, SERP_TEXT);
+  assert.equal(out.costMicros, 0);
+  assert.equal(out.citations.length, 2);
+  const shown = await (await probe(ENV, { engine: 'aioverview', prompt: PROMPT, search: true }, async () => json({}))).json();
+  assert.equal(shown.ok, true);
+  assert.equal(shown.notShown, true);
 });

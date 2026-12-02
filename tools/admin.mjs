@@ -7,12 +7,17 @@
 //                      `npx wrangler dev` (staging sits behind Cloudflare Access, which this tool cannot pass)
 //
 //   node tools/admin.mjs setup <file.json>   # create or update an account from a setup file (see tools/seed.example.json)
+//                                            # "limits": { "extraEngines": ["aioverview"] } adds Google AI Overviews to the
+//                                            # account's plan (Phase 12D pilot); the limits given replace the stored ones
 //   node tools/admin.mjs show <email>        # print that account's current setup
 //   node tools/admin.mjs notes <file.json>   # replace one brand's team notes for one month (see tools/notes.example.json)
 //   node tools/admin.mjs show --account-id <id>     # the same, by account id (when an address has several accounts)
 //   node tools/admin.mjs show --customer-id <id>    # the same, by Stripe customer id
 //   node tools/admin.mjs probe <engine> "<prompt>"  # ask one engine once with web search, as every daily check does
 //                                                   # (anthropic, openai, perplexity, gemini); adds the citations; stores nothing
+//                                                   # aioverview: Google AI Overviews through GOOGLE_AI_PROVIDER (Phase 12D;
+//                                                   # always one search, 1 or 2 provider calls; "notShown": true when Google
+//                                                   # showed no overview)
 //   node tools/admin.mjs probe <engine> "<prompt>" --plain    # the same without web search: a diagnostic only (Phase 12A-2:
 //                                                             # the daily checks never ask without search)
 //   node tools/admin.mjs probe <engine> "<prompt>" --runs 3   # ask 1 to 5 times at once, as a daily check does with

@@ -7,10 +7,12 @@ export const CHECKOUT_URL_PREFIX = 'https://checkout.stripe.com/';
 export const SIGNATURE_TOLERANCE_S = 300;
 
 // The only tiers sold through Checkout. Enterprise is agreed by hand (Calendly), never here.
+// Phase 12F (owner O-Q1 and O-Q12): Starter $79, Growth $199, Pro $449 a month. `cents` is the amount
+// tools/stripe-setup.mjs creates and checks; keep it in step with PLAN_PRICE_USD (plans.js) and packages.html.
 export const TIERS = Object.freeze({
-  starter: Object.freeze({ name: 'Starter', cents: 6900, priceVar: 'STRIPE_PRICE_STARTER' }),
-  growth: Object.freeze({ name: 'Growth', cents: 14900, priceVar: 'STRIPE_PRICE_GROWTH' }),
-  pro: Object.freeze({ name: 'Pro', cents: 34900, priceVar: 'STRIPE_PRICE_PRO' }),
+  starter: Object.freeze({ name: 'Starter', cents: 7900, priceVar: 'STRIPE_PRICE_STARTER' }),
+  growth: Object.freeze({ name: 'Growth', cents: 19900, priceVar: 'STRIPE_PRICE_GROWTH' }),
+  pro: Object.freeze({ name: 'Pro', cents: 44900, priceVar: 'STRIPE_PRICE_PRO' }),
 });
 
 export const isTier = t => typeof t === 'string' && Object.hasOwn(TIERS, t);

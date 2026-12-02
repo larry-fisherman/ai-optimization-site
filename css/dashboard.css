@@ -348,12 +348,21 @@ html:has(.sheet[open]) { overflow: hidden; }
 .chart__swatch { display: inline-block; width: .8em; height: .8em; margin-right: .4em; border-radius: 2px; vertical-align: -.05em; }
 .chart__swatch--named { background: var(--blue); }
 .chart__swatch--not-named { background: var(--fg-soft); }
+/* Phase 12C: the first day with several answers per question, a dashed line with its label (and a key entry, a
+   short bar of the same colour, since the line itself is not a filled area) */
+.chart__marker { stroke: var(--fg); stroke-width: 2; stroke-dasharray: 6 4; }
+.chart__swatch--marker { width: .25em; height: 1em; background: var(--fg); }
+/* one answer of several in the answers sheet */
+.dash__run { display: grid; gap: var(--space-2xs); padding-top: var(--space-2xs); border-top: 1px solid var(--line); }
+.dash__run > * { min-width: 0; }
+.dash__run-title { font-size: var(--fs-small); font-weight: 600; }
 .dash__table-toggle > summary { min-height: 2.75rem; display: flex; align-items: center; cursor: pointer; color: var(--fg-soft); font-size: var(--fs-small); }
 .dash__table-toggle > summary:hover { color: var(--fg); }
 @media (forced-colors: active) {
   .chart__named, .chart__swatch--named { fill: Highlight; background: Highlight; forced-color-adjust: none; }
   .chart__not-named, .chart__swatch--not-named { fill: CanvasText; background: CanvasText; forced-color-adjust: none; }
-  .chart__axis, .chart__grid { stroke: CanvasText; }
+  .chart__axis, .chart__grid, .chart__marker { stroke: CanvasText; }
+  .chart__swatch--marker { background: CanvasText; forced-color-adjust: none; }
   .chart__label { fill: CanvasText; }
 }
 
@@ -1005,6 +1014,9 @@ html:has(.drawer[open]) { overflow: hidden; }
 :is([data-app="dashboard"], [data-app="owner"]) .chart__label { fill: var(--app-fg-muted); font-family: var(--font-sans); }
 :is([data-app="dashboard"], [data-app="owner"]) .chart__key { color: var(--app-fg-muted); font-size: var(--fs-mono-l); }
 :is([data-app="dashboard"], [data-app="owner"]) .chart__swatch { border-radius: 3px; }
+:is([data-app="dashboard"], [data-app="owner"]) .chart__marker { stroke: var(--app-fg); }
+:is([data-app="dashboard"], [data-app="owner"]) .chart__swatch--marker { background: var(--app-fg); border-radius: 1px; }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__run { border-top-color: var(--app-divider); }
 :is([data-app="dashboard"], [data-app="owner"]) .dash__table-toggle > summary { color: var(--app-accent-text); font-size: var(--fs-mono-l); font-weight: 600; }
 :is([data-app="dashboard"], [data-app="owner"]) .dash__table-toggle > summary:hover { color: var(--app-accent-text); text-decoration: underline; }
 :is([data-app="dashboard"], [data-app="owner"]) .dash__table-toggle[open] > summary { margin-bottom: var(--space-2xs); }
@@ -1379,3 +1391,32 @@ select.field__input { padding-right: 2rem; cursor: pointer; }
   [data-app="owner"] .owner__table thead th:first-child { background: var(--app-surface-muted); }
   [data-app="owner"] .owner__table tbody th { min-width: 10rem; max-width: 12rem; }
 }
+
+/* ---------- "Why them, not me?" (Phase 12E): sites cited in answers that named others, as text ---------- */
+.dash__why-heading { margin-top: var(--space-xs); color: var(--app-fg); font-size: var(--fs-small); font-weight: 600; }
+.dash__attribution { padding: var(--space-xs) var(--space-s); color: var(--app-fg); background: var(--app-surface-muted); border-left: 3px solid var(--app-border); border-radius: 6px; }
+:is([data-app="dashboard"], [data-app="owner"]) .dash__note.dash__attribution { color: var(--app-fg); }
+.dash__why .dash__empty:empty, .dash__why .dash__note:empty { display: none; }
+.dash__why-picker { max-width: 28rem; }
+.dash__sites { display: grid; border-top: 1px solid var(--app-border); }
+.dash__site { display: grid; gap: var(--space-3xs); padding-block: .65rem; border-bottom: 1px solid var(--app-divider); min-width: 0; }
+.dash__site-domain { color: var(--app-fg); font-size: var(--fs-small); font-weight: 600; overflow-wrap: anywhere; }
+.dash__site-count { color: var(--app-fg); font-size: var(--fs-mono-l); overflow-wrap: anywhere; }
+.dash__site .dash__list { font-size: var(--fs-mono-l); color: var(--app-fg-muted); }
+/* the "Why them, not me?" button beside each other name */
+.dash__names li:has(.dash__why-button) { flex-wrap: wrap; align-items: center; }
+.dash__names li:has(.dash__why-button) > span:first-child { flex: 1 1 12rem; }
+.dash__why-button {
+  min-height: 2.75rem; padding: .3rem .8rem; color: var(--app-accent-text); font: inherit; font-size: var(--fs-mono-l); font-weight: 600;
+  background: var(--app-surface); border: 1px solid var(--app-border); border-radius: var(--radius-pill); cursor: pointer;
+}
+.dash__why-button:hover { border-color: var(--app-fg-muted); background: var(--app-surface-muted); }
+.dash__why-button:focus-visible { outline: 2px solid var(--app-focus); outline-offset: 2px; }
+@media (forced-colors: active) { .dash__why-button { border-color: ButtonText; } }
+
+/* ---------- "Can AI crawlers read your site?" (Phase 12G): what the site's robots.txt asks, as text ---------- */
+.dash__crawlers .dash__note:empty { display: none; }
+.dash__crawlers-table th[scope="row"] { min-width: 9rem; }
+.dash__crawlers-table .dash__crawler-token { display: block; color: var(--app-fg); font-weight: 600; overflow-wrap: anywhere; }
+.dash__crawlers-table .dash__crawler-purpose { min-width: 14rem; max-width: 32rem; color: var(--app-fg); font-size: var(--fs-mono-l); }
+.dash__crawlers-table .dash__crawler-access { min-width: 9rem; }

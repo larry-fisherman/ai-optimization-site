@@ -11,11 +11,11 @@
 //   monthly.js listReports, previewReport and sendReport, pipeline.js buildDigest), so the rules are the same.
 // - D1 calls per request, the router's session lookup included: accounts 2, account 4, setup 5, view-as 2, notes
 //   2 (read) or 3 (save), reports 2, report 2, send 4, today 3, me 1, help 2, help resolve 2, brand domain 2, brand
-//   name 2. D1
+//   name 2, account engines 2. D1
 //   Free allows 50.
 // The tables are those of the daily checks; dates are UTC days (YYYY-MM-DD) and months (YYYY-MM).
 import { jsonResponse } from './http.js';
-import { limitsFor, PLAN_PRICE_USD } from './plans.js';
+import { limitsFor, enginesFor, PLAN_PRICE_USD, EXTRA_ENGINES_KEY } from './plans.js';
 import { ENGINES } from './engines/index.js';
 import { dayOf, isDay, buildDigest } from './pipeline.js';
 import { isMonth, monthOf, listReports, previewReport, sendReport } from './monthly.js';
@@ -141,7 +141,8 @@ const helpItem = h => ({
 
 // GET /api/owner/account?id=<accountId>: the account's setup exactly as the token API shows it (admin.js
 // loadSetup: account, limits, engines, prompts used, active brands with their prompts and competitors), plus
-// spendUsd, lastCheckAt and setupBy, the last RECENT_DAYS days' web search checks counted by engine and status
+// spendUsd, lastCheckAt and setupBy, the last RECENT_DAYS days' web search checks counted by engine and status (with
+// `answers`, the answers they asked, Phase 12C)
 // (Phase 12A-2: rows with mode 'search' only; `earlierPlain` counts the window's older rows without web search,
 // mode 'plain' or NULL, which no reader shows), its reports (newest month first, at most ACCOUNT_REPORTS_MAX, without their text), its last
 // ACCOUNT_HELP_MAX help requests (newest first: { id, topic, message, createdAt, resolvedAt, resolvedBy }) and every
@@ -158,7 +159,8 @@ export async function handleOwnerAccount(request, env, ctx, owner, deps = {}) {
     if (!account) return fail('account_not_found', 404);
     const setup = await loadSetup(env, account);
     const [checks, plain, reports, spend, last, help] = await db.batch([
-      db.prepare(`SELECT engine, mode, status, COUNT(*) AS n FROM checks
+      // Phase 12C: answers beside checks, SUM(COALESCE(runs, 1)) (a row from before 12B is one answer).
+      db.prepare(`SELECT engine, mode, status, COUNT(*) AS n, SUM(COALESCE(runs, 1)) AS answers FROM checks
         WHERE account_id = ? AND run_date >= ? AND run_date <= ? AND mode = 'search' GROUP BY engine, status ORDER BY engine, status`)
         .bind(id, from, to),
       db.prepare(`SELECT COUNT(*) AS n FROM checks WHERE account_id = ? AND run_date >= ? AND run_date <= ? AND COALESCE(mode, 'plain') <> 'search'`)
@@ -177,7 +179,7 @@ export async function handleOwnerAccount(request, env, ctx, owner, deps = {}) {
         setupBy: account.setup_by ?? null,
       },
       checks: {
-        from, to, rows: checks.results.map(r => ({ engine: r.engine, mode: r.mode, status: r.status, n: r.n })),
+        from, to, rows: checks.results.map(r => ({ engine: r.engine, mode: r.mode, status: r.status, n: r.n, answers: r.answers ?? r.n })),
         earlierPlain: (plain.results[0] && plain.results[0].n) || 0,
       },
       reports: reports.results.map(r => ({
@@ -499,6 +501,46 @@ export async function handleOwnerBrandName(request, env, ctx, owner, deps = {}) 
     return jsonResponse({ ok: true, brand: { id: row.id, accountId: row.account_id, name: row.name, domain: row.domain } }, 200);
   } catch (e) {
     console.error('owner_brand_name_failed', errorCode(e));
+    return refuse('server_error', 500);
+  }
+}
+
+// POST /api/owner/account/engines { accountId, extraEngines } (Phase 12D): the engines the account is asked on top of
+// its plan's ENGINES_* list, written to limits_json.extraEngines (plans.js enginesFor). While Google AI Overviews is in
+// pilot this is how an account gets it (["aioverview"]); [] removes the key. Only this key of limits_json is changed,
+// in one UPDATE (SQLite's json_set/json_remove; a limits_json that is not valid JSON, which limitsFor ignores anyway,
+// is started over), so the token API's other limits stay as they are. extraEngines must be an array of engine ids
+// without repeats (parseLimits' rule): otherwise 400 invalid_engines with the ids allowed. 404 account_not_found.
+// 200 { ok, accountId, extraEngines, engines } (engines: what the account is now asked, in order). The setup is not
+// touched (no setup_at stamp). Logs `owner_action account_engines account=<id>`. D1 calls: 2.
+export const ACCOUNT_ENGINES_FIELDS = Object.freeze(['accountId', 'extraEngines']);
+export async function handleOwnerAccountEngines(request, env, ctx, owner) {
+  const read = await postBody(request);
+  if (read.response) return read.response;
+  const { accountId, extraEngines } = read.body;
+  const target = [`account=${idOrDash(accountId)}`];
+  const refuse = (error, status, extra) => {
+    logAction(env, owner, 'account_engines', target, status);
+    return fail(error, status, extra);
+  };
+  if (Object.keys(read.body).some(k => !ACCOUNT_ENGINES_FIELDS.includes(k))) return refuse('invalid_field', 400, { allowed: ACCOUNT_ENGINES_FIELDS });
+  if (!Number.isInteger(accountId) || accountId < 1) return refuse('invalid_account_id', 400);
+  const ids = ENGINES.map(e => e.id);
+  if (!Array.isArray(extraEngines) || extraEngines.length > ids.length || !extraEngines.every(id => typeof id === 'string' && ids.includes(id))
+    || new Set(extraEngines).size !== extraEngines.length) {
+    return refuse('invalid_engines', 400, { allowed: ids });
+  }
+  const base = "CASE WHEN json_valid(limits_json) AND json_type(limits_json) = 'object' THEN limits_json ELSE '{}' END";
+  const path = `$.${EXTRA_ENGINES_KEY}`;
+  try {
+    const row = await env.DB.prepare(`UPDATE accounts SET limits_json = CASE WHEN ? = 0
+        THEN NULLIF(json_remove(${base}, '${path}'), '{}') ELSE json_set(${base}, '${path}', json(?)) END
+      WHERE id = ? RETURNING id, tier, limits_json`).bind(extraEngines.length, JSON.stringify(extraEngines), accountId).first();
+    if (!row) return refuse('account_not_found', 404);
+    logAction(env, owner, 'account_engines', target, 200);
+    return jsonResponse({ ok: true, accountId: row.id, extraEngines: [...extraEngines], engines: enginesFor(env, row) }, 200);
+  } catch (e) {
+    console.error('owner_account_engines_failed', errorCode(e));
     return refuse('server_error', 500);
   }
 }

@@ -72,6 +72,10 @@ const days = (from, to) => { const out = []; for (let t = Date.parse(from + 'T00
 // days with no checks.
 const SWITCH_DAYS = 21;
 const afterSwitch = (day, to) => Date.parse(day + 'T00:00:00Z') > Date.parse(to + 'T00:00:00Z') - SWITCH_DAYS * DAY;
+// Phase 12C: from MULTI_DAYS before the period's end each check asks three times (RUNS_PER_CHECK), so the overview has
+// a multiRunFrom and answer counts three times the checks; earlier days are one answer per check.
+const MULTI_DAYS = 8;
+const multiRun = (day, to) => Date.parse(day + 'T00:00:00Z') > Date.parse(to + 'T00:00:00Z') - MULTI_DAYS * DAY;
 
 function account(state) {
   const tier = state === 'starter' ? 'starter' : state === 'pro' ? 'pro' : state === 'limit' ? 'enterprise' : 'growth';
@@ -145,7 +149,9 @@ function overview(state, q, ctx = {}) {
   const brand = brands.find(b => b.id === brandId);
   const empty = state === 'empty' || !setup;
   const daily = [];
-  const totals = new Map(engineIds.map(e => [e, { engine: e, categoryChecks: 0, named: 0, brandChecks: 0, recognised: 0, cited: 0, failed: 0, skipped: 0 }]));
+  const totals = new Map(engineIds.map(e => [e, { engine: e, categoryChecks: 0, named: 0, brandChecks: 0, recognised: 0, cited: 0, failed: 0, skipped: 0,
+    categoryAnswers: 0, namedAnswers: 0, brandAnswers: 0, recognisedAnswers: 0, citedAnswers: 0, positionSum: 0, positionN: 0, answers: 0, positiveAnswers: 0 }]));
+  let multiRunFrom = null;
   if (!empty && brand) {
     const r = rng(brandId * 97);
     const cats = brand.prompts.filter(p => p.kind === 'category').length;
@@ -161,6 +167,16 @@ function overview(state, q, ctx = {}) {
         const recognised = r() < 0.8 ? brandChecks : 0;
         const row = { day, engine: e, categoryChecks, named, brandChecks, recognised,
           cited: Math.floor(r() * (categoryChecks + brandChecks + 1) * 0.5), failed, skipped };
+        // The answers: one per check, or three from multiRunFrom on (answers 2 and 3 name the brand about as often).
+        const k = multiRun(day, to) ? 3 : 1;
+        if (k > 1 && !multiRunFrom && categoryChecks + brandChecks > 0) multiRunFrom = day;
+        const namedAnswers = named + (k > 1 ? Math.min(2 * categoryChecks, Math.floor(r() * (2 * categoryChecks + 1))) : 0);
+        Object.assign(row, {
+          categoryAnswers: categoryChecks * k, namedAnswers, brandAnswers: brandChecks * k, recognisedAnswers: recognised * k,
+          citedAnswers: row.cited * k, positionSum: namedAnswers * (2 + i % 2), positionN: namedAnswers,
+        });
+        row.answers = row.categoryAnswers + row.brandAnswers;
+        row.positiveAnswers = row.namedAnswers + row.recognisedAnswers;
         daily.push(row);
         const t = totals.get(e);
         for (const k of Object.keys(t)) if (k !== 'engine') t[k] += row[k];
@@ -176,7 +192,7 @@ function overview(state, q, ctx = {}) {
     window: { from, to }, namesWindow: { from: new Date(Math.max(Date.parse(from), Date.parse(to) - 30 * DAY)).toISOString().slice(0, 10), to, clipped: Date.parse(to) - Date.parse(from) > 30 * DAY },
     brand: brand ? brand.id : null, engines: engineIds.map(e => ENGINES[e]),
     limits: { promptsUsed: setup ? brands.reduce((n, b) => n + b.prompts.length, 0) : 0, promptsAllowed, brandsUsed: setup ? brands.length : 0, brandsAllowed },
-    brands: setup ? brands : [], daily, totals: [...totals.values()], otherNames,
+    brands: setup ? brands : [], daily, totals: [...totals.values()], multiRunFrom, otherNames,
     notes: empty || brandId !== 1 ? null : {
       month: '2026-10',
       readability: ['The services page lists bookkeeping and payroll in an image only, so assistants cannot read them.', 'The opening hours on the contact page differ from the business listing.'],
@@ -199,8 +215,19 @@ function prompts(state, q) {
       named: p.kind === 'category' ? i !== 1 : null, recognised: p.kind === 'brand' ? i !== 2 : null,
       answer: i === 3 ? null : 'For a small café in Anytown, three bookkeepers are often suggested:\n\n1. Northside Books, who work with many hospitality clients.\n2. Sample Ledger Co., a local firm offering bookkeeping and payroll.\n3. Anytown Accounts, for VAT returns.\n\nCheck each firm’s reviews and ask about fixed monthly fees.',
       citations: i !== 3 ? [{ url: '', domain: 'sampleledger.example', title: 'Bookkeeping for cafés' }, { url: '', domain: 'directory.example', title: 'Accountants in Anytown' }] : [],
+      // Phase 12F: Claude's answer has its cited sources recorded; the others were stored before (null: the sheet shows
+      // the sources returned with them, labelled so).
+      citedSources: i === 0 ? [{ url: '', domain: 'sampleledger.example', title: 'Bookkeeping for cafés' }] : null,
       otherNames: i === 3 ? [] : [{ name: 'Northside Books', tracked: true }, { name: 'Anytown Accounts', tracked: false }],
-    })) }];
+    })).map(a => ({ ...a, runs: a.status === 'failed'
+      ? [{ run: 1, status: 'failed', error: 'gemini_500', answer: null, named: null, recognised: null, position: null, citations: [], otherNames: [] }]
+      : [
+        { run: 1, status: 'ok', error: null, answer: a.answer, named: a.named, recognised: a.recognised, position: a.named ? 2 : null, citations: a.citations, citedSources: a.citedSources, otherNames: a.otherNames },
+        { run: 2, status: 'ok', error: null, answer: 'Two firms stand out in Anytown: Sample Ledger Co. and Tally & Co. Both offer fixed monthly fees for small cafés.', named: a.named === null ? null : true,
+          recognised: a.recognised === null ? null : true, position: a.named === null ? null : 1, citations: [{ url: '', domain: 'reviews.example', title: 'Anytown bookkeepers reviewed' }], citedSources: [{ url: '', domain: 'reviews.example', title: 'Anytown bookkeepers reviewed' }], otherNames: [{ name: 'Tally & Co', tracked: true }] },
+        { run: 3, status: 'ok', error: null, answer: 'Anytown Accounts and BrightBooks both work with hospitality businesses.', named: a.named === null ? null : false,
+          recognised: a.recognised === null ? null : false, position: null, citations: [], citedSources: [], otherNames: [{ name: 'Anytown Accounts', tracked: false }, { name: 'BrightBooks', tracked: false }] },
+      ] })) }];
   }
   const brandId = q.get('brand') ? Number(q.get('brand')) : 1;
   const brand = BRANDS.find(b => b.id === brandId);
@@ -216,10 +243,83 @@ function prompts(state, q) {
     const failed = e === 'gemini' && p.id === 13 ? checked : 0;
     const ok = checked - failed;
     const positive = Math.floor(r() * (ok + 1));
+    // Phase 12C: three answers a day on the latest MULTI_DAYS days, one before.
+    const multi = Math.min(ok, MULTI_DAYS);
+    const answers = ok + 2 * multi;
+    const positiveAnswers = Math.min(answers, positive + Math.floor(r() * (2 * multi + 1)));
+    const latestPositive = ok ? Math.floor(r() * 4) : 0;
     rows.push({ promptId: p.id, engine: e, checked: ok, positive, cited: Math.floor(r() * (ok + 1) * 0.6), failed, skipped: 0,
-      latest: ok ? { day: latestDay, positive: r() < 0.6 } : null });
+      latest: ok ? { day: latestDay, positive: latestPositive > 0, answers: 3, positiveAnswers: latestPositive, positionAvg: p.kind === 'category' && latestPositive ? 1 + (latestPositive % 3) : null } : null,
+      answers, positiveAnswers, positionAvg: p.kind === 'category' && positiveAnswers ? Math.round((1.5 + r() * 2) * 10) / 10 : null });
   }
   return [200, { window: w, brand: brandId, engines: engineIds.map(e => ENGINES[e]), prompts: list, rows }];
+}
+
+// GET /api/dashboard/sources (Phase 12E), as worker/lib/sources.js answers it: the sites cited in answers that named
+// others. Some answers in the window were stored before cited sources were recorded (excluded), so the cited-from line
+// shows. `name` answers that name alone.
+function sources(state, q) {
+  const from = q.get('from'); const to = q.get('to');
+  const w = { from: new Date(Math.max(Date.parse(from), Date.parse(to) - 30 * DAY)).toISOString().slice(0, 10), to, clipped: Date.parse(to) - Date.parse(from) > 30 * DAY };
+  const brandId = q.get('brand') ? Number(q.get('brand')) : 1;
+  const ex = (domain, path, title) => ({ title, url: `https://${domain}/${path}` });
+  const site = (domain, answersCiting, alsoNamedYou, examples) => ({ domain, answersCiting, alsoNamedYou, examples });
+  const names = state === 'empty' ? [] : [
+    { name: 'Northside Books', tracked: true, answers: 14, alsoNamedYou: 2, domains: [
+      site('listings.example', 6, 2, [ex('www.listings.example', 'anytown/bookkeepers', 'Bookkeepers in Anytown'), ex('m.listings.example', 'northside-books', 'Northside Books - reviews')]),
+      site('bestof.example', 4, 0, [ex('bestof.example', 'top-10-bookkeepers-anytown', 'The 10 best bookkeepers in Anytown (2026)')]),
+      site('trade-association.example', 2, 1, [ex('trade-association.example', 'members/northside', 'Member directory: Northside Books')]),
+    ] },
+    { name: 'Anytown Accounts', tracked: false, answers: 9, alsoNamedYou: 0, domains: [site('bestof.example', 5, 0, [ex('bestof.example', 'top-10-bookkeepers-anytown', 'The 10 best bookkeepers in Anytown (2026)')])] },
+    { name: 'Tally & Co', tracked: true, answers: 6, alsoNamedYou: 1, domains: [] },
+  ];
+  const gaps = state === 'empty' ? [] : [
+    site('bestof.example', 9, 0, [ex('bestof.example', 'top-10-bookkeepers-anytown', 'The 10 best bookkeepers in Anytown (2026)')]),
+    site('listings.example', 5, 0, [ex('www.listings.example', 'anytown/bookkeepers', 'Bookkeepers in Anytown')]),
+    site('local-news.example', 2, 0, [ex('local-news.example', '2026/10/small-business-awards', 'Small business awards: the shortlist')]),
+  ].map(({ alsoNamedYou, ...g }) => g);
+  const name = q.get('name');
+  const chosen = name === null ? names : [names.find(n => n.name === name) || { name, tracked: false, answers: 3, alsoNamedYou: 0, domains: [site('listings.example', 1, 0, [])] }];
+  return [200, { brand: brandId, window: w, engines: PLAN[account(state).tier].map(e => ENGINES[e]),
+    answers: state === 'empty' ? 0 : 42, excluded: state === 'empty' ? 0 : 18, citedFrom: state === 'empty' ? null : new Date(Date.parse(to) - 6 * DAY).toISOString().slice(0, 10),
+    ownSite: { domain: 'sampleledger.example', answersCiting: state === 'empty' ? 0 : 7 }, gapAnswers: state === 'empty' ? 0 : 17, gaps, names: chosen }];
+}
+
+// GET /api/dashboard/crawlers (Phase 12G), as worker/lib/crawlers.js answers it: the brand's latest weekly robots.txt
+// result. Growth: a file that blocks GPTBot, ClaudeBot and CCBot, opts out of Google-Extended and keeps every crawler
+// out of /cart (as a Cloudflare managed AI-block section above the site's own rules would). Starter: not checked yet.
+// Pro: the file could not be read. Read-only (and empty, whose Sources section shows only its empty line): no robots.txt.
+const CRAWLER_LIST = [
+  ['GPTBot', 'OpenAI', 'Collects pages that may be used to train OpenAI’s models.'],
+  ['OAI-SearchBot', 'OpenAI', 'Finds pages to show and link in ChatGPT’s search answers.'],
+  ['ChatGPT-User', 'OpenAI', 'Fetches a page when a person using ChatGPT asks for it.'],
+  ['ClaudeBot', 'Anthropic', 'Collects pages that may be used to train Anthropic’s Claude models.'],
+  ['Claude-SearchBot', 'Anthropic', 'Finds pages to improve Claude’s search answers.'],
+  ['Claude-User', 'Anthropic', 'Fetches a page when a person using Claude asks for it.'],
+  ['PerplexityBot', 'Perplexity', 'Finds pages to show and link in Perplexity’s answers.'],
+  ['Perplexity-User', 'Perplexity', 'Fetches a page when a person using Perplexity asks for it.'],
+  ['Google-Extended', 'Google', 'Not a crawler: a robots.txt setting only, so it never appears in your server logs. It tells Google whether pages Googlebot has read may be used for its Gemini models.', true],
+  ['Googlebot', 'Google', 'Google Search’s crawler. Google’s AI features in Search, such as AI Overviews, use the pages Googlebot reads.'],
+  ['Bingbot', 'Microsoft', 'Bing’s search crawler. Microsoft Copilot draws on Bing’s results.'],
+  ['Applebot-Extended', 'Apple', 'Not a crawler: a robots.txt setting only, so it never appears in your server logs. It tells Apple whether pages Applebot has read may be used to train its AI models.', true],
+  ['CCBot', 'Common Crawl', 'Builds Common Crawl’s open archive of the web, which many AI models are trained on.'],
+];
+function crawlers(state, q) {
+  const brandId = q.get('brand') ? Number(q.get('brand')) : 1;
+  const base = { brand: brandId, domain: 'sampleledger.example', robotsUrl: 'https://sampleledger.example/robots.txt' };
+  if (state === 'starter') return [200, { ...base, latest: null }];
+  const checkedAt = new Date(Date.now() - 2 * DAY).toISOString();
+  const blocked = ['GPTBot', 'ClaudeBot', 'CCBot', 'Google-Extended'];
+  const bots = CRAWLER_LIST.map(([token, company, purpose, setting]) => {
+    let access = 'partial';
+    let from = 'any';
+    if (state === 'empty' || state === 'readonly') { access = 'allowed'; from = 'none'; } else if (blocked.includes(token)) { access = 'blocked'; from = 'own'; }
+    if (state === 'pro') { access = null; from = null; }
+    return { token, company, purpose, setting: setting === true, access, from };
+  });
+  if (state === 'pro') return [200, { ...base, latest: { checkedAt, status: 'error', bots, error: 'http_503' } }];
+  if (state === 'empty' || state === 'readonly') return [200, { ...base, latest: { checkedAt, status: 'no_robots', bots, reason: 'http_4xx' } }];
+  return [200, { ...base, latest: { checkedAt, status: 'ok', bots } }];
 }
 
 function reports(state, q) {
@@ -253,6 +353,8 @@ export function apiAnswer(state, pathname, q, ctx = {}, method = 'GET', body = n
   if (pathname === '/api/dashboard/overview') return state === 'error' ? [500, { error: 'server_error' }] : overview(state, q, ctx);
   if (pathname === '/api/dashboard/prompts') return prompts(state, q);
   if (pathname === '/api/dashboard/reports') return reports(state, q);
+  if (pathname === '/api/dashboard/sources') return sources(state, q);
+  if (pathname === '/api/dashboard/crawlers') return crawlers(state, q);
   return [404, { error: 'not_found' }];
 }
 

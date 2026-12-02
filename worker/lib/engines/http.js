@@ -47,6 +47,29 @@ export async function postJson(engine, url, headers, body, fetchFn = fetch, time
   }
 }
 
+// GETs `url` and returns the parsed JSON, with postJson's timeout and errors (Phase 12D: the SerpApi adapter). The URL
+// may carry a key in its query string: like postJson, no error ever carries the URL or the original error.
+export async function getJson(engine, url, headers = {}, fetchFn = fetch, timeoutMs = ENGINE_TIMEOUT_MS) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetchFn(url, { method: 'GET', signal: ctrl.signal, headers: { accept: 'application/json', ...headers } });
+    if (!res.ok) throw engineError(engine, res.status, res.status === 429 || res.status >= 500);
+    let data;
+    try { data = await res.json(); } catch (e) {
+      if (ctrl.signal.aborted) throw e;
+      throw engineError(engine, 'bad_response');
+    }
+    if (!data || typeof data !== 'object') throw engineError(engine, 'bad_response');
+    return data;
+  } catch (e) {
+    if (isEngineError(e, engine)) throw e;
+    throw engineError(engine, ctrl.signal.aborted ? 'timeout' : 'network', true);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // The stored answer: trimmed and cut to 4,000 characters. Throws <engine>_empty when there is no text.
 export function finishAnswer(engine, text) {
   const answer = String(text ?? '').trim().slice(0, MAX_ANSWER);

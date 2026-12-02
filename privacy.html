@@ -51,7 +51,7 @@
     },
     {
       "@type": "WebPage",
-      "dateModified": "2026-11-23",
+      "dateModified": "2026-12-01",
       "@id": "https://legibletechnologies.com/privacy#webpage",
       "url": "https://legibletechnologies.com/privacy",
       "name": "Privacy notice — Legible",
@@ -122,11 +122,11 @@
           <p>This site and the Legible service are run by Legible Technologies (“Legible”, “we”), a business based in Minnesota, United States. It is not yet registered as a company; when it is, we will update this notice. Our postal address is 7920 Minnetonka Blvd, St. Louis Park, MN 55426, United States. We decide why and how the personal data described in this notice is used, and we are responsible for it.</p>
           <p>Privacy questions and requests: <a href="mailto:contact@legibletechnologies.com">contact@legibletechnologies.com</a>, or write to us at 7920 Minnetonka Blvd, St. Louis Park, MN 55426, United States.</p>
           <p>We offer our service to businesses in the United States, and this notice is written for them and for visitors in the United States. If you contact us from outside the United States, we handle your data under the law that applies to you.</p>
-          <p>Effective date: 23 November 2026</p>
+          <p>Effective date: 1 December 2026</p>
 
           <h2 class="page__h2">In short</h2>
           <ul class="report__list">
-            <li>We collect only what you send us, what we need to run your account and its daily checks, and standard server logs.</li>
+            <li>We collect only what you send us, what we need to run your account and its checks, and standard server logs.</li>
             <li>We use no analytics, no advertising and no tracking cookies. We set two cookies that are needed to sign in, only for people who sign in.</li>
             <li>We do not sell or share your personal information.</li>
             <li>Companies that provide parts of our service process data for us, mostly in the United States. They are listed below.</li>
@@ -135,14 +135,15 @@
 
           <h2 class="page__h2">What we collect</h2>
           <p><strong>If you use the contact form</strong>, we collect your website address, your email address and your message. We use them only to reply to you. The form is processed by Formspree, who receive the fields you submit plus technical data such as your IP address and browser details, and pass your message on to us.</p>
-          <p><strong>If you request the free automated preview</strong>, we store your email address, the website address you entered, the time of the request, its status, the preview we generated and a short record of its findings (the business name and category detected, and whether Claude recognised or recommended the business). We use them to send you the preview, to enforce a limit of two preview requests per email address, to keep the service within its budget, and to reply if you contact us about it. We are also notified of each request. To create the preview we fetch your website’s homepage and send its text to Anthropic to work out your business name, category and location; we then send your business name, category, location (if any) and website address to Anthropic, which generates the answers shown in the preview, and we send the homepage text again for a short note on it. The preview is generated automatically from one AI assistant’s training knowledge. It is not a measurement, it can contain mistakes, and no person reviews it before it is sent.</p>
+          <p><strong>If you request the free automated preview</strong>, we store your email address, the website address you entered, the time of the request, its status, the preview we generated and a short record of its findings (the business name and category detected, and whether Claude recognised or recommended the business). We use them to send you the preview, to enforce a limit of two preview requests per email address, to keep the service within its budget, and to reply if you contact us about it. We are also notified of each request. To create the preview we fetch your website’s homepage and send its text to Anthropic to work out your business name, category and location; we then send your business name, category, location (if any) and website address to Anthropic, which searches the web and generates the answers shown in the preview, with the sources it found, and we send the homepage text again for a short note on it. The preview is generated automatically by one AI assistant with live web search. It is not a measurement, it can contain mistakes, and no person reviews it before it is sent.</p>
           <p><strong>If you email us</strong>, we receive your email address, your message and anything else your email includes. We use it to reply to you and may contact you about your enquiry. If we ever send you a commercial email, it will include a way to opt out.</p>
           <p id="accounts"><strong>If you subscribe to a paid plan</strong>, Stripe collects your payment details, billing address and, if you give it, your tax ID (see Who receives your data). We create a customer account for the email address you used at checkout, and keep for it:</p>
           <ul class="report__list">
             <li>your email address, plan, subscription status and Stripe customer reference;</li>
             <li>your setup: each brand’s name, website, what the business does, where its customers are and the other names people use; your questions; your competitors’ names; and when the setup was last changed, and whether by you or by Legible;</li>
-            <li>a record of each daily check: the question, the AI assistant, the date, whether it was asked with live web search, the answer the assistant gave (cut to 4,000 characters), whether your business was named or recognised in it, and the other names it gave;</li>
-            <li>for each check asked with live web search (on Mondays and Fridays, and more often on Pro and Enterprise), the sources the answer listed: the address, website and title of each page, up to 20, and whether one of them was on your website;</li>
+            <li>a record of each check: the question, the AI assistant, the date, each answer the assistant gave (cut to 4,000 characters), whether your business was named or recognised in it, where it was named among the businesses in the answer, and the other names it gave;</li>
+            <li>for every check (each one uses live web search), the sources returned with each answer and the sources it cited: the address, website and title of each page, up to 20 of each, and whether one of them was on your website;</li>
+            <li>what your website’s robots.txt file asks of each AI crawler: we fetch your site’s robots.txt once a week, and nothing else from your site, and keep the latest 12 results for each brand;</li>
             <li>daily counts of those results, the Legible team’s findings and recommendations for your account, and your monthly reports;</li>
             <li>your help requests: the topic, your message, when you sent it and when we dealt with it;</li>
             <li>the sign-in data described under Sign-in links and sessions.</li>
@@ -152,7 +153,7 @@
 
           <h2 class="page__h2">Why we use it</h2>
           <ul class="report__list">
-            <li>To run your account: your setup, the daily checks, suggested questions, the dashboard and the monthly reports.</li>
+            <li>To run your account: your setup, the checks, suggested questions, the dashboard and the monthly reports.</li>
             <li>To answer your help requests and emails about your account.</li>
             <li>To take payment and keep billing records, through Stripe.</li>
             <li>To keep sign-in secure, limit sign-in, preview and edit requests, and run the human check on our forms.</li>
@@ -170,10 +171,11 @@
                 <tr><th scope="col">Company</th><th scope="col">What for</th><th scope="col">What it receives</th><th scope="col">Where</th></tr>
               </thead>
               <tbody>
-                <tr><th scope="row">Anthropic (Claude)</th><td>Daily checks on Claude; suggested questions during setup; picking business names out of answers; the free preview</td><td>The text of your questions; for suggestions, your business name, website, what it does and where its customers are; the answers to questions about your field; for the preview, your homepage text, business name, category, location and website</td><td>United States</td></tr>
-                <tr><th scope="row">OpenAI (ChatGPT)</th><td>Daily checks on ChatGPT</td><td>The text of your questions</td><td>United States</td></tr>
-                <tr><th scope="row">Google (Gemini)</th><td>Daily checks on Gemini</td><td>The text of your questions</td><td>United States</td></tr>
-                <tr><th scope="row">Perplexity</th><td>Daily checks on Perplexity (Growth, Pro and Enterprise)</td><td>The text of your questions</td><td>United States</td></tr>
+                <tr><th scope="row">Anthropic (Claude)</th><td>Checks on Claude; suggested questions during setup; picking business names out of answers; the free preview, for which Claude also searches the web</td><td>The text of your questions; for suggestions, your business name, website, what it does and where its customers are; the answers to questions about your field; for the preview, your homepage text, business name, category, location and website</td><td>United States</td></tr>
+                <tr><th scope="row">OpenAI (ChatGPT)</th><td>Checks on ChatGPT</td><td>The text of your questions</td><td>United States</td></tr>
+                <tr><th scope="row">Google (Gemini)</th><td>Checks on Gemini</td><td>The text of your questions</td><td>United States</td></tr>
+                <tr><th scope="row">Perplexity</th><td>Checks on Perplexity (Growth, Pro and Enterprise)</td><td>The text of your questions</td><td>United States</td></tr>
+                <tr><th scope="row">SerpApi</th><td>Google AI Overviews checks (pilot accounts only)</td><td>The text of your questions</td><td>United States</td></tr>
                 <tr><th scope="row">Cloudflare</th><td>Hosting this site and the service, our database (D1), the check queue, the Turnstile human check, and server logs</td><td>Everything stored for the service; your IP address and request details</td><td>United States, and Cloudflare’s global network</td></tr>
                 <tr><th scope="row">Resend</th><td>Sending email: sign-in links, welcome emails, monthly reports and previews, and our notices to the Legible team about new customers, setups and help requests</td><td>Your email address and the email’s content, including, for our notices, your business names and help messages</td><td>United States</td></tr>
                 <tr><th scope="row">Stripe</th><td>Payments, tax, invoices and the customer portal</td><td>Your payment details, billing address, tax ID and email address</td><td>United States and other countries (see Stripe’s privacy policy)</td></tr>
@@ -181,7 +183,7 @@
               </tbody>
             </table>
           </div>
-          <p>Your questions usually name your business and its field, so treat them as information these companies receive. On the days a check uses live web search, the assistant searches the web for its answer itself; we send it nothing more than the question. Each company handles the data under its own terms and privacy policy, which set how long it keeps it: Anthropic (<a href="https://www.anthropic.com/legal/privacy" rel="noopener">https://www.anthropic.com/legal/privacy</a>), OpenAI (<a href="https://openai.com/policies/privacy-policy/" rel="noopener">https://openai.com/policies/privacy-policy/</a>), Google (<a href="https://policies.google.com/privacy" rel="noopener">https://policies.google.com/privacy</a>), Perplexity (<a href="https://www.perplexity.ai/hub/legal/privacy-policy" rel="noopener">https://www.perplexity.ai/hub/legal/privacy-policy</a>), Cloudflare (<a href="https://www.cloudflare.com/privacypolicy/" rel="noopener">https://www.cloudflare.com/privacypolicy/</a>), Resend (<a href="https://resend.com/legal/privacy-policy" rel="noopener">https://resend.com/legal/privacy-policy</a>), Stripe (<a href="https://stripe.com/privacy" rel="noopener">https://stripe.com/privacy</a>) and Formspree (<a href="https://formspree.io/legal/privacy-policy" rel="noopener">https://formspree.io/legal/privacy-policy</a>).</p>
+          <p>Your questions usually name your business and its field, so treat them as information these companies receive. On every check, the assistant searches the web for its answer itself; we send it nothing more than the question. For Google AI Overviews, SerpApi searches the question on Google for us. Each company handles the data under its own terms and privacy policy, which set how long it keeps it: Anthropic (<a href="https://www.anthropic.com/legal/privacy" rel="noopener">https://www.anthropic.com/legal/privacy</a>), OpenAI (<a href="https://openai.com/policies/privacy-policy/" rel="noopener">https://openai.com/policies/privacy-policy/</a>), Google (<a href="https://policies.google.com/privacy" rel="noopener">https://policies.google.com/privacy</a>), Perplexity (<a href="https://www.perplexity.ai/hub/legal/privacy-policy" rel="noopener">https://www.perplexity.ai/hub/legal/privacy-policy</a>), SerpApi (<a href="https://serpapi.com/legal#privacy-policy" rel="noopener">https://serpapi.com/legal#privacy-policy</a>), Cloudflare (<a href="https://www.cloudflare.com/privacypolicy/" rel="noopener">https://www.cloudflare.com/privacypolicy/</a>), Resend (<a href="https://resend.com/legal/privacy-policy" rel="noopener">https://resend.com/legal/privacy-policy</a>), Stripe (<a href="https://stripe.com/privacy" rel="noopener">https://stripe.com/privacy</a>) and Formspree (<a href="https://formspree.io/legal/privacy-policy" rel="noopener">https://formspree.io/legal/privacy-policy</a>).</p>
           <p>The “Book a consultation” links go to Calendly (<a href="https://calendly.com/lucas-legibletechnologies" rel="noopener">https://calendly.com/lucas-legibletechnologies</a>), a separate service with its own privacy policy. Nothing from Calendly is loaded on this site; we only link to it.</p>
           <p>Billing, cancellation and refunds are described in our <a href="/terms">terms and refunds</a>.</p>
 
@@ -198,6 +200,7 @@
               <tbody>
                 <tr><th scope="row">Each stored answer, with the names and sources it gave</th><td>90 days, then deleted automatically</td></tr>
                 <tr><th scope="row">Daily counts and monthly reports</th><td>24 months, then deleted automatically</td></tr>
+                <tr><th scope="row">What each brand’s robots.txt asked of AI crawlers</th><td>the latest 12 weekly results; older ones deleted automatically</td></tr>
                 <tr><th scope="row">Your account and everything kept for it: setup, answers, counts, findings, reports and help requests</th><td>deleted 30 days after your subscription stops being active (cancelled, unpaid or paused); the nightly deletion can take a few more days for a large account</td></tr>
                 <tr><th scope="row">A minimal record of your subscription (email address, plan and status)</th><td>while you subscribe, and 90 days after it ends</td></tr>
                 <tr><th scope="row">Help requests</th><td>90 days after we deal with them, or with your account if that is sooner</td></tr>
@@ -237,7 +240,7 @@
           <p>We do not sell or share personal information, and we do not use it for targeted advertising or profiling. If a US state privacy law (such as California’s) applies to us and to you, you may have the right to know what personal information we collect and hold about you and to get a copy, to correct it and to delete it, and to appeal if we refuse a request. We will not treat you differently for using these rights. Email us to make a request; we reply within 45 days. Someone you authorise in writing may make a request for you.</p>
 
           <h2 class="page__h2">Automated processing</h2>
-          <p>The daily checks and the free preview are automated: software asks AI assistants questions about businesses and applies simple text checks to the answers. They produce observations about businesses, not decisions about people. We make no decisions with legal or similarly significant effects on you by automated means.</p>
+          <p>The checks and the free preview are automated: software asks AI assistants questions about businesses and applies simple text checks to the answers. They produce observations about businesses, not decisions about people. We make no decisions with legal or similarly significant effects on you by automated means.</p>
 
           <h2 class="page__h2">Security</h2>
           <p>Every connection to this site is encrypted. Sign-in links and sessions are stored only as keyed hashes, the addresses used for request limits only as hashes, and only Legible staff can sign in to the owner area. No system is perfectly secure; if a breach affects your personal data, we will tell you, and the authorities, where the law requires.</p>

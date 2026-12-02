@@ -336,7 +336,7 @@ const OWNER_ROUTES = Object.keys(routes).filter(p => routes[p].owner);
 
 test('every owner endpoint: owner session required (401), Origin on every write (403), no-store, no CORS', async () => {
   assert.deepEqual(OWNER_ROUTES.sort(), [
-    '/api/owner/account', '/api/owner/account/setup', '/api/owner/accounts', '/api/owner/brand/domain', '/api/owner/brand/name', '/api/owner/help', '/api/owner/help/resolve',
+    '/api/owner/account', '/api/owner/account/engines', '/api/owner/account/setup', '/api/owner/accounts', '/api/owner/brand/domain', '/api/owner/brand/name', '/api/owner/help', '/api/owner/help/resolve',
     '/api/owner/me', '/api/owner/notes', '/api/owner/report', '/api/owner/report/send', '/api/owner/reports', '/api/owner/today', '/api/owner/view-as',
   ]);
   for (const path of OWNER_ROUTES) assert.ok(!routes[path].auth && !routes[path].skipOrigin, path);
@@ -391,7 +391,7 @@ test('accounts: every account with plan, status, setup, brands, prompts used and
   assert.deepEqual(first, {
     id: 1, email: 'customer@brand.test', customerId: null, tier: 'starter', status: 'active', setup: true, setupAt: new Date(NOW).toISOString(),
     setupBy: 'token', brands: 1, promptsUsed: 2, promptsAllowed: 15, lastCheckAt: `${today}T06:00:00.000Z`,
-    spendUsd: 0.25, projectedUsd: projectedUsd(250004, NOW), planPriceUsd: 69,
+    spendUsd: 0.25, projectedUsd: projectedUsd(250004, NOW), planPriceUsd: 79,
     latestReport: { month: LAST_MONTH, status: 'draft' }, helpOpen: 0,
   });
   // Projected to the whole month: the spend so far over the UTC days elapsed, times the days in the month; none
@@ -402,7 +402,7 @@ test('accounts: every account with plan, status, setup, brands, prompts used and
   assert.equal(first.spendUsd, 0.25, 'dollars, this month only (last month’s checks are not counted)');
   assert.deepEqual(second, {
     id: 2, email: 'second@brand.test', customerId: null, tier: 'pro', status: 'canceled', setup: false, setupAt: null,
-    setupBy: 'token', brands: 0, promptsUsed: 0, promptsAllowed: 45, lastCheckAt: null, spendUsd: 0, projectedUsd: projectedUsd(0, NOW), planPriceUsd: 349,
+    setupBy: 'token', brands: 0, promptsUsed: 0, promptsAllowed: 45, lastCheckAt: null, spendUsd: 0, projectedUsd: projectedUsd(0, NOW), planPriceUsd: 449,
     latestReport: null, helpOpen: 0,
   });
 });
@@ -418,7 +418,7 @@ test('projected spend (Phase 12A): month-to-date over the UTC days elapsed, time
   assert.equal(projectedUsd(0, Date.UTC(2026, 10, 23)), 0);
   // 31 days in December: $1 by the 3rd is $10.3333.
   assert.equal(projectedUsd(1000000, Date.UTC(2026, 11, 3)), 10.3333);
-  assert.deepEqual(PLAN_PRICE_USD, { starter: 69, growth: 149, pro: 349, enterprise: null });
+  assert.deepEqual(PLAN_PRICE_USD, { starter: 79, growth: 199, pro: 449, enterprise: null });
 });
 
 test('account: setup, spend, last check, the last 7 days of web search checks by engine and status, the earlier plain ones counted apart, and reports; 404 and 400; 4 D1 calls', async () => {
@@ -445,11 +445,18 @@ test('account: setup, spend, last check, the last 7 days of web search checks by
   assert.equal(typeof out.account.spendUsd, 'number');
   assert.deepEqual(out.brands.map(b => [b.name, b.domain, b.aliases, b.prompts.map(p => p.kind), b.competitors.map(c => c.name)]),
     [['Sample Ledger Co.', 'sampleledger.example', ['Sample Ledger'], ['category', 'brand'], ['Example Books & Tax']]]);
+  // Phase 12C: `answers` beside each count; these rows are from before 12B (runs NULL), one answer each.
   assert.deepEqual(out.checks, { from: sixAgo, to: today, rows: [
-    { engine: 'anthropic', mode: 'search', status: 'failed', n: 1 },
-    { engine: 'anthropic', mode: 'search', status: 'ok', n: 1 },
-    { engine: 'gemini', mode: 'search', status: 'skipped', n: 1 },
+    { engine: 'anthropic', mode: 'search', status: 'failed', n: 1, answers: 1 },
+    { engine: 'anthropic', mode: 'search', status: 'ok', n: 1, answers: 1 },
+    { engine: 'gemini', mode: 'search', status: 'skipped', n: 1, answers: 1 },
   ], earlierPlain: 2 }, 'web search rows only; the plain and NULL-mode rows are counted apart; the day seven days ago is left out');
+  // A check that asked three times counts three answers; a plain row with runs set is still not counted.
+  await env.DB.prepare("UPDATE checks SET runs = 3 WHERE run_date = ? AND engine = 'anthropic' AND status = 'ok'").bind(today).run();
+  await env.DB.prepare("UPDATE checks SET runs = 3 WHERE mode = 'plain'").run();
+  const again = await (await call(env, '/api/owner/account?id=1', { cookie: owner })).json();
+  assert.deepEqual(again.checks.rows.map(r => [r.engine, r.status, r.n, r.answers]), [['anthropic', 'failed', 1, 1], ['anthropic', 'ok', 1, 3], ['gemini', 'skipped', 1, 1]]);
+  assert.equal(again.checks.earlierPlain, 2);
   assert.deepEqual(out.reports.map(r => [r.id, r.month, r.status, r.brand.name]), [[1, LAST_MONTH, 'draft', 'Sample Ledger Co.']]);
   assert.ok(out.engineLabels.some(e => e.id === 'openai' && e.label === 'ChatGPT (via API)'));
   // The same setup the token API shows.
@@ -1075,4 +1082,53 @@ test('owner setup: a stale version is 409 setup_changed and writes nothing; the 
   assert.equal((await save({ version: current })).status, 409, 'the same version twice');
   assert.equal((await save({})).status, 200, 'no version: as before');
   for (const version of ['1', 1.5, 0, -1]) assert.equal((await save({ version })).status, 400, String(version));
+});
+
+test('account engines (12D): the owner sets extraEngines in limits_json only; the account is then asked Google AI Overviews; bad input 400, 404; 2 D1 calls', async () => {
+  const env = makeEnv();
+  await adminSetup(env, { ...SEED, limits: { prompts: 30, costCapUsd: 12 } });
+  await adminSetup(env, { ...SEED, email: 'plain@brand.test', brands: [{ ...SEED.brands[0], domain: 'plain.example' }] });
+  const owner = await signInOwner(env);
+  const set = (body, e = env) => call(e, '/api/owner/account/engines', { method: 'POST', body, cookie: owner });
+  const setupAt = (await rows(env, 'SELECT setup_at FROM accounts WHERE id = 1'))[0].setup_at;
+
+  const counted = { ...env, DB: countD1(env.DB) };
+  const res = await set({ accountId: 1, extraEngines: ['aioverview'] }, counted);
+  assert.equal(counted.DB.counter.calls, 2);
+  assert.deepEqual([res.status, await res.json()], [200, { ok: true, accountId: 1, extraEngines: ['aioverview'], engines: ['anthropic', 'openai', 'gemini', 'aioverview'] }]);
+  const [row] = await rows(env, 'SELECT limits_json, setup_at FROM accounts WHERE id = 1');
+  assert.deepEqual(JSON.parse(row.limits_json), { prompts: 30, costCapUsd: 12, extraEngines: ['aioverview'] }, 'the other limits stay');
+  assert.equal(row.setup_at, setupAt, 'the setup is not touched');
+  // The owner area's account page shows it: the engines and the override.
+  const page = await (await call(env, '/api/owner/account?id=1', { cookie: owner })).json();
+  assert.deepEqual(page.account.engines, ['anthropic', 'openai', 'gemini', 'aioverview']);
+  assert.deepEqual(page.account.limitsOverride.extraEngines, ['aioverview']);
+  assert.ok(page.engineLabels.some(e => e.id === 'aioverview' && e.label === 'Google AI Overviews'));
+  // The other account is untouched.
+  assert.equal((await rows(env, 'SELECT limits_json FROM accounts WHERE id = 2'))[0].limits_json, null);
+
+  // [] removes the key; with nothing else left limits_json goes back to NULL.
+  assert.equal((await set({ accountId: 1, extraEngines: [] })).status, 200);
+  assert.deepEqual(JSON.parse((await rows(env, 'SELECT limits_json FROM accounts WHERE id = 1'))[0].limits_json), { prompts: 30, costCapUsd: 12 });
+  assert.equal((await set({ accountId: 2, extraEngines: ['aioverview'] })).status, 200);
+  assert.equal((await set({ accountId: 2, extraEngines: [] })).status, 200);
+  assert.equal((await rows(env, 'SELECT limits_json FROM accounts WHERE id = 2'))[0].limits_json, null);
+
+  for (const [body, status, error] of [
+    [{ accountId: 1, extraEngines: ['bing'] }, 400, 'invalid_engines'],
+    [{ accountId: 1, extraEngines: 'aioverview' }, 400, 'invalid_engines'],
+    [{ accountId: 1, extraEngines: ['aioverview', 'aioverview'] }, 400, 'invalid_engines'],
+    [{ accountId: 1 }, 400, 'invalid_engines'],
+    [{ accountId: 0, extraEngines: [] }, 400, 'invalid_account_id'],
+    [{ accountId: 1, extraEngines: [], limits: {} }, 400, 'invalid_field'],
+    [{ accountId: 99, extraEngines: ['aioverview'] }, 404, 'account_not_found'],
+  ]) {
+    const r = await set(body);
+    assert.deepEqual([r.status, (await r.json()).error], [status, error], JSON.stringify(body));
+  }
+  // The token API's limits accept the same key (tools/admin.mjs setup with "limits": { "extraEngines": [...] }).
+  const viaToken = await adminSetup(env, { accountId: 2, brands: [{ ...SEED.brands[0], domain: 'plain.example' }], limits: { extraEngines: ['aioverview'] } });
+  assert.equal(viaToken.status, 200);
+  assert.deepEqual(viaToken.body.account.engines, ['anthropic', 'openai', 'gemini', 'aioverview']);
+  assert.equal((await adminSetup(env, { accountId: 2, brands: [{ ...SEED.brands[0], domain: 'plain.example' }], limits: { extraEngines: ['nope'] } })).body.error, 'invalid_limits');
 });

@@ -6,6 +6,11 @@
 // counts only, so there is one kind of bar and no day marker. A plan checked on some weekdays only (Phase 12A-3,
 // Starter: the overview's checkDays) leaves its other days off the x-axis, so they never look like missed checks;
 // the table lists them as "Not a check day". A day with stored results always shows, whatever its weekday.
+// Phase 12C: the bars count answers (a check asks each question several times, RUNS_PER_CHECK), from the daily rows'
+// categoryAnswers and namedAnswers; a row without them (an older Worker) counts its checks. Each bar is drawn as the
+// day's rate: its named share of the full plot height, with the y-axis labelled 0%, 50% and 100% (percentages are
+// rendered here, never written into a page). The first day with several answers per question (the overview's
+// multiRunFrom) gets a labelled marker, and the table a row for it (views.js).
 //
 // The data preparation (chartPoints, chartSummary, chartGeometry) is pure and exported for the Node tests in
 // worker/test/app-chart-views.test.mjs; historyChart needs a browser DOM.
@@ -13,7 +18,8 @@
 const SVG_NS = 'http://www.w3.org/2000/svg';
 // Room around the plot for the axis labels. The labels' font size is in viewBox units and is set per screen
 // width in css/dashboard.css (.chart__label), so they stay readable when the chart is scaled down on a phone.
-export const VIEW = Object.freeze({ width: 720, height: 260, left: 64, right: 8, top: 16, bottom: 44 });
+// `top` leaves room above the plot for the multi-answer marker's label (Phase 12C).
+export const VIEW = Object.freeze({ width: 720, height: 260, left: 64, right: 8, top: 40, bottom: 44 });
 const DAY_MS = 86400000;
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -63,7 +69,9 @@ function windowDays(daily, window, engineIds, checkDays) {
 
 // One point per day of the window: { day, named, notNamed, checks } summed over the chosen engines (all the
 // rows' engines when `engineIds` is empty). Days with no rows are zeros, so the bars keep their dates. With
-// `checkDays` (Phase 12A-3), a day that is not a check day and has no rows is left out.
+// `checkDays` (Phase 12A-3), a day that is not a check day and has no rows is left out. Phase 12C: on rows with
+// answer counts (categoryAnswers, namedAnswers) the point counts answers, so `checks` is the day's answers to
+// questions about the field; on rows without them, one per check as before.
 export function chartPoints(daily, window, engineIds = [], checkDays = null) {
   const keep = engineIds.length ? new Set(engineIds) : null;
   const byDay = new Map(windowDays(daily, window, engineIds, checkDays).filter(d => !d.off)
@@ -72,8 +80,9 @@ export function chartPoints(daily, window, engineIds = [], checkDays = null) {
     if (keep && !keep.has(row.engine)) continue;
     const point = byDay.get(row.day);
     if (!point) continue;
-    const checks = Number(row.categoryChecks) || 0;
-    const named = Math.min(Number(row.named) || 0, checks);
+    const answers = typeof row.categoryAnswers === 'number';
+    const checks = Number(answers ? row.categoryAnswers : row.categoryChecks) || 0;
+    const named = Math.min(Number(answers ? row.namedAnswers : row.named) || 0, checks);
     point.checks += checks;
     point.named += named;
     point.notNamed += checks - named;
@@ -112,17 +121,74 @@ export function chartKindTotals(rows) {
 // The chart's accessible name: what it shows, for which engines and dates, and the totals (chartKindTotals), as
 // counts. With `checkDays` (Phase 12A-3), it says which days the chart shows (wording item 12A3-03). The dates are
 // the selected `window` when given (so they match the period line even when the first or last day is not drawn),
-// else the first and last point.
-export function chartSummary(points, engineLabels, kinds = chartKindTotals([]), checkDays = null, window = null) {
+// else the first and last point. Phase 12C: with `opts.answers` (the points count answers) it describes the rate
+// chart (wording item 12C-05), adds the period's rate and, with `opts.marker` (multiRunLabel's text), the marker.
+export function chartSummary(points, engineLabels, kinds = chartKindTotals([]), checkDays = null, window = null, opts = {}) {
   const who = engineLabels.length ? joinList(engineLabels) : 'no AI assistants';
   const span = window && formatDay(window.from) && formatDay(window.to) ? `${formatDay(window.from)} to ${formatDay(window.to)}`
     : points.length ? `${formatDay(points[0].day)} to ${formatDay(points[points.length - 1].day)}` : 'no dates';
   const days = n => (n === 1 ? '1 day' : `${n} days`);
   const s = kinds.search;
-  const totals = s.checks ? `Named in ${s.named} of ${s.checks} checks on ${days(s.days)}.` : 'No checks in this period.';
   const only = cleanCheckDays(checkDays);
   const shown = only ? ` Only check days are shown: ${checkDaysWords(only)}.` : '';
+  if (opts.answers) {
+    const totals = s.checks ? `Named in ${s.named} of ${s.checks} answers on ${days(s.days)} (${ratePercent(s.named, s.checks)}%).` : 'No answers in this period.';
+    const marker = opts.marker ? ` A line marks the change: ${opts.marker}.` : '';
+    return `Bar chart of the share of answers to questions about your field that named you, per day, ${span}, ${who}. ${totals}${shown}${marker} The same numbers are in the table below the chart.`;
+  }
+  const totals = s.checks ? `Named in ${s.named} of ${s.checks} checks on ${days(s.days)}.` : 'No checks in this period.';
   return `Bar chart of checks of questions about your field per day, named and not named, ${span}, ${who}. ${totals}${shown} The same numbers are in the table below the chart.`;
+}
+
+// A rate as a whole percent (46 for 41 of 90), or null when there is nothing to divide by. Rendered by script only.
+export function ratePercent(n, d) {
+  const num = Number(n) || 0;
+  const den = Number(d) || 0;
+  return den > 0 ? Math.round((100 * num) / den) : null;
+}
+
+// The bars as rates (Phase 12C): each day with answers becomes its named and not-named shares of one, so
+// chartGeometry draws every such bar at the full plot height with the named share at the bottom; days without
+// answers stay empty.
+export function ratePoints(points) {
+  return points.map(p => (p.checks > 0
+    ? { day: p.day, named: p.named / p.checks, notNamed: p.notNamed / p.checks, checks: 1 }
+    : { day: p.day, named: 0, notNamed: 0, checks: 0 }));
+}
+
+// How many answers per question the daily rows show on `day` (the overview's multiRunFrom): the day's answers over
+// its checks, summed over the engines, rounded; null when the day has no checks.
+export function answersPerQuestion(daily, day) {
+  let answers = 0;
+  let checks = 0;
+  for (const r of daily || []) {
+    if (r.day !== day) continue;
+    answers += Number(r.answers) || 0;
+    checks += (Number(r.categoryChecks) || 0) + (Number(r.brandChecks) || 0);
+  }
+  return checks > 0 ? Math.round(answers / checks) : null;
+}
+
+// The marker's label (wording items 12C-06 and 12C-07): "3 answers per question from 24 Nov 2026", or, when the day's
+// answers per check round to fewer than 2 (many failed answers that day), "More than one answer per question from …".
+// `short` is the label drawn in the chart itself, kept short so it fits at a phone's label size.
+export function multiRunLabel(n, day) {
+  const when = formatDay(day);
+  if (!when) return null;
+  const many = Number.isInteger(n) && n >= 2;
+  return {
+    text: many ? `${n} answers per question from ${when}` : `More than one answer per question from ${when}`,
+    short: many ? `${n} answers from ${when.replace(/ \d{4}$/, '')}` : `More answers from ${when.replace(/ \d{4}$/, '')}`,
+  };
+}
+
+// The marker's place: the x of the left edge of `day`'s bar (the line is drawn there), or null when the day is not
+// one of the points.
+export function markerX(points, day, view = VIEW) {
+  const i = points.findIndex(p => p.day === day);
+  if (i < 0) return null;
+  const plotW = view.width - view.left - view.right;
+  return round(view.left + i * (plotW / points.length));
 }
 
 // "A", "A and B", "A, B and C".
@@ -202,31 +268,40 @@ function label(text, x, y, anchor, baseline) {
 
 // The <svg>. `days` are chartPoints() output; `engines` the labels of the engines included; `kinds` the totals
 // (chartKindTotals()); `checkDays` the overview's (Phase 12A-3) and `window` the selected dates, for the label.
-export function historyChart(days, engines, kinds = chartKindTotals([]), checkDays = null, window = null) {
-  const g = chartGeometry(days);
+// Phase 12C: every bar is the day's rate (ratePoints) on a 0% to 100% axis; `opts.answers` says the points count
+// answers (for the label) and `opts.marker` ({ day, text, short }) draws the multi-answer marker at that day.
+export function historyChart(days, engines, kinds = chartKindTotals([]), checkDays = null, window = null, opts = {}) {
+  const g = chartGeometry(ratePoints(days));
+  const marker = opts.marker && markerX(days, opts.marker.day) !== null ? opts.marker : null;
   const svg = el('svg');
   svg.setAttribute('class', 'chart');
   svg.setAttribute('viewBox', `0 0 ${VIEW.width} ${VIEW.height}`);
   svg.setAttribute('role', 'img');
-  svg.setAttribute('aria-label', chartSummary(days, engines, kinds, checkDays, window));
+  svg.setAttribute('aria-label', chartSummary(days, engines, kinds, checkDays, window, { answers: opts.answers, marker: marker ? marker.text : null }));
   svg.setAttribute('focusable', 'false');
   const art = el('g');
   art.setAttribute('aria-hidden', 'true');
-  // Grid lines at the top value and half way (decorative), and the axis at zero, with their numbers. The values
-  // sit where the scale puts them (the plot height less the segment gap).
+  // Grid lines at 100% and 50% (decorative), and the axis at 0%, with their labels. The values sit where the scale
+  // puts them (the plot height less the segment gap).
   const top = round(g.baseline - (g.plotH - SEGMENT_GAP));
+  const mid = round(g.baseline - (g.plotH - SEGMENT_GAP) / 2);
   art.append(line(VIEW.left, top, VIEW.width - VIEW.right, top, 'chart__grid'));
-  if (g.max % 2 === 0) {
-    const mid = round(g.baseline - (g.plotH - SEGMENT_GAP) / 2);
-    art.append(line(VIEW.left, mid, VIEW.width - VIEW.right, mid, 'chart__grid'));
-    art.append(label(String(g.max / 2), VIEW.left - 8, mid, 'end', 'middle'));
-  }
+  art.append(line(VIEW.left, mid, VIEW.width - VIEW.right, mid, 'chart__grid'));
   art.append(line(VIEW.left, g.baseline, VIEW.width - VIEW.right, g.baseline, 'chart__axis'));
-  art.append(label(String(g.max), VIEW.left - 8, top, 'end', 'middle'));
-  art.append(label('0', VIEW.left - 8, g.baseline, 'end', 'middle'));
+  art.append(label('100%', VIEW.left - 8, top, 'end', 'middle'));
+  art.append(label('50%', VIEW.left - 8, mid, 'end', 'middle'));
+  art.append(label('0%', VIEW.left - 8, g.baseline, 'end', 'middle'));
   for (const bar of g.bars) {
     if (bar.named.height > 0) art.append(rect(bar.named, 'chart__named'));
     if (bar.notNamed.height > 0) art.append(rect(bar.notNamed, 'chart__not-named'));
+  }
+  if (marker) {
+    // A line at the left edge of the day's bar, through the plot and the room above it, with the short label at
+    // its top: to the right of the line, or to its left when the line is in the right half.
+    const x = markerX(days, marker.day);
+    art.append(line(x, VIEW.top - 22, x, g.baseline, 'chart__marker'));
+    const right = x <= VIEW.left + (VIEW.width - VIEW.left - VIEW.right) / 2;
+    art.append(label(marker.short, right ? x + 6 : x - 6, VIEW.top - 14, right ? 'start' : 'end', 'middle'));
   }
   if (days.length) {
     // Only the first and last dates, so they never collide, even at the phone font size.

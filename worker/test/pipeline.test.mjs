@@ -473,7 +473,9 @@ test('check: a category prompt stores the answer, named, the other names, usage 
     { brand_id: 1, engine: 'anthropic', day: DAY, category_checks: 1, named: 1, brand_checks: 0, recognised: 0, failed: 0, skipped: 0,
       search_category_checks: 1, search_named: 1, search_brand_checks: 0, search_recognised: 0, cited: 0, search_failed: 0, search_skipped: 0,
       // Phase 12B: the answer counters (one answer: RUNS_PER_CHECK is unset here, so 1) and the brand's position.
-      category_runs: 1, named_runs: 1, brand_runs: 0, recognised_runs: 0, cited_runs: 0, position_sum: 1, position_n: 1 },
+      category_runs: 1, named_runs: 1, brand_runs: 0, recognised_runs: 0, cited_runs: 0, position_sum: 1, position_n: 1,
+      // Phase 12D: not_shown counts Google checks without an AI Overview only.
+      not_shown: 0 },
   ]);
   // Every check is a web search check (Phase 12A-2): asked with the search tool; this answer cited nothing.
   assert.ok(Array.isArray(calls[0][1].tools) && calls[0][1].tools.length === 1, 'asked with web search');
@@ -747,7 +749,8 @@ test('scheduled: 06:00 enqueues; 03:00 runs cleanup, retention and the digest in
   const order = [];
   const db = env.DB;
   const spy = { ...env, DB: { ...db, prepare: sql => { order.push(sql.trim().split(/\s+/).slice(0, 3).join(' ')); return db.prepare(sql); }, batch: s => { order.push('batch'); return db.batch(s); } } };
-  assert.deepEqual(await runScheduled(CRON_CLEANUP, spy, NOW, { fetch: fetchFn }), ['cleanup', 'cleanupTracking', 'digest']);
+  // NOW is a Sunday (UTC): since Phase 12G the 03:00 cron then also enqueues the week's crawler access checks.
+  assert.deepEqual(await runScheduled(CRON_CLEANUP, spy, NOW, { fetch: fetchFn }), ['cleanup', 'cleanupTracking', 'digest', 'crawlers']);
   // The audit cleanup: one batch (the old-row delete and, Phase 12A-2, the stale preview rows marked failed), then
   // the rate-limit prune.
   assert.deepEqual(order.slice(0, 4), ['DELETE FROM audit_requests', 'UPDATE audit_requests SET', 'batch', 'DELETE FROM rate_limits']);
@@ -755,12 +758,17 @@ test('scheduled: 06:00 enqueues; 03:00 runs cleanup, retention and the digest in
   assert.equal(mail.length, 1);
   assert.equal(mail[0][0], RESEND_URL);
   assert.equal(mail[0][1].subject, 'Legible daily checks: 2026-11-14');
-  assert.equal(env.RUN_QUEUE.sent.length, 1, 'the 03:00 cron enqueues nothing');
+  assert.deepEqual(env.RUN_QUEUE.sent.slice(1), [{ kind: 'crawler', brandId: 1 }], 'on a Sunday the 03:00 cron enqueues one crawler message per brand, nothing else');
+  // Any other day it enqueues nothing.
+  assert.deepEqual(await runScheduled(CRON_CLEANUP, env, NOW + 24 * 60 * 60 * 1000, { fetch: fetchFn }), ['cleanup', 'cleanupTracking', 'digest']);
+  assert.equal(env.RUN_QUEUE.sent.length, 2, 'the 03:00 cron enqueues nothing on a weekday');
+  env.RUN_QUEUE.sent.splice(1);
 
   // One step failing does not stop the next; an unknown cron does nothing.
   // The audit cleanup's writes fail (the digest's read of stale previews, Phase 12A-2, still works).
   const broken = { ...env, DB: { ...db, prepare: sql => { if (/^\s*(?:DELETE FROM|UPDATE) audit_requests/.test(sql)) throw new Error('D1_ERROR: no such table'); return db.prepare(sql); } } };
-  assert.deepEqual(await runScheduled(CRON_CLEANUP, broken, NOW, { fetch: fetchFn }), ['cleanupTracking', 'digest']);
+  assert.deepEqual(await runScheduled(CRON_CLEANUP, broken, NOW, { fetch: fetchFn }), ['cleanupTracking', 'digest', 'crawlers']);
+  env.RUN_QUEUE.sent.splice(1); // that Sunday run's crawler message
   assert.deepEqual(await runScheduled('*/5 * * * *', env, NOW), []);
 
   // The exported handler hands the work to waitUntil and uses the event's own time.
@@ -1174,7 +1182,7 @@ test('check: costCapUsd in the account limits overrides the tier cap', async () 
   // Lowered below the spend: skipped.
   const lowered = await setup(env, { ...SEED, limits: { costCapUsd: 16 } });
   assert.deepEqual(lowered.account.limitsOverride, { costCapUsd: 16 });
-  assert.deepEqual(lowered.account.limits, { prompts: 15, engines: 3, brands: 1, competitors: 10 });
+  assert.deepEqual(lowered.account.limits, { prompts: 15, engines: 4, brands: 1, competitors: 10 });
   const second = { ...CHECK, promptId: 2 };
   assert.equal(await handleCheck(env, second, fakeMessage(second), never), 'skipped');
   // Setup refuses a cap that is not a number of at least 0.
@@ -1300,8 +1308,10 @@ test('digest: the 03:00 cron sends nothing while tracking is off and the day has
   const fetchFn = async (url, init) => { mail.push(JSON.parse(init.body)); return json({ id: 'x' }); };
   const env = makeEnv({ TRACKING_ENABLED: 'false' });
   await setup(env, SEED);
-  assert.deepEqual(await runScheduled(CRON_CLEANUP, env, NOW, { fetch: fetchFn }), ['cleanup', 'cleanupTracking', 'digest']);
+  // NOW is a Sunday: the crawler step (Phase 12G) runs and, with tracking off, enqueues nothing.
+  assert.deepEqual(await runScheduled(CRON_CLEANUP, env, NOW, { fetch: fetchFn }), ['cleanup', 'cleanupTracking', 'digest', 'crawlers']);
   assert.equal(mail.length, 0);
+  assert.equal(env.RUN_QUEUE.sent.length, 0);
   let out = await sendDigest(env, NOW, fetchFn, undefined, { quietWhenOff: true });
   assert.deepEqual([out.sent, out.skipped, out.checks], [false, true, 0]);
   // A day that has rows is still reported after the switch is turned off.
@@ -2017,14 +2027,26 @@ test('check (12B): RUNS_PER_CHECK=1 reproduces the 12A-2 rows exactly (unset rea
   assert.deepEqual(three.mentions.filter((_, i) => (three.allMentions[i].run_no ?? 1) === 1), one.mentions);
   assert.ok(three.allMentions.some(m => m.run_no === 2) && three.allMentions.some(m => m.run_no === 3), 'answers 2 and 3 stored their names');
   assert.deepEqual(three.rollups, one.rollups);
-  // Every customer reader reads answer 1's names only until 12C, so it equals the one-answer result.
+  // Phase 12C: the customer readers count every answer's names (the 12B answer-1-only filter is gone): with one answer
+  // they read what 12A-2 read; with three, answers 2 and 3 add their names.
   assert.ok(one.overview.length > 0 && one.monthly.length > 0);
-  assert.deepEqual(three.overview, one.overview);
-  assert.deepEqual(three.monthly, one.monthly);
-  const dayNames = d => JSON.stringify(d).match(/Quayside|Northgate/g);
-  assert.equal(dayNames(three.day), null, 'no name from answers 2 or 3 in the day view');
+  assert.deepEqual(one.overview, [{ name: 'Example Books & Tax', count: 1, tracked: true }, { name: 'Harbour Lane Accounts', count: 1, tracked: false }]);
+  const allAnswers = [
+    { name: 'Harbour Lane Accounts', count: 3, tracked: false }, { name: 'Example Books & Tax', count: 2, tracked: true },
+    { name: 'Quayside Tax Help', count: 2, tracked: false }, { name: 'Northgate Ledgers', count: 1, tracked: false },
+  ];
+  assert.deepEqual(three.overview, allAnswers);
+  assert.deepEqual(three.monthly, allAnswers);
+  // The day view: the entry's own fields are answer 1's, as with one answer; `runs` holds all three, each with its names.
   const stripLatency = d => JSON.parse(JSON.stringify(d, (k, v) => (k === 'latencyMs' || k === 'latency_ms' ? undefined : v)));
-  assert.deepEqual(stripLatency(three.day), stripLatency(one.day));
+  const withoutRuns = d => ({ ...d, answers: d.answers.map(({ runs, ...a }) => a) });
+  assert.deepEqual(stripLatency(withoutRuns(three.day)), stripLatency(withoutRuns(one.day)));
+  assert.deepEqual(one.day.answers[0].runs.map(r => r.run), [1]);
+  assert.deepEqual(three.day.answers[0].runs.map(r => [r.run, r.named, r.otherNames.map(n => n.name)]), [
+    [1, true, ['Example Books & Tax', 'Harbour Lane Accounts']],
+    [2, false, ['Example Books & Tax', 'Harbour Lane Accounts', 'Quayside Tax Help']],
+    [3, false, ['Quayside Tax Help', 'Northgate Ledgers', 'Harbour Lane Accounts']],
+  ]);
   assert.deepEqual(three.usage, [{ account_id: 1, engine: 'anthropic', day: DAY, calls: 6, cost_micros: 6 * ANSWER_COST }]);
   assert.equal(three.runs.length, 4);
 });
@@ -2159,4 +2181,203 @@ test('positions (12B re-review): only names found are grouped; containment needs
   // A name not found in the text joins no group (it cannot bridge two found names).
   assert.deepEqual(answerPositions('Example Books first, then Example Books Ltd, then Sample Ledger.', B, ['Example Books Limited Partnership', 'Example Books', 'Example Books Ltd']),
     { brand: 2, names: [null, 1, 1] });
+});
+
+// --- Google AI Overviews (Phase 12D) ---
+
+const GOOGLE_ENV = { GOOGLE_AI_PROVIDER: 'serpapi', SERPAPI_API_KEY: 'fake-serpapi-key', GOOGLE_MONTHLY_CALL_LIMIT: '240', RUNS_PER_CHECK: '3' };
+const PILOT = { ...SEED, limits: { extraEngines: ['aioverview'] } };
+const GCHECK = { kind: 'check', promptId: 1, engine: 'aioverview', day: DAY };
+// A fictional SerpApi answer: an inline overview naming the brand second, with two references.
+const serpOverview = () => json({ ai_overview: {
+  text_blocks: [
+    { type: 'paragraph', snippet: 'Bookkeepers people mention in Anytown:' },
+    { type: 'list', list: [{ snippet: 'Harbour Lane Accounts: payroll.' }, { snippet: 'Sample Ledger Co.: monthly books.' }] },
+  ],
+  references: [{ title: 'Anytown list', link: 'https://listings.example/anytown' }, { title: 'Sample Ledger Co.', link: 'https://sampleledger.example/' }],
+} });
+
+test('google check: an overview is one call whatever RUNS_PER_CHECK, stored ok with names, position and citations; free-plan usage counts the call at $0', async () => {
+  const env = makeEnv(GOOGLE_ENV);
+  await setup(env, PILOT);
+  const db = countD1(env.DB);
+  const urls = [];
+  const fetchFn = async url => { urls.push(String(url)); return serpOverview(); };
+  const message = fakeMessage(GCHECK);
+  assert.equal(await handleCheck({ ...env, DB: db }, GCHECK, message, { fetch: fetchFn, now: NOW }), 'ok');
+  assert.equal(db.counter.calls, 3, 'load (with the month\'s Google calls), competitors, one batch');
+  assert.equal(urls.length, 1, 'maxRuns 1: one Google call per check');
+  assert.ok(urls[0].startsWith('https://serpapi.com/search.json?'));
+  const [check] = await rows(env, 'SELECT * FROM checks');
+  assert.equal(check.engine, 'aioverview');
+  assert.equal(check.status, 'ok');
+  assert.equal(check.model, 'serpapi');
+  assert.equal(check.mode, 'search');
+  assert.equal(check.answer, 'Bookkeepers people mention in Anytown:\n- Harbour Lane Accounts: payroll.\n- Sample Ledger Co.: monthly books.');
+  assert.equal(check.named, 1);
+  assert.equal(check.position, 2, 'named after one other business');
+  assert.equal(check.cited, 1);
+  assert.deepEqual(JSON.parse(check.citations_json).map(c => c.domain), ['listings.example', 'sampleledger.example']);
+  assert.equal(check.runs, 1);
+  assert.equal(check.runs_ok, 1);
+  assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM check_runs'), 0);
+  assert.deepEqual((await rows(env, 'SELECT name FROM mentions')).map(m => m.name), ['Harbour Lane Accounts']);
+  assert.deepEqual(await rows(env, 'SELECT * FROM usage_daily'), [{ account_id: 1, engine: 'aioverview', day: DAY, calls: 1, cost_micros: 0 }]);
+  const [r] = await rows(env, 'SELECT search_category_checks, search_named, search_skipped, not_shown, category_runs, named_runs FROM daily_rollups');
+  assert.deepEqual(r, { search_category_checks: 1, search_named: 1, search_skipped: 0, not_shown: 0, category_runs: 1, named_runs: 1 });
+});
+
+test('google check: SerpApi\'s page_token follow-up counts 2 calls toward the month', async () => {
+  const env = makeEnv(GOOGLE_ENV);
+  await setup(env, PILOT);
+  let n = 0;
+  const fetchFn = async () => (++n === 1 ? json({ ai_overview: { page_token: 'fake-token' } }) : serpOverview());
+  assert.equal(await handleCheck(env, GCHECK, fakeMessage(GCHECK), { fetch: fetchFn, now: NOW }), 'ok');
+  assert.equal(n, 2);
+  assert.equal((await rows(env, 'SELECT calls FROM usage_daily'))[0].calls, 2);
+});
+
+test('google check: no AI Overview is stored skipped (not_shown) with its call, counted in not_shown, never as an answer or "Not named"', async () => {
+  const env = makeEnv(GOOGLE_ENV);
+  await setup(env, PILOT);
+  const db = countD1(env.DB);
+  assert.equal(await handleCheck({ ...env, DB: db }, GCHECK, fakeMessage(GCHECK), { fetch: async () => json({ organic_results: [] }), now: NOW }), 'skipped');
+  assert.equal(db.counter.calls, 3, 'load, competitors (read before asking), one batch');
+  const [check] = await rows(env, 'SELECT status, error, answer, named, mode, model, runs, runs_ok FROM checks');
+  assert.deepEqual(check, { status: 'skipped', error: 'not_shown', answer: null, named: null, mode: 'search', model: 'serpapi', runs: 1, runs_ok: 0 });
+  assert.deepEqual(await rows(env, 'SELECT calls, cost_micros FROM usage_daily'), [{ calls: 1, cost_micros: 0 }], 'the call counts toward the monthly limit');
+  const [r] = await rows(env, 'SELECT category_checks, named, skipped, search_category_checks, search_named, search_skipped, not_shown, category_runs FROM daily_rollups');
+  assert.deepEqual(r, { category_checks: 0, named: 0, skipped: 1, search_category_checks: 0, search_named: 0, search_skipped: 1, not_shown: 1, category_runs: 0 });
+  assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM mentions'), 0);
+  // A retry run replacing it takes not_shown back off before counting the new outcome.
+  assert.equal(await handleCheck(env, { ...GCHECK, retry: true }, fakeMessage(GCHECK), { fetch: async () => serpOverview(), now: NOW }), 'ok');
+  const [after] = await rows(env, 'SELECT skipped, search_skipped, not_shown, search_category_checks FROM daily_rollups');
+  assert.deepEqual(after, { skipped: 0, search_skipped: 0, not_shown: 0, search_category_checks: 1 });
+});
+
+test('google check: a provider 5xx is retried, then stored failed; unconfigured is skipped with no call', async () => {
+  const env = makeEnv(GOOGLE_ENV);
+  await setup(env, PILOT);
+  let n = 0;
+  const down = async () => { n += 1; return json({ error: 'down' }, 503); };
+  const first = fakeMessage(GCHECK, 1);
+  assert.equal(await handleCheck(env, GCHECK, first, { fetch: down, now: NOW }), 'retry');
+  assert.deepEqual(first.retried, { delaySeconds: 30 });
+  assert.equal(await handleCheck(env, GCHECK, fakeMessage(GCHECK, 3), { fetch: down, now: NOW }), 'failed');
+  assert.equal(n, 2);
+  const [check] = await rows(env, 'SELECT status, error FROM checks');
+  assert.deepEqual(check, { status: 'failed', error: 'aioverview_503' });
+  assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM usage_daily'), 0);
+
+  const off = makeEnv({ ...GOOGLE_ENV, GOOGLE_AI_PROVIDER: '' });
+  await setup(off, PILOT);
+  let called = 0;
+  assert.equal(await handleCheck(off, GCHECK, fakeMessage(GCHECK), { fetch: async () => { called += 1; return serpOverview(); }, now: NOW }), 'skipped');
+  assert.equal(called, 0);
+  assert.equal((await rows(off, 'SELECT error FROM checks'))[0].error, 'unconfigured');
+});
+
+test('google check: under the monthly limit it calls; at or over it the check is stored skipped (quota) with no call; other months and engines do not count', async () => {
+  for (const [used, expected] of [[239, 'ok'], [240, 'skipped'], [250, 'skipped']]) {
+    const env = makeEnv(GOOGLE_ENV);
+    await setup(env, PILOT);
+    // This month's Google calls, split over two days and with other engines' and last month's calls beside them.
+    await env.DB.prepare(`INSERT INTO usage_daily (account_id, engine, day, calls, cost_micros) VALUES
+      (1, 'aioverview', '2026-11-01', ?, 0), (1, 'aioverview', '2026-11-14', 100, 0), (1, 'aioverview', '2026-10-31', 500, 0), (1, 'anthropic', '2026-11-14', 900, 10)`).bind(used - 100).run();
+    const db = countD1(env.DB);
+    let called = 0;
+    const result = await handleCheck({ ...env, DB: db }, GCHECK, fakeMessage(GCHECK), { fetch: async () => { called += 1; return serpOverview(); }, now: NOW });
+    assert.equal(result, expected, String(used));
+    if (expected === 'skipped') {
+      assert.equal(called, 0, `${used}: no call at the limit`);
+      assert.equal(db.counter.calls, 2, 'the month\'s calls come with the check load: no extra D1 call');
+      const [check] = await rows(env, 'SELECT status, error FROM checks');
+      assert.deepEqual(check, { status: 'skipped', error: 'quota' });
+      const [r] = await rows(env, 'SELECT skipped, search_skipped, not_shown FROM daily_rollups');
+      assert.deepEqual(r, { skipped: 1, search_skipped: 1, not_shown: 0 });
+    } else {
+      assert.equal(called, 1);
+    }
+  }
+  // Empty or 0 means no limit.
+  for (const limit of ['', '0']) {
+    const env = makeEnv({ ...GOOGLE_ENV, GOOGLE_MONTHLY_CALL_LIMIT: limit });
+    await setup(env, PILOT);
+    await env.DB.prepare("INSERT INTO usage_daily (account_id, engine, day, calls, cost_micros) VALUES (1, 'aioverview', '2026-11-02', 5000, 0)").run();
+    assert.equal(await handleCheck(env, GCHECK, fakeMessage(GCHECK), { fetch: async () => serpOverview(), now: NOW }), 'ok', `limit "${limit}"`);
+  }
+});
+
+test('google engines per account: extraEngines plans one extra check per question; other accounts plan none; a check for an account without it is stopped', async () => {
+  const env = makeEnv(GOOGLE_ENV);
+  await setup(env, PILOT);
+  await setup(env, { ...SEED, email: 'other@brand.test', brands: [{ ...SEED.brands[0], domain: 'otherledger.example', name: 'Other Ledger' }] });
+  const plan = await planDaily(env, DAY);
+  // Starter's 3 engines plus Google for the pilot account (2 questions x 4), 3 engines for the other (2 x 3).
+  assert.deepEqual(plan.included.map(b => b.checks), [8, 6]);
+  await handleFanout(env, { kind: 'fanout', brandId: 1, day: DAY, after: 0 });
+  const pilot = env.RUN_QUEUE.sent.filter(m => m.kind === 'check');
+  assert.deepEqual([...new Set(pilot.map(m => m.engine))], ['anthropic', 'openai', 'gemini', 'aioverview']);
+  assert.equal(pilot.filter(m => m.engine === 'aioverview').length, 2);
+  env.RUN_QUEUE.sent.length = 0;
+  await handleFanout(env, { kind: 'fanout', brandId: 2, day: DAY, after: 0 });
+  assert.ok(env.RUN_QUEUE.sent.every(m => m.engine !== 'aioverview'));
+  const otherPrompt = await env.DB.prepare('SELECT id FROM prompts WHERE brand_id = 2 ORDER BY id').first('id');
+  let called = 0;
+  const msg = { kind: 'check', promptId: otherPrompt, engine: 'aioverview', day: DAY };
+  assert.equal(await handleCheck(env, msg, fakeMessage(msg), { fetch: async () => { called += 1; return serpOverview(); }, now: NOW }), 'stopped');
+  assert.equal(called, 0);
+});
+
+test('digest (12D): the month\'s Google calls against GOOGLE_MONTHLY_CALL_LIMIT and the day\'s not-shown and quota skips, in the same batch; no line while Google is off and unused', async () => {
+  const env = makeEnv(GOOGLE_ENV);
+  await setup(env, PILOT);
+  const day = DAY;
+  await handleCheck(env, GCHECK, fakeMessage(GCHECK), { fetch: async () => json({}), now: NOW }); // not shown, 1 call
+  await env.DB.prepare(`INSERT INTO usage_daily (account_id, engine, day, calls, cost_micros) VALUES (1, 'aioverview', '2026-11-03', 40, 0), (1, 'aioverview', '2026-10-30', 99, 0)`).run();
+  const db = countD1(env.DB);
+  const { lines } = await buildDigest({ ...env, DB: db }, NOW + 24 * 3600 * 1000, day);
+  assert.equal(db.counter.calls, 2, 'one batch and the plan query, as before');
+  assert.ok(lines.includes(`Google AI Overviews calls this month (UTC, all accounts): 41 of GOOGLE_MONTHLY_CALL_LIMIT 240; on ${day}: no AI Overview shown 1, skipped at the monthly limit (quota) 0`), lines.join('\n'));
+  assert.ok(lines.includes('Google AI Overviews: 0 ok, 0 failed, 1 skipped, spend $0.0000'));
+  const unlimited = (await buildDigest({ ...env, GOOGLE_MONTHLY_CALL_LIMIT: '' }, NOW + 24 * 3600 * 1000, day)).lines;
+  assert.ok(unlimited.some(l => l.startsWith('Google AI Overviews calls this month (UTC, all accounts): 41 of no limit')));
+  // Off and unused: no Google line at all (the earlier digests are unchanged).
+  const off = makeEnv();
+  await setup(off, SEED);
+  assert.ok(!(await buildDigest(off, NOW)).lines.some(l => l.startsWith('Google AI Overviews')));
+});
+
+// --- cited sources (Phase 12E; migrations/0013 cited_json) ---
+
+test('check (12E): cited_json holds the sources each answer cited (the engine\'s citedSources), citations_json every source returned; NULL on failed rows', async () => {
+  const env = makeEnv({ ...RUN3 });
+  await setup(env, SEED);
+  const result = (url, title) => ({ type: 'web_search_result', url, title });
+  let n = 0;
+  const fetchFn = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    if (body.output_config) return json({ model: 'claude-haiku-5-5', stop_reason: 'end_turn', content: [{ type: 'text', text: '{"names":[]}' }], usage: { input_tokens: 1, output_tokens: 1 } });
+    n += 1;
+    if (n === 3) return json({ error: { message: 'bad' } }, 400);
+    const cited = n === 1 ? 'https://cited-one.test/a' : 'https://cited-two.test/b';
+    return json({ model: 'claude-haiku-5-5-20261001', usage: { input_tokens: 66, output_tokens: 240 }, content: [
+      SEARCH_BLOCK,
+      { type: 'web_search_tool_result', tool_use_id: 'srvtoolu_0', content: [result(cited, 'Cited'), result('https://only-found.test/', 'Found only')] },
+      { type: 'text', text: `1. **Harbour Lane Accounts** - one (answer ${n})`, citations: [{ type: 'web_search_result_location', url: cited, title: 'Cited', cited_text: 'x' }] },
+    ] });
+  };
+  assert.equal(await handleCheck(env, CHECK, fakeMessage(CHECK), { fetch: fetchFn, now: NOW }), 'ok');
+  const domains = json => (json == null ? null : JSON.parse(json).map(c => c.domain));
+  const [check] = await rows(env, 'SELECT citations_json, cited_json FROM checks');
+  assert.deepEqual(domains(check.cited_json), ['cited-one.test']);
+  assert.deepEqual(domains(check.citations_json), ['cited-one.test', 'only-found.test'], 'citations_json unchanged: every source returned');
+  const runs = await rows(env, 'SELECT run_no, status, citations_json, cited_json FROM check_runs ORDER BY run_no');
+  assert.deepEqual(runs.map(r => [r.run_no, r.status, domains(r.cited_json)]), [[2, 'ok', ['cited-two.test']], [3, 'failed', null]]);
+  // A failed check and a skipped one store no cited sources.
+  const failing = makeEnv();
+  await setup(failing, SEED);
+  const down = { fetch: async () => json({ error: { message: 'bad' } }, 400), now: NOW };
+  assert.equal(await handleCheck(failing, CHECK, fakeMessage(CHECK, 3), down), 'failed');
+  assert.deepEqual(await rows(failing, 'SELECT status, cited_json FROM checks'), [{ status: 'failed', cited_json: null }]);
 });

@@ -8,7 +8,12 @@
 //   STRIPE_SECRET_KEY=... node tools/stripe-setup.mjs --live   # live mode, only when the owner says go live
 //
 // Safe to re-run: products use fixed IDs and prices use lookup keys, so existing
-// objects are reused and printed instead of duplicated. The customer portal and tax (Stripe Managed Payments) are
+// objects are reused and printed instead of duplicated.
+// Phase 12F (owner O-Q1 and O-Q12): Starter $79, Growth $199, Pro $449 a month, the amounts in TIERS
+// (worker/lib/stripe.js). Stripe Prices cannot change amount, so these are new Prices under new lookup keys
+// (legible_<tier>_monthly_2026_12, PRICE_LOOKUP_SUFFIX). The earlier $69/$149/$349 Prices under
+// legible_<tier>_monthly are left as they are: archive them in the dashboard once no subscription uses them.
+// In live mode the owner created the new Products and Prices in the dashboard (2026-12-01); this tool is for test mode. The customer portal and tax (Stripe Managed Payments) are
 // configured by the owner in the Stripe dashboard, not here.
 import { TIERS, toForm, STRIPE_API } from '../worker/lib/stripe.js';
 
@@ -59,8 +64,11 @@ async function ensureProduct(tier) {
   return made.data.id;
 }
 
+// The lookup key of the current Prices. Change it (never reuse an old one) whenever an amount in TIERS changes.
+const PRICE_LOOKUP_SUFFIX = '_monthly_2026_12';
+
 async function ensurePrice(tier, product) {
-  const lookup = `legible_${tier}_monthly`;
+  const lookup = `legible_${tier}${PRICE_LOOKUP_SUFFIX}`;
   const found = await stripe('GET', `/prices?active=true&lookup_keys[]=${encodeURIComponent(lookup)}`);
   if (!found.ok) fail(`Looking up price ${lookup}`, found);
   const existing = (found.data.data || [])[0];

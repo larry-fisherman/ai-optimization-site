@@ -41,6 +41,15 @@ if (SET === '11a2') {
   shots.push({ name: 'growth-answers', state: 'growth', section: 'results', act: 'answers', viewport: true });
   shots.push({ name: 'growth-drawer', state: 'growth', section: 'competitors', act: 'drawer', viewport: true, widths: [375] });
   shots.push({ name: 'growth-rail-tip', state: 'growth', section: 'overview', act: 'tip', viewport: true, widths: [768] });
+  // Phase 12E: "Why them, not me?" opened from a name in Competitors and other names (Ledgerly, which the sources
+  // answer's top names do not include, so the page asks for it on its own), and the empty period.
+  shots.push({ name: 'growth-why-from-names', state: 'growth', section: 'competitors', act: 'why' });
+  shots.push({ name: 'empty-sources', state: 'empty', section: 'sources' });
+  // Phase 12G: "Can AI crawlers read your site?" in Sources and citations: not checked yet (Starter), a file that could
+  // not be read (Pro), no robots.txt (read-only); the Growth file is in growth-sources.
+  shots.push({ name: 'starter-sources', state: 'starter', section: 'sources' });
+  shots.push({ name: 'pro-sources', state: 'pro', section: 'sources' });
+  shots.push({ name: 'readonly-sources', state: 'readonly', section: 'sources' });
 }
 
 const b = await launch();
@@ -60,6 +69,14 @@ for (const s of shots) {
     } else if (s.act === 'answers') {
       await p.click('.dash__cell-button');
       await p.waitForFunction(() => !document.querySelector('[data-app-drill-state]').textContent, { timeout: 5000 }).catch(() => {});
+    } else if (s.act === 'why') {
+      // the fifth name (Ledgerly) is not among the sources answer's names, so the page asks for it on its own
+      const buttons = await p.$$('.dash__why-button');
+      await buttons[4].click();
+      await p.waitForFunction(() => {
+        const select = document.querySelector('[data-app-why-name]');
+        return select && select.value === 'Ledgerly';
+      }, { timeout: 5000 }).catch(() => {});
     } else if (s.act === 'drawer') {
       await p.click('[data-nav-more]');
     } else if (s.act === 'tip') {

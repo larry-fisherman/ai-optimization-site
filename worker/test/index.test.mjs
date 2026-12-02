@@ -93,3 +93,23 @@ test('cleanup (12B): a processing row goes stale an hour after its last claim (c
   const statuses = (await db.prepare('SELECT id, status FROM audit_requests ORDER BY id').all()).results.map(r => r.status);
   assert.deepEqual(statuses, ['stale', 'processing', 'stale', 'processing', 'stale', 'sent']);
 });
+
+test('the sources route (12E): a customer-only GET, not Origin-exempt; signed out, the router answers before the handler', async () => {
+  const r = routes['/api/dashboard/sources'];
+  assert.ok(r, 'registered');
+  assert.deepEqual(r.methods, ['GET']);
+  assert.equal(r.auth, true);
+  assert.ok(!r.owner && !r.skipOrigin);
+  assert.equal((await worker.fetch(req('/api/dashboard/sources', { method: 'POST', headers: { Origin: 'https://site.test' } }), {}, {})).status, 405);
+  assert.equal((await worker.fetch(req('/api/dashboard/sources'), {}, {})).status, 503, 'sign-in not configured');
+});
+
+test('the crawlers route (12G): a customer-only GET, not Origin-exempt; signed out, the router answers before the handler', async () => {
+  const r = routes['/api/dashboard/crawlers'];
+  assert.ok(r, 'registered');
+  assert.deepEqual(r.methods, ['GET']);
+  assert.equal(r.auth, true);
+  assert.ok(!r.owner && !r.skipOrigin);
+  assert.equal((await worker.fetch(req('/api/dashboard/crawlers', { method: 'POST', headers: { Origin: 'https://site.test' } }), {}, {})).status, 405);
+  assert.equal((await worker.fetch(req('/api/dashboard/crawlers'), {}, {})).status, 503, 'sign-in not configured');
+});

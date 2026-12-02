@@ -50,8 +50,9 @@ function fakeDb() {
           if (row) Object.assign(row, { status: 'processing', claimed_at: claimedAt });
           return { meta: { changes: row ? 1 : 0 } };
         }
-        if (/^UPDATE audit_requests SET status = 'failed' WHERE id = \? AND status IN \('pending', 'processing'\)/.test(sql)) {
-          const row = state.rows.find(r => r.id === a[0] && (r.status === 'pending' || r.status === 'processing'));
+        // The dead letter (Phase 12B re-review): pending, or processing without a claim younger than the cutoff.
+        if (/^UPDATE audit_requests SET status = 'failed'\s+WHERE id = \? AND \(status = 'pending' OR \(status = 'processing' AND \(claimed_at IS NULL OR claimed_at < \?\)\)\)/.test(sql)) {
+          const row = state.rows.find(r => r.id === a[0] && (r.status === 'pending' || (r.status === 'processing' && (r.claimed_at == null || r.claimed_at < a[1]))));
           if (row) row.status = 'failed';
           return { meta: { changes: row ? 1 : 0 } };
         }
@@ -771,8 +772,11 @@ test('claim: two deliveries of the same message, at the same time, send one emai
   assert.equal(failing.acked, false);
   assert.deepEqual(failing.retried, { delaySeconds: 60 });
   assert.equal(db3.state.rows[0].status, 'processing');
-  // The dead letter fails a processing row too.
-  assert.equal(await handleAuditDeadLetter(env2, { kind: 'audit', id: 1 }), 'failed');
+  // The dead letter leaves a processing row with a claim younger than 10 minutes alone (12B re-review: the nightly
+  // cleanup marks it stale if the claim was lost), and fails one whose claim is older.
+  assert.equal(await handleAuditDeadLetter(env2, { kind: 'audit', id: 1 }), 'skipped');
+  assert.equal(db2.state.rows[0].status, 'processing');
+  assert.equal(await handleAuditDeadLetter(env2, { kind: 'audit', id: 1 }, { now: db2.state.rows[0].claimed_at + 11 * 60000 }), 'failed');
   assert.equal(db2.state.rows[0].status, 'failed');
 });
 
@@ -958,7 +962,9 @@ test('reclaim (12B review): a crashed delivery\'s redelivery is handed back, not
   assert.equal(resendCalls(calls).filter(m => m.to[0] === 'Jo.Smith+news@Gmail.com').length, 1);
 
   // Out of deliveries: the last one (attempt 4) still finds a fresh claim and is handed back, so Cloudflare moves the
-  // message to the dead-letter queue, whose consumer marks the processing row failed.
+  // message to the dead-letter queue. Its consumer acks it but leaves a row whose claim is younger than 10 minutes
+  // alone (12B re-review; the nightly cleanup marks it stale an hour after the claim if nothing finishes it); a
+  // dead letter that arrives once the claim is older marks the processing row failed.
   const db2 = fakeDb();
   const env2 = { ...ENV_BASE, DB: db2, AUDIT_QUEUE: fakeRunQueue() };
   await handleAudit(post(good()), env2, { waitUntil() {} }, { fetch: fakeFetch([]), now: T });
@@ -970,6 +976,10 @@ test('reclaim (12B review): a crashed delivery\'s redelivery is handed back, not
   const dead = fakeMessage(body, 1);
   await handleQueue({ queue: 'legible-audits-dlq', messages: [dead] }, env2, {}, { now: T + 400000 });
   assert.ok(dead.acked);
+  assert.equal(db2.state.rows[0].status, 'processing', 'a young claim is left for its delivery or the nightly stale rule');
+  const later = fakeMessage(body, 1);
+  await handleQueue({ queue: 'legible-audits-dlq', messages: [later] }, env2, {}, { now: T + 300000 + 600001 });
+  assert.ok(later.acked);
   assert.equal(db2.state.rows[0].status, 'failed');
   // A row claimed before migration 0012 (no claimed_at) is acked as before.
   const db3 = fakeDb();
@@ -1009,4 +1019,21 @@ test('spend (12B review): a superseded delivery\'s spend still counts, and the w
   assert.equal(await b, 'sent');
   assert.equal(resendCalls(calls).filter(m => m.to[0] === 'Jo.Smith+news@Gmail.com').length, 1);
   assert.equal(db.state.rows[0].cost_micros, 4 * perQuestion, 'both deliveries\' two questions');
+});
+
+test('dead letter (12B re-review): pending fails; processing fails only without a claim or with one 10 minutes old or older; a young claim is acked and left alone', async () => {
+  const T = Date.UTC(2026, 10, 25, 12, 0, 0);
+  const db = fakeDb();
+  const row = (id, status, claimed_at) => ({ id, email: 'x', normalised_email: `x${id}`, url: 'https://acme.example.com/', created_at: T - 3600000, status, claimed_at });
+  db.state.rows.push(row(1, 'pending', null), row(2, 'processing', null), row(3, 'processing', T - 11 * 60000), row(4, 'processing', T - 5 * 60000), row(5, 'sent', T - 5 * 60000));
+  const env = { ...ENV_BASE, DB: db };
+  const out = [];
+  for (const id of [1, 2, 3, 4, 5]) {
+    const m = fakeMessage({ kind: 'audit', id });
+    await handleQueue({ queue: 'legible-audits-dlq', messages: [m] }, env, {}, { now: T });
+    assert.ok(m.acked, String(id));
+    out.push(db.state.rows[id - 1].status);
+  }
+  assert.deepEqual(out, ['failed', 'failed', 'failed', 'processing', 'sent']);
+  assert.equal(await handleAuditDeadLetter(env, { kind: 'audit', id: 4 }, { now: T }), 'skipped');
 });

@@ -8,6 +8,7 @@
 //   { kind: 'report', brandId, month }          one brand's monthly summary (worker/lib/monthly.js), month YYYY-MM
 //   { kind: 'report-notice', month }            the owner's list of that month's drafts (monthly.js)
 //   { kind: 'audit', id }                        one free preview request to make and email (audit.js, Phase 12A-2)
+//   { kind: 'crawler', brandId }                 one brand's weekly robots.txt check (crawlers.js, Phase 12G)
 // Either may carry `retry: true` (an owner's `trigger daily --retry`): such a check replaces an existing
 // `failed` or `skipped` row for its prompt, engine and day. An `ok` row is never replaced.
 //
@@ -19,16 +20,23 @@
 // stored skipped (no_search) without a call; a failed search is stored failed. Nothing is ever asked without search.
 // Starter accounts are checked on their check days only (CHECK_DAYS_STARTER, Phase 12A-3): on another day the
 // fan-out sends nothing for them. Growth, Pro and Enterprise are checked every day.
+// Google AI Overviews (Phase 12D, engine 'aioverview', worker/lib/engines/google.js): one provider call per check (two
+// with SerpApi's follow-up). Before calling, the month's Google calls across every account (usage_daily.calls, this
+// UTC month) are read with the check itself; at or over GOOGLE_MONTHLY_CALL_LIMIT the check is stored skipped (quota)
+// without a call. When Google shows no AI Overview the check is stored skipped (not_shown) with the call's cost and
+// counted in daily_rollups.not_shown (migrations/0013_google.sql). Neither is ever a result or "Not named".
 // Nothing here logs a prompt, an answer or a key.
 import { RUN_STATUSES, canRun, limitsFor, enginesFor, capOf, costCapUsd, promptWithinLimit, isCheckDay, runsFor, DAY_SPEND_SQL, daySpendArgs } from './plans.js';
 import { ENGINES, ENGINE_IDS, engineById, configured } from './engines/index.js';
 import { estimateCostMicros } from './engines/pricing.js';
+import { googleCallLimit, ENGINE as GOOGLE_ENGINE } from './engines/google.js';
 import { isMentionedAny, isRecognisedSearch, extractNames, firstMentionIndex } from './findings.js';
 import { sendEmail } from './resend.js';
 import { escapeHtml } from './report.js';
 import { handleReportMessage, handleReportNotice, handleReportDeadLetter } from './monthly.js';
 import { extractNamesAI } from './names.js';
 import { handleAuditMessage, handleAuditDeadLetter } from './audit.js';
+import { handleCrawlerMessage } from './crawlers.js';
 
 export const CRON_CLEANUP = '0 3 * * *';
 export const CRON_DAILY = '0 6 * * *';
@@ -198,7 +206,8 @@ export async function handleFanout(env, body) {
 // The prompt with its brand and account, the row this check already has (its id and status, or NULL), the
 // account's spend this month and everyone's spend today. The month sum names the engines so it can use
 // usage_daily's primary key. Today's spend adds the free previews requested that UTC day (audit_requests.cost_micros,
-// Phase 12B), in the same query, so DAILY_SPEND_CAP_USD covers both.
+// Phase 12B), in the same query, so DAILY_SPEND_CAP_USD covers both. google_month_calls (Phase 12D): the Google AI
+// Overviews provider calls of every account this UTC month, on usage_daily's day index, for GOOGLE_MONTHLY_CALL_LIMIT.
 const CHECK_SQL = `SELECT p.id AS prompt_id, p.kind, p.text, p.active AS prompt_active,
     b.id AS brand_id, b.name, b.domain, b.aliases_json, b.active AS brand_active,
     a.id AS account_id, a.status, a.tier, a.limits_json,
@@ -206,29 +215,33 @@ const CHECK_SQL = `SELECT p.id AS prompt_id, p.kind, p.text, p.active AS prompt_
     (SELECT c.status FROM checks c WHERE c.prompt_id = p.id AND c.engine = ? AND c.run_date = ?) AS done_status,
     (SELECT COALESCE(SUM(u.cost_micros), 0) FROM usage_daily u
       WHERE u.account_id = a.id AND u.engine IN (${ENGINE_IDS.map(() => '?').join(', ')}) AND u.day >= ? AND u.day <= ?) AS month_micros,
-    ${DAY_SPEND_SQL} AS day_micros
+    ${DAY_SPEND_SQL} AS day_micros,
+    (SELECT COALESCE(SUM(g.calls), 0) FROM usage_daily g WHERE g.engine = '${GOOGLE_ENGINE}' AND g.day >= ? AND g.day <= ?) AS google_month_calls
   FROM prompts p JOIN brands b ON b.id = p.brand_id JOIN accounts a ON a.id = p.account_id
   WHERE p.id = ?`;
 
 const loadCheck = (env, promptId, engine, day) => env.DB.prepare(CHECK_SQL)
-  .bind(engine, day, engine, day, ...ENGINE_IDS, `${day.slice(0, 8)}01`, day, ...daySpendArgs(day), promptId).first();
+  .bind(engine, day, engine, day, ...ENGINE_IDS, `${day.slice(0, 8)}01`, day, ...daySpendArgs(day), `${day.slice(0, 8)}01`, day, promptId).first();
 
 // The run columns (migrations/0012_runs.sql): answers asked, ok, named, recognised and cited, answer 1's position
 // and the position sum and count over the ok answers.
 const INSERT_CHECK = 'INSERT INTO checks (account_id, brand_id, prompt_id, engine, run_date, model, status, error, answer, named, recognised, latency_ms, cost_micros, names_source, names_cost_micros, mode, citations_json, cited, ' +
-  'runs, runs_ok, runs_named, runs_recognised, runs_cited, position, position_sum, position_n, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)';
+  'runs, runs_ok, runs_named, runs_recognised, runs_cited, position, position_sum, position_n, cited_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)';
 // Answers 2..N (Phase 12B), tied to the check row the same batch inserts.
-const INSERT_RUN = 'INSERT INTO check_runs (check_id, run_no, status, error, answer, named, recognised, position, citations_json, cited, latency_ms, cost_micros, names_source, names_cost_micros, created_at) ' +
-  'VALUES ((SELECT id FROM checks WHERE prompt_id = ? AND engine = ? AND run_date = ?), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)';
+// cited_json (migrations/0013, Phase 12E), on both tables: the sources the answer actually cited (the engine's
+// citedSources), beside citations_json (every source returned with it). NULL when there is no ok answer.
+const INSERT_RUN = 'INSERT INTO check_runs (check_id, run_no, status, error, answer, named, recognised, position, citations_json, cited, latency_ms, cost_micros, names_source, names_cost_micros, cited_json, created_at) ' +
+  'VALUES ((SELECT id FROM checks WHERE prompt_id = ? AND engine = ? AND run_date = ?), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)';
 const INSERT_MENTION = 'INSERT INTO mentions (check_id, brand_id, run_date, name, tracked, run_no, position) VALUES ((SELECT id FROM checks WHERE prompt_id = ? AND engine = ? AND run_date = ?), ?, ?, ?, ?, ?, ?)';
 const UPSERT_USAGE = 'INSERT INTO usage_daily (account_id, engine, day, calls, cost_micros) VALUES (?, ?, ?, ?, ?) ' +
   'ON CONFLICT(account_id, engine, day) DO UPDATE SET calls = calls + excluded.calls, cost_micros = cost_micros + excluded.cost_micros';
 // The search_* counters and cited count ok search-mode checks only, except search_failed and search_skipped
 // (migrations/0009), which count the failed and skipped search-mode rows; the others count both modes. The *_runs
 // and position counters (migrations/0012) count the ok answers of ok search-mode checks; the others count answer 1.
+// not_shown (migrations/0013) counts the skipped not_shown rows (Google showed no AI Overview).
 const UPSERT_ROLLUP = 'INSERT INTO daily_rollups (brand_id, engine, day, category_checks, named, brand_checks, recognised, failed, skipped, ' +
   'search_category_checks, search_named, search_brand_checks, search_recognised, cited, search_failed, search_skipped, ' +
-  'category_runs, named_runs, brand_runs, recognised_runs, cited_runs, position_sum, position_n) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ' +
+  'category_runs, named_runs, brand_runs, recognised_runs, cited_runs, position_sum, position_n, not_shown) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ' +
   'ON CONFLICT(brand_id, engine, day) DO UPDATE SET category_checks = category_checks + excluded.category_checks, named = named + excluded.named, ' +
   'brand_checks = brand_checks + excluded.brand_checks, recognised = recognised + excluded.recognised, failed = failed + excluded.failed, skipped = skipped + excluded.skipped, ' +
   'search_category_checks = search_category_checks + excluded.search_category_checks, search_named = search_named + excluded.search_named, ' +
@@ -236,7 +249,7 @@ const UPSERT_ROLLUP = 'INSERT INTO daily_rollups (brand_id, engine, day, categor
   'search_failed = search_failed + excluded.search_failed, search_skipped = search_skipped + excluded.search_skipped, ' +
   'category_runs = category_runs + excluded.category_runs, named_runs = named_runs + excluded.named_runs, brand_runs = brand_runs + excluded.brand_runs, ' +
   'recognised_runs = recognised_runs + excluded.recognised_runs, cited_runs = cited_runs + excluded.cited_runs, ' +
-  'position_sum = position_sum + excluded.position_sum, position_n = position_n + excluded.position_n';
+  'position_sum = position_sum + excluded.position_sum, position_n = position_n + excluded.position_n, not_shown = not_shown + excluded.not_shown';
 
 // Stores one check with its mentions and counts in one batch (one transaction). The check row is a plain
 // INSERT: a second delivery of the same message breaks the unique key, the whole batch rolls back and nothing
@@ -248,7 +261,8 @@ const UPSERT_ROLLUP = 'INSERT INTO daily_rollups (brand_id, engine, day, categor
 // Phase 12B: `outcome.runs` ({ asked, ok, named, recognised, cited, position, positionSum, positionN }) fills the
 // run columns (absent: NULL, a row stored without asking); `outcome.extraRuns` are answers 2..N for check_runs;
 // each mention carries its runNo and position; `outcome.calls` and `outcome.usageMicros` are every answer's calls
-// and cost for usage_daily (by default 1 call and the row's cost_micros).
+// and cost for usage_daily (by default 1 call and the row's cost_micros). `outcome.recordCalls` (Phase 12D) writes the
+// usage row even at no cost: a not_shown Google check on the free plan made calls that the monthly limit must count.
 async function storeCheck(env, row, engine, day, outcome, now, replace = null) {
   const db = env.DB;
   const ok = outcome.status === 'ok';
@@ -262,9 +276,10 @@ async function storeCheck(env, row, engine, day, outcome, now, replace = null) {
     // The search_ counter too, when the row being replaced was a search-mode one.
     statements.push(
       db.prepare(`UPDATE daily_rollups SET ${column} = MAX(${column} - 1, 0),
-          search_${column} = MAX(search_${column} - (SELECT COUNT(*) FROM checks WHERE id = ? AND status = ? AND mode = 'search'), 0)
+          search_${column} = MAX(search_${column} - (SELECT COUNT(*) FROM checks WHERE id = ? AND status = ? AND mode = 'search'), 0),
+          not_shown = MAX(not_shown - (SELECT COUNT(*) FROM checks WHERE id = ? AND status = 'skipped' AND error = 'not_shown'), 0)
         WHERE brand_id = ? AND engine = ? AND day = ? AND EXISTS (SELECT 1 FROM checks WHERE id = ? AND status = ?)`)
-        .bind(replace.id, replace.status, row.brand_id, engine, day, replace.id, replace.status),
+        .bind(replace.id, replace.status, replace.id, row.brand_id, engine, day, replace.id, replace.status),
       db.prepare('DELETE FROM mentions WHERE check_id = (SELECT id FROM checks WHERE id = ? AND status = ?)').bind(replace.id, replace.status),
       // A failed or skipped row stores no other answers; the guard keeps the child-first order if one ever does.
       db.prepare('DELETE FROM check_runs WHERE check_id = (SELECT id FROM checks WHERE id = ? AND status = ?)').bind(replace.id, replace.status),
@@ -279,20 +294,22 @@ async function storeCheck(env, row, engine, day, outcome, now, replace = null) {
       outcome.mode ?? null, outcome.citations ? JSON.stringify(outcome.citations) : null, outcome.cited ?? null,
       runs ? runs.asked : null, runs ? runs.ok : null, runs ? runs.named ?? null : null, runs ? runs.recognised ?? null : null,
       runs ? runs.cited ?? null : null, runs ? runs.position ?? null : null, runs ? runs.positionSum ?? null : null, runs ? runs.positionN ?? null : null,
+      outcome.citedSources ? JSON.stringify(outcome.citedSources) : null,
       now,
     ),
   );
   for (const r of outcome.extraRuns || []) {
     statements.push(db.prepare(INSERT_RUN).bind(
       row.prompt_id, engine, day, r.runNo, r.status, r.error ?? null, r.answer ?? null, r.named ?? null, r.recognised ?? null, r.position ?? null,
-      r.citations ? JSON.stringify(r.citations) : null, r.cited ?? null, r.latencyMs ?? null, r.costMicros ?? 0, r.namesSource ?? null, r.namesCostMicros ?? null, now,
+      r.citations ? JSON.stringify(r.citations) : null, r.cited ?? null, r.latencyMs ?? null, r.costMicros ?? 0, r.namesSource ?? null, r.namesCostMicros ?? null,
+      r.citedSources ? JSON.stringify(r.citedSources) : null, now,
     ));
   }
   for (const m of outcome.mentions || []) {
     statements.push(db.prepare(INSERT_MENTION).bind(row.prompt_id, engine, day, row.brand_id, day, m.name, m.tracked ? 1 : 0, m.runNo ?? 1, m.position ?? null));
   }
   // A billed call counts toward usage (and both spend caps) even when its answer is not used (no_search_used).
-  if (ok || usageMicros > 0) statements.push(db.prepare(UPSERT_USAGE).bind(row.account_id, engine, day, outcome.calls ?? 1, usageMicros));
+  if (ok || usageMicros > 0 || outcome.recordCalls === true) statements.push(db.prepare(UPSERT_USAGE).bind(row.account_id, engine, day, outcome.calls ?? 1, usageMicros));
   statements.push(db.prepare(UPSERT_ROLLUP).bind(
     row.brand_id, engine, day,
     ok && category ? 1 : 0, ok && category && outcome.named ? 1 : 0,
@@ -305,6 +322,7 @@ async function storeCheck(env, row, engine, day, outcome, now, replace = null) {
     searched && category && runs ? runs.ok : 0, searched && category && runs ? runs.named || 0 : 0,
     searched && !category && runs ? runs.ok : 0, searched && !category && runs ? runs.recognised || 0 : 0,
     searched && runs ? runs.cited || 0 : 0, searched && runs ? runs.positionSum || 0 : 0, searched && runs ? runs.positionN || 0 : 0,
+    outcome.status === 'skipped' && outcome.error === 'not_shown' ? 1 : 0,
   ));
   try {
     await db.batch(statements);
@@ -418,6 +436,11 @@ export async function handleCheck(env, body, message, deps = {}) {
   // An engine that cannot search is never asked: its row is skipped (no_search), never a plain answer.
   if (client.search !== true) return store({ status: 'skipped', error: 'no_search' });
   if (!configured(env, engine)) return store({ status: 'skipped', error: 'unconfigured' });
+  // Google AI Overviews: the month's provider calls against GOOGLE_MONTHLY_CALL_LIMIT (empty or 0: no limit).
+  if (engine === GOOGLE_ENGINE) {
+    const limit = googleCallLimit(env);
+    if (limit > 0 && (Number(row.google_month_calls) || 0) >= limit) return store({ status: 'skipped', error: 'quota' });
+  }
 
   // Other names are kept for category prompts only: a question about the brand itself is often answered with
   // a list of its services, which are not other businesses. So a brand prompt needs no competitor list.
@@ -454,6 +477,8 @@ export async function handleCheck(env, body, message, deps = {}) {
     const { result, latencyMs } = s.value;
     if (!result) return { kind: 'unconfigured', latencyMs };
     const costMicros = estimateCostMicros(engine, result.pricedAs || result.model, result.usage, result.searches);
+    // Google showed no AI Overview (Phase 12D): the call was made and is kept with its cost, never counted as a result.
+    if (result.notShown === true) return { kind: 'not_shown', model: result.model, latencyMs, costMicros, calls: result.calls };
     // An answer the engine reports it gave without searching (searched === false) is not a web search answer: it is
     // kept with its cost, never counted as a result.
     if (result.searched === false) return { kind: 'no_search_used', model: result.model, latencyMs, costMicros };
@@ -461,8 +486,18 @@ export async function handleCheck(env, body, message, deps = {}) {
   });
   const oks = answers.filter(a => a.kind === 'ok');
   const billed = answers.reduce((n, a) => n + (a.costMicros || 0), 0);
+  // Provider calls for usage_daily: one per answer asked, except where a client reports its own count (Google: two
+  // with SerpApi's follow-up). A failed answer counts its one call, as before.
+  const callCount = a => (a.kind === 'ok' && Number.isInteger(a.result.calls) && a.result.calls > 0 ? a.result.calls
+    : Number.isInteger(a.calls) && a.calls > 0 ? a.calls : 1);
+  const calls = answers.reduce((n, a) => n + callCount(a), 0);
 
   if (!oks.length) {
+    const hidden = answers.find(a => a.kind === 'not_shown');
+    if (hidden) {
+      return store({ status: 'skipped', error: 'not_shown', model: hidden.model, latencyMs: hidden.latencyMs, costMicros: billed,
+        calls, recordCalls: true, runs: { asked: runs, ok: 0 } });
+    }
     const unused = answers.find(a => a.kind === 'no_search_used');
     if (unused) {
       return store({ status: 'skipped', error: 'no_search_used', model: unused.model, latencyMs: unused.latencyMs, costMicros: billed,
@@ -497,6 +532,7 @@ export async function handleCheck(env, body, message, deps = {}) {
       recognised: category ? null : (isRecognisedSearch(result.answer, brand, Array.isArray(result.citedSources) ? result.citedSources : []) ? 1 : 0),
       position: positions ? positions.brand : null,
       citations,
+      citedSources: Array.isArray(result.citedSources) ? result.citedSources : [],
       cited: citedBrand(citations, row.domain),
       latencyMs: a.latencyMs,
       costMicros: a.costMicros + (found[i] ? found[i].costMicros : 0),
@@ -512,7 +548,7 @@ export async function handleCheck(env, body, message, deps = {}) {
     if (a.kind === 'ok') {
       const r = read[oks.indexOf(a)];
       return { runNo, status: 'ok', answer: r.answer, named: r.named, recognised: r.recognised, position: r.position,
-        citations: r.citations, cited: r.cited, latencyMs: r.latencyMs, costMicros: r.costMicros, namesSource: r.namesSource, namesCostMicros: r.namesCostMicros };
+        citations: r.citations, citedSources: r.citedSources, cited: r.cited, latencyMs: r.latencyMs, costMicros: r.costMicros, namesSource: r.namesSource, namesCostMicros: r.namesCostMicros };
     }
     if (a.kind === 'failed') return { runNo, status: 'failed', error: a.error, latencyMs: a.latencyMs };
     return { runNo, status: 'skipped', error: a.kind, latencyMs: a.latencyMs, costMicros: a.costMicros || 0 };
@@ -531,10 +567,11 @@ export async function handleCheck(env, body, message, deps = {}) {
     namesSource: one.namesSource,
     namesCostMicros: one.namesCostMicros,
     citations: one.citations,
+    citedSources: one.citedSources,
     cited: one.cited,
     mentions: read.flatMap((r, i) => r.names.map(m => ({ ...m, runNo: ordered.indexOf(oks[i]) + 1 }))),
     extraRuns,
-    calls: runs,
+    calls,
     usageMicros: billed + found.reduce((n, f) => n + (f ? f.costMicros : 0), 0),
     runs: {
       asked: runs,
@@ -556,7 +593,7 @@ export async function handleDeadLetter(env, body, deps = {}) {
   const now = deps.now || Date.now();
   const kind = body && typeof body.kind === 'string' ? body.kind.slice(0, 20) : 'unknown';
   if (kind === 'report') return handleReportDeadLetter(env, body, deps);
-  if (kind === 'audit') return handleAuditDeadLetter(env, body);
+  if (kind === 'audit') return handleAuditDeadLetter(env, body, deps);
   if (kind !== 'check') {
     console.error('dead_letter', kind);
     return 'logged';
@@ -591,6 +628,7 @@ export async function handleQueue(batch, env, ctx, deps = {}) {
       else if (body.kind === 'report') result = await handleReportMessage(env, body, deps);
       else if (body.kind === 'report-notice') result = await handleReportNotice(env, body, deps);
       else if (body.kind === 'audit') result = await handleAuditMessage(env, body, deps, message);
+      else if (body.kind === 'crawler') result = await handleCrawlerMessage(env, body, deps);
       else console.error('queue_unknown_kind');
       if (result !== 'retry') message.ack();
     } catch (e) {
@@ -611,7 +649,7 @@ const megabytes = bytes => `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 export async function buildDigest(env, now = Date.now(), day = dayOf(now - DAY_MS)) {
   const db = env.DB;
   const dayStart = Date.parse(`${day}T00:00:00Z`);
-  const [byStatus, pages, total, spend, names, searched, stale, previews] = await db.batch([
+  const [byStatus, pages, total, spend, names, searched, stale, previews, google] = await db.batch([
     db.prepare('SELECT engine, status, error, COUNT(*) AS n FROM checks WHERE run_date = ? GROUP BY engine, status, error').bind(day),
     // Whole-number division: the page size is written into the SQL, because a bound number would make it a real.
     db.prepare(`SELECT COALESCE(SUM((n + ${FANOUT_PAGE - 1}) / ${FANOUT_PAGE}), 0) AS pages FROM (SELECT COUNT(DISTINCT prompt_id) AS n FROM checks WHERE run_date = ? GROUP BY brand_id)`)
@@ -637,6 +675,10 @@ export async function buildDigest(env, now = Date.now(), day = dayOf(now - DAY_M
     // toward DAILY_SPEND_CAP_USD with the checks' spend, as each check reads it.
     db.prepare('SELECT COALESCE(SUM(cost_micros), 0) AS micros FROM audit_requests WHERE created_at >= ? AND created_at < ?')
       .bind(dayStart, dayStart + DAY_MS),
+    // Google AI Overviews (Phase 12D): the provider calls of the digested day's UTC month so far, every account, as
+    // GOOGLE_MONTHLY_CALL_LIMIT counts them.
+    db.prepare(`SELECT COALESCE(SUM(calls), 0) AS calls FROM usage_daily WHERE engine = '${GOOGLE_ENGINE}' AND day >= ? AND day <= ?`)
+      .bind(`${day.slice(0, 8)}01`, day),
   ]);
   let leftOut = null;
   let planned = null;
@@ -685,6 +727,16 @@ export async function buildDigest(env, now = Date.now(), day = dayOf(now - DAY_M
   lines.push(`Skipped, engine not configured: ${unconfigured}`);
   lines.push(`Skipped, engine cannot search (no_search): ${noSearch}`);
   lines.push(`Skipped, answered without searching (no_search_used): ${noSearchUsed}`);
+  // Google AI Overviews (Phase 12D), while it is configured or has rows or calls: the month's calls against the limit,
+  // and the day's checks without an overview and those skipped at the limit.
+  const googleCalls = Number(google.results[0] && google.results[0].calls) || 0;
+  const googleRows = count(GOOGLE_ENGINE, () => true);
+  if (googleRows || googleCalls || configured(env, GOOGLE_ENGINE)) {
+    const limit = googleCallLimit(env);
+    lines.push(`Google AI Overviews calls this month (UTC, all accounts): ${googleCalls} of ${limit > 0 ? `GOOGLE_MONTHLY_CALL_LIMIT ${limit}` : 'no limit (GOOGLE_MONTHLY_CALL_LIMIT is empty or 0)'}; `
+      + `on ${day}: no AI Overview shown ${count(GOOGLE_ENGINE, r => r.status === 'skipped' && r.error === 'not_shown')}, `
+      + `skipped at the monthly limit (quota) ${count(GOOGLE_ENGINE, r => r.status === 'skipped' && r.error === 'quota')}`);
+  }
   // The spend line and the warning count the day's free previews too (Phase 12B), as the daily cap does.
   const previewMicros = Number(previews.results[0] && previews.results[0].micros) || 0;
   const daySpend = spendTotal + previewMicros;

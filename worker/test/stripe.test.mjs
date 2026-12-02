@@ -31,7 +31,7 @@ test('tier allow-list', () => {
   assert.equal(tierConfig(ENV, 'enterprise'), null);
   assert.equal(tierConfig({ ...ENV, STRIPE_PRICE_GROWTH: '' }, 'growth'), null);
   assert.equal(tierConfig({ ...ENV, STRIPE_SECRET_KEY: '' }, 'starter'), null);
-  assert.deepEqual(tierConfig(ENV, 'pro'), { tier: 'pro', name: 'Pro', cents: 34900, price: 'price_pro_fake' });
+  assert.deepEqual(tierConfig(ENV, 'pro'), { tier: 'pro', name: 'Pro', cents: 44900, price: 'price_pro_fake' });
 });
 
 test('checkout params always enable automatic tax and tax ID collection', () => {

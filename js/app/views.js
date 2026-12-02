@@ -4,7 +4,9 @@
 // - Overview: a row of figures (named, recognised and your site cited), the history
 //   chart with the most frequent other names beside it, and a card per AI assistant;
 // - Results by question: the question by assistant table and the answers sheet;
-// - Sources and citations: "Your site cited as a source", per assistant and per question;
+// - Sources and citations: "Your site cited as a source", per assistant and per question; "Why them, not me?"
+//   (Phase 12E); "Can AI crawlers read your site?" (Phase 12G, GET /api/dashboard/crawlers, loaded when the section is
+//   first shown for a brand);
 // - Competitors and other names: the competitors listed and the other names;
 // - Your questions: the question editor (js/app/setup.js, Phase 11A-2), or the read-only list in an owner view or
 //   while the subscription is not active;
@@ -22,7 +24,10 @@
 // - AI assistants are always shown in plan order (the order the API sends, Claude first) with the D1a labels: the
 //   long label ("ChatGPT (via API)") where there is room, the short one ("ChatGPT") in the table's column headers,
 //   with the footnote under the table.
-// - Counts, never rates.
+// - Counts, and since Phase 12C rates beside them: "46 of 90 answers · 51%". Percentages are rendered by script only
+//   (never written into a page), always next to the counts they come from. Since Phase 12B a question is asked
+//   several times per check (RUNS_PER_CHECK); the API's answer fields count every answer, and a row from before
+//   that is one answer. Rows without those fields (an older Worker) are shown as counts of checks, as before.
 // - The view lives in the query string so a reload keeps it: `brand` (an id), `range` (7d, 30d, 90d, 12m) and
 //   `section` (D20), read through URLSearchParams in one place
 //   (readState). Filters write it with history.replaceState; a section change adds a history entry with
@@ -40,7 +45,8 @@ import { mountAccountMenu } from './account.js';
 import { initShell } from './shell.js';
 import { initSetup } from './setup.js';
 import { PAUSED_TEXT } from './setup-data.js';
-import { chartKindRows, chartKindTotals, chartPoints, formatDay, historyChart, joinList, cleanCheckDays, checkDaysWords, checkDayOr } from './chart.js';
+import { chartKindRows, chartKindTotals, chartPoints, formatDay, historyChart, joinList, cleanCheckDays, checkDaysWords, checkDayOr,
+  ratePercent, answersPerQuestion, multiRunLabel } from './chart.js';
 
 export { formatDay };
 export const PLANS = Object.freeze({ starter: 'Starter', growth: 'Growth', pro: 'Pro', enterprise: 'Enterprise' });
@@ -189,15 +195,33 @@ export function inPlanOrder(rows, engines) {
   return (rows || []).filter(r => order.includes(r.engine)).sort((a, b) => order.indexOf(a.engine) - order.indexOf(b.engine));
 }
 
-// "1 failed check and 2 skipped checks" as "Not counted: …", or '' when there are none.
+// "1 failed check and 2 skipped checks" as "Not counted: …", or '' when there are none. Google AI Overviews' skips
+// (Phase 12D: notShown, Google showed no AI Overview; quota, the monthly Google limit) are counted apart (googleLines),
+// so they are left out here.
 export function notCountedLine(t) {
   const problems = [];
+  const skipped = Math.max(0, (Number(t.skipped) || 0) - (Number(t.notShown) || 0) - (Number(t.quota) || 0));
   if (t.failed) problems.push(t.failed === 1 ? '1 failed check' : `${t.failed} failed checks`);
-  if (t.skipped) problems.push(t.skipped === 1 ? '1 skipped check' : `${t.skipped} skipped checks`);
+  if (skipped) problems.push(skipped === 1 ? '1 skipped check' : `${skipped} skipped checks`);
   return problems.length ? 'Not counted: ' + joinList(problems) : '';
 }
 
 const num = v => Number(v) || 0;
+
+// Google AI Overviews (Phase 12D): the lines its card adds, counted apart from the results and never as "Not named"
+// (wording items 12D-01 to 12D-03): "Google showed an AI Overview for 12 of 15 checks" (checks with an overview out of
+// those Google was searched for; left out when there were none), "No AI Overview shown: 3" and "Not checked (monthly
+// Google limit): 0". [] for every other engine, unless its row somehow carries such skips.
+export const GOOGLE_ENGINE = 'aioverview';
+export function googleLines(t) {
+  if (!t || (t.engine !== GOOGLE_ENGINE && !num(t.notShown) && !num(t.quota))) return [];
+  const shown = num(t.categoryChecks) + num(t.brandChecks);
+  const searched = shown + num(t.notShown);
+  const lines = [];
+  if (searched) lines.push(`Google showed an AI Overview for ${shown} of ${searched} ${searched === 1 ? 'check' : 'checks'}`);
+  lines.push(`No AI Overview shown: ${num(t.notShown)}`, `Not checked (monthly Google limit): ${num(t.quota)}`);
+  return lines;
+}
 
 // The overview's totals rows are web search counts (Phase 12A-2): categoryChecks, named, brandChecks, recognised,
 // cited, failed, skipped. How many search answers a row holds: its category and brand checks.
@@ -224,8 +248,22 @@ export function cardLines(t) {
 }
 
 // An engine card: a row per kind of question (its label and "Named in N of M checks"), its "Not counted" line and
-// the cited line. Counts only. { rows: [{ label, value }], notCounted, cited }.
+// the cited line. { rows: [{ label, value }], notCounted, cited }. Phase 12C: with answer counts, "Named in 46 of 90
+// answers · 51%" and the cited line over answers, plus `position` ("Average position 2.1 when named", '' for none).
 export function cardSummary(t) {
+  if (hasAnswers(t)) {
+    const value = (n, total, verb) => (total ? `${verb} in ${n} of ${total} ${total === 1 ? 'answer' : 'answers'} · ${ratePercent(n, total)}%` : 'No answers in this period');
+    return {
+      rows: [
+        { label: 'Questions about your field', value: value(num(t.namedAnswers), num(t.categoryAnswers), 'Named') },
+        { label: 'Questions about your brand', value: value(num(t.recognisedAnswers), num(t.brandAnswers), 'Recognised') },
+      ],
+      position: positionLine(t.positionSum, t.positionN),
+      notCounted: notCountedLine(t),
+      google: googleLines(t),
+      cited: citedLineOf(num(t.citedAnswers), num(t.answers)),
+    };
+  }
   const value = (n, total, verb) => (total ? `${verb} in ${n} of ${total} ${total === 1 ? 'check' : 'checks'}` : 'No checks in this period');
   return {
     rows: [
@@ -233,19 +271,50 @@ export function cardSummary(t) {
       { label: 'Questions about your brand', value: value(num(t.recognised), num(t.brandChecks), 'Recognised') },
     ],
     notCounted: notCountedLine(t),
+    google: googleLines(t),
     cited: citedLineOf(num(t.cited), searchAnswers(t)),
   };
 }
 
+// Phase 12C: whether a totals or daily row carries the answer counts (GET /api/dashboard/overview since 12C).
+export const hasAnswers = t => !!t && typeof t.answers === 'number';
+// An average position as text, one decimal at most: 2 -> '2', 2.25 -> '2.3'; '' for none.
+export const positionText = v => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? String(Math.round(v * 10) / 10) : '');
+const avgOf = (sum, n) => (num(n) > 0 ? num(sum) / num(n) : null);
+// "of 90 answers · 51%" (wording item 12C-01), or "no answers in this period".
+export function ofAnswers(n, total, unit = 'answer') {
+  return total ? `of ${total} ${total === 1 ? unit : `${unit}s`} · ${ratePercent(n, total)}%` : `no ${unit}s in this period`;
+}
+// "Average position 2.1 when named" (wording item 12C-02), or '' when no answer named the brand.
+export const positionLine = (sum, n) => (avgOf(sum, n) === null ? '' : `Average position ${positionText(avgOf(sum, n))} when named`);
+
 // The overview's first row (Phase 11B step 6): one figure for each kind of question, summed over the plan's
 // assistants, then how many search answers cited the customer's site. [{ id, title, value, of, note, notCounted,
-// rule? }]: `rule` (the Recognised card only) when `window.from` is before RECOGNISED_RULE_FROM. Counts only.
+// rule?, position? }]: `rule` (the Recognised card only) when `window.from` is before RECOGNISED_RULE_FROM.
+// Phase 12C: with answer counts, each figure counts answers with its rate ("46" "of 90 answers · 51%"), and the Named
+// figure has `position` ("Average position 2.1 when named"); the not-counted line stays a count of checks. Without
+// them (an older Worker), counts of checks only.
 export function kpiCards(totals, window) {
-  const sum = { categoryChecks: 0, named: 0, brandChecks: 0, recognised: 0, failed: 0, skipped: 0, cited: 0 };
+  const before = !!window && typeof window.from === 'string' && window.from < RECOGNISED_RULE_FROM;
+  if ((totals || []).some(hasAnswers)) {
+    const keys = ['categoryAnswers', 'namedAnswers', 'brandAnswers', 'recognisedAnswers', 'citedAnswers', 'answers', 'positionSum', 'positionN', 'failed', 'skipped', 'notShown', 'quota'];
+    const a = {};
+    for (const k of keys) a[k] = 0;
+    for (const t of totals) for (const k of keys) a[k] += num(t[k]);
+    const position = positionLine(a.positionSum, a.positionN);
+    return [
+      { id: 'named', title: 'Named', value: String(a.namedAnswers), of: ofAnswers(a.namedAnswers, a.categoryAnswers), note: 'Questions about your field.', notCounted: notCountedLine(a),
+        ...(position ? { position } : {}) },
+      { id: 'recognised', title: 'Recognised', value: String(a.recognisedAnswers), of: ofAnswers(a.recognisedAnswers, a.brandAnswers), note: 'Questions about your brand.', notCounted: notCountedLine(a),
+        ...(before ? { rule: recognisedRuleNote(RECOGNISED_RULE_FROM) } : {}) },
+      { id: 'cited', title: 'Your site cited', value: String(a.citedAnswers), of: ofAnswers(a.citedAnswers, a.answers, 'search answer'),
+        note: 'Search answers that listed a page of your website as a source.', notCounted: '' },
+    ];
+  }
+  const sum = { categoryChecks: 0, named: 0, brandChecks: 0, recognised: 0, failed: 0, skipped: 0, cited: 0, notShown: 0, quota: 0 };
   for (const t of totals || []) for (const k of Object.keys(sum)) sum[k] += num(t[k]);
   const answers = sum.categoryChecks + sum.brandChecks;
   const of = (n, unit) => (n ? `of ${n} ${n === 1 ? unit : `${unit}s`}` : `no ${unit}s in this period`);
-  const before = !!window && typeof window.from === 'string' && window.from < RECOGNISED_RULE_FROM;
   return [
     { id: 'named', title: 'Named', value: String(sum.named), of: of(sum.categoryChecks, 'check'), note: 'Questions about your field.', notCounted: notCountedLine(sum) },
     { id: 'recognised', title: 'Recognised', value: String(sum.recognised), of: of(sum.brandChecks, 'check'), note: 'Questions about your brand.', notCounted: notCountedLine(sum),
@@ -258,6 +327,8 @@ export function kpiCards(totals, window) {
 // "Your site cited as a source" for one assistant, from its totals row: { value, of }. Counts only.
 export function citedFigure(t) {
   const x = t || {};
+  // Phase 12C: over answers, with the rate.
+  if (hasAnswers(x)) return { value: String(num(x.citedAnswers)), of: ofAnswers(num(x.citedAnswers), num(x.answers), 'search answer') };
   const answers = searchAnswers(x);
   return { value: String(num(x.cited)), of: answers ? `of ${answers} search ${answers === 1 ? 'answer' : 'answers'}` : 'no search answers in this period' };
 }
@@ -326,7 +397,8 @@ export function countLines(t) {
 // - with no ok check but failed or skipped ones: "Check failed", or the main reason it was not checked (wording
 //   items 12A2-25, 12A2-26): "Not checked: the AI answered without searching" (no_search_used), "Not checked: this
 //   AI can't search" (no_search), else "Not checked: paused" (a spending limit, an engine switched off); and on how
-//   many of the days with a row that happened;
+//   many of the days with a row that happened. Google AI Overviews (Phase 12D, wording items 12D-04 and 12D-05): "No
+//   AI Overview shown" (not_shown, a neutral cell) and "Not checked (monthly Google limit)" (quota), never "Not named";
 // - with no rows at all: "No data".
 // `open` says whether the cell can open a day's answers (only when there is a latest ok day to open).
 export function cellText(row, kind) {
@@ -339,7 +411,15 @@ export function cellText(row, kind) {
     if (failed) return { result: 'Check failed', days: `failed on ${failed} of ${total} days`, tone: 'problem', open: false };
     const noSearchUsed = Math.min((row && Number(row.skippedNoSearchUsed)) || 0, skipped);
     const noSearch = Math.min((row && Number(row.skippedNoSearch)) || 0, skipped - noSearchUsed);
-    const other = skipped - noSearchUsed - noSearch;
+    const notShown = Math.min((row && Number(row.skippedNotShown)) || 0, skipped - noSearchUsed - noSearch);
+    const quota = Math.min((row && Number(row.skippedQuota)) || 0, skipped - noSearchUsed - noSearch - notShown);
+    const other = skipped - noSearchUsed - noSearch - notShown - quota;
+    if (notShown && notShown >= quota && notShown >= other && notShown >= noSearchUsed && notShown >= noSearch) {
+      return { result: 'No AI Overview shown', days: `on ${notShown} of ${total} days`, tone: 'none', open: false };
+    }
+    if (quota && quota >= other && quota >= noSearchUsed && quota >= noSearch) {
+      return { result: 'Not checked (monthly Google limit)', days: `on ${quota} of ${total} days`, tone: 'problem', open: false };
+    }
     if (noSearchUsed && noSearchUsed >= noSearch && noSearchUsed >= other) {
       return { result: 'Not checked: the AI answered without searching', days: `on ${noSearchUsed} of ${total} days`, tone: 'problem', open: false };
     }
@@ -359,10 +439,38 @@ export function cellText(row, kind) {
 // One cell of the results table: cellText's result and days, plus `day`, the day the cell opens (the latest
 // answer), and `cited`: on how many days the answer listed the customer's own site as a source ('' when none).
 // With no check at all in the period: "No web search answer".
+// Phase 12C: a row with answer counts (GET /api/dashboard/prompts since 12C) reads in answers. `result` is the latest
+// day's ("Named" when any of that day's answers named the brand); `latest` that day's answers, "2 of 3 · #2" (#2: the
+// average position that day, questions about the field only); `days` the period's, "41 of 90 · avg #2.3" (wording
+// items 12C-03 and 12C-04); `spoken` the same in words for screen readers.
 export function resultCell(row, kind) {
   const r = row || {};
+  if (typeof r.answers === 'number' && num(r.checked) && r.latest && typeof r.latest.answers === 'number') {
+    const l = r.latest;
+    const brand = kind === 'brand';
+    const positive = num(l.positiveAnswers) > 0;
+    const pos = v => (!brand && positionText(v) ? positionText(v) : '');
+    const word = brand ? (positive ? 'Recognised' : 'Not recognised') : (positive ? 'Named' : 'Not named');
+    const verb = brand ? 'recognised' : 'named';
+    const dayPos = pos(l.positionAvg);
+    const periodPos = pos(r.positionAvg);
+    const cited = num(r.cited) ? `your site cited on ${num(r.cited) === 1 ? '1 day' : `${num(r.cited)} days`}` : '';
+    return {
+      result: word,
+      latest: `${num(l.positiveAnswers)} of ${num(l.answers)}${dayPos ? ` · #${dayPos}` : ''}`,
+      days: `${num(r.positiveAnswers)} of ${num(r.answers)}${periodPos ? ` · avg #${periodPos}` : ''}`,
+      spoken: `${verb} in ${num(l.positiveAnswers)} of ${num(l.answers)} ${num(l.answers) === 1 ? 'answer' : 'answers'} on ${formatDay(l.day)}`
+        + `${dayPos ? `, position ${dayPos}` : ''}; in this period ${verb} in ${num(r.positiveAnswers)} of ${num(r.answers)} ${num(r.answers) === 1 ? 'answer' : 'answers'}`
+        + `${periodPos ? `, average position ${periodPos}` : ''}`,
+      tone: positive ? 'positive' : 'negative',
+      open: true,
+      day: l.day,
+      cited,
+    };
+  }
   const c = cellText({ checked: num(r.checked), positive: num(r.positive), failed: num(r.failed), skipped: num(r.skipped),
-    skippedNoSearchUsed: num(r.skippedNoSearchUsed), skippedNoSearch: num(r.skippedNoSearch), latest: r.latest || null }, kind);
+    skippedNoSearchUsed: num(r.skippedNoSearchUsed), skippedNoSearch: num(r.skippedNoSearch),
+    skippedNotShown: num(r.skippedNotShown), skippedQuota: num(r.skippedQuota), latest: r.latest || null }, kind);
   if (c.result === 'No data') return { result: 'No web search answer', days: 'in this period', tone: 'none', open: false, day: null, cited: '' };
   const cited = c.open && num(r.cited) ? `your site cited on ${num(r.cited) === 1 ? '1 day' : `${num(r.cited)} days`}` : '';
   return { ...c, day: c.open ? r.latest.day : null, cited };
@@ -394,14 +502,54 @@ export function sourceItems(citations, brandDomain) {
   });
 }
 
+// Phase 12F (wording item 12F-09): an answer's sources for the answers sheet, so "every answer, with the sources it
+// cited" stays true. The sources the answer cited (`citedSources`) when they were recorded; for an answer stored
+// before that (`citedSources` null or missing), the sources returned with it, labelled so. { heading, items }.
+export const CITED_HEADING = 'Sources this answer cited (shown as text, not links):';
+export const CITED_NONE = 'This answer cited no sources.';
+export const RETURNED_HEADING = 'Sources returned with the answer (shown as text, not links):';
+export const RETURNED_NONE = 'No sources were returned with this answer.';
+export function answerSources(answer, brandDomain) {
+  const a = answer || {};
+  if (Array.isArray(a.citedSources)) {
+    const items = sourceItems(a.citedSources, brandDomain);
+    return { heading: items.length ? CITED_HEADING : CITED_NONE, items };
+  }
+  const items = sourceItems(a.citations, brandDomain);
+  return { heading: items.length ? RETURNED_HEADING : RETURNED_NONE, items };
+}
+
 // The result line for one engine's answer on one day.
 export function answerResult(answer, kind) {
   if (!answer || answer.status === null || answer.status === undefined) return 'No check with live web search was recorded for this AI assistant on this day.';
   if (answer.status === 'failed') return 'The check failed on this day, so there is no answer.';
+  // Google AI Overviews (Phase 12D, wording items 12D-06 and 12D-07): never "Not named".
+  if (answer.status === 'skipped' && answer.error === 'not_shown') return 'Google showed no AI Overview for this question on this day.';
+  if (answer.status === 'skipped' && answer.error === 'quota') return 'Not checked (monthly Google limit).';
   if (answer.status === 'skipped') return 'This AI assistant was not checked on this day.';
   if (kind === 'brand') return answer.recognised ? 'Recognised' : 'Not recognised';
   return answer.named ? 'Named' : 'Not named';
 }
+
+// Phase 12C: one answer of a day's check (GET /api/dashboard/prompts?prompt=&day= `runs`), as its heading and result
+// line (wording items 12C-08 to 12C-11): "Answer 2" and "Named · #3", "Not named", "Recognised", "This answer
+// failed", "Not counted: answered without searching".
+export function runResult(run, kind) {
+  if (!run || run.status === 'failed') return 'This answer failed.';
+  if (run.status !== 'ok') return 'Not counted: this answer was given without searching.';
+  if (kind === 'brand') return run.recognised ? 'Recognised' : 'Not recognised';
+  return run.named ? `Named${positionText(run.position) ? ` · #${positionText(run.position)}` : ''}` : 'Not named';
+}
+// A day's answers for one assistant in one line: "Named in 2 of 3 answers" ('' with one answer or none ok).
+export function runsSummary(runs, kind) {
+  const list = Array.isArray(runs) ? runs : [];
+  const ok = list.filter(r => r && r.status === 'ok');
+  if (list.length < 2 || !ok.length) return '';
+  const n = ok.filter(r => (kind === 'brand' ? r.recognised : r.named)).length;
+  return `${kind === 'brand' ? 'Recognised' : 'Named'} in ${n} of ${ok.length} ${ok.length === 1 ? 'answer' : 'answers'}`;
+}
+// The note that says what #2 means (wording item 12C-12).
+export const POSITION_NOTE = '#2 means your brand was the second business the answer named.';
 
 export const kindLabel = kind => (kind === 'brand' ? 'Question about your brand' : 'Question about your field');
 
@@ -472,6 +620,127 @@ export function namesNote(namesWindow, count) {
 }
 
 export const mentionCount = n => (n === 1 ? 'in 1 answer' : `in ${n} answers`);
+
+// ---------- "Why them, not me?" (Phase 12E; GET /api/dashboard/sources; wording items 12E-01 to 12E-18) ----------
+// The sites cited in the answers that named other businesses. Only the sources an answer actually cited count, and
+// an answer's sources belong to the whole answer: the attribution note says so wherever these counts show. Pages are
+// shown as text (title and address), never as links: they come from model output.
+
+export const ATTRIBUTION_NOTE = 'An answer’s sources are for the whole answer, not for one name. A site here was cited in an answer that named them; it may not be where the name came from.';
+export const GAPS_EMPTY = 'In this period, no site was cited in an answer that named other businesses but not you.';
+export const WHY_NAMES_EMPTY = 'No answer in this period named another business, so there is no name to choose.';
+export const SOURCES_LOADING = 'Loading the sources…';
+export const SOURCES_FAILED = 'Sorry, the sources didn’t load. Refresh the page to try again.';
+const answersText = n => (n === 1 ? '1 answer' : `${n} answers`);
+
+// Whether a body is a sources answer the page can draw.
+export function isSources(d) {
+  return !!d && typeof d === 'object' && Array.isArray(d.names) && Array.isArray(d.gaps) && !!d.window
+    && Number.isFinite(d.answers) && Number.isFinite(d.excluded);
+}
+
+// The period the counts cover and how many answers they come from.
+export function sourcesWindowNote(d) {
+  let text = `From the sources cited in ${answersText(d.answers)} from ${formatDay(d.window.from)} to ${formatDay(d.window.to)}.`;
+  if (d.window.clipped) text += ' Only the latest 31 days of the period you chose are counted here.';
+  return text;
+}
+
+// Answers stored before each answer's cited sources were recorded are left out; this line says so ('' when none is).
+export function citedFromLine(d) {
+  if (!d || !(d.excluded > 0)) return '';
+  return d.citedFrom
+    ? `Answers stored before we recorded which sources each answer cited are left out (${answersText(d.excluded)} in this period). Cited sources are counted from ${formatDay(d.citedFrom)}.`
+    : 'The answers in this period were stored before we recorded which sources each answer cited, so none is counted here. Choose a later period, or wait for the next check.';
+}
+
+// "Sites to get onto": one line per site.
+export const gapLine = g => `Cited in ${answersText(g.answersCiting)} that named others but not you`;
+export const gapsSummary = d => `${d.gapAnswers} of the ${answersText(d.answers)} named other businesses but not you.`;
+
+// "Why them, not me?": the chosen name's line, then one line per site.
+export function whySummary(entry) {
+  const base = `${entry.name} was named in ${answersText(entry.answers)}`;
+  return entry.alsoNamedYou > 0 ? `${base}; you were also named in ${entry.alsoNamedYou} of them.` : `${base}.`;
+}
+export function whyLine(site, entry) {
+  const base = `Cited in ${site.answersCiting} of ${answersText(entry.answers)} that named ${entry.name}`;
+  return site.alsoNamedYou > 0 ? `${base} · you were also named in ${site.alsoNamedYou}` : base;
+}
+export const whyEmpty = name => `In this period, no site was cited in the answers that named ${name}${/[.!?]$/.test(name) ? '' : '.'}`;
+export const whyOptionText = n => truncate(`${n.name}${n.tracked ? ' (a competitor you listed)' : ''}, ${mentionCount(n.answers)}`);
+
+// Your own site among the cited sources ('' when it was not cited).
+export function ownSiteLine(d) {
+  const own = d && d.ownSite;
+  if (!own || !own.domain || !(own.answersCiting > 0)) return '';
+  return `Your site (${own.domain}) was cited in ${own.answersCiting} of these ${answersText(d.answers)}.`;
+}
+
+// An example page as text: "Title (address)", or the address alone.
+export function exampleText(e) {
+  const url = e && typeof e.url === 'string' ? e.url : '';
+  const title = e && typeof e.title === 'string' ? e.title.trim() : '';
+  return title && title !== url ? `${title} (${url})` : url;
+}
+
+// ---------- "Can AI crawlers read your site?" (Phase 12G; GET /api/dashboard/crawlers; wording items 12G-01 to 12G-27) ----------
+// What the brand's robots.txt asks of each AI crawler, read once a week. It says what the file allows, never that a
+// crawler visited (v1 has no visit evidence). Google-Extended and Applebot-Extended are robots.txt settings only: they
+// never appear in server logs.
+
+export const CRAWLERS_LOADING = 'Loading the crawler check…';
+export const CRAWLERS_FAILED = 'Sorry, the crawler check didn’t load. Refresh the page to try again.';
+export const CRAWLER_ACCESS = Object.freeze({ allowed: 'Allowed', partial: 'Some pages blocked', blocked: 'Blocked' });
+export const CRAWLER_FROM = Object.freeze({
+  own: 'A rule for this crawler',
+  any: 'Your rule for all crawlers',
+  none: 'No rule applies',
+});
+
+// Whether a body is a crawlers answer the page can draw.
+export function isCrawlers(d) {
+  return !!d && typeof d === 'object' && typeof d.robotsUrl === 'string'
+    && (d.latest === null || (!!d.latest && typeof d.latest === 'object' && typeof d.latest.status === 'string' && Array.isArray(d.latest.bots)));
+}
+
+// The line above the table: when the file was read and what came back.
+export function crawlersStatusLine(d) {
+  const file = d.robotsUrl || 'your site’s robots.txt';
+  if (!d.latest) return `Not checked yet. We read ${file} once a week, on Sundays, and the result shows here.`;
+  const when = formatDay(String(d.latest.checkedAt).slice(0, 10));
+  if (d.latest.status === 'error') return `On ${when} we couldn’t read ${file}, so we can’t say what it allows. We’ll try again next week.`;
+  if (d.latest.status === 'no_robots') return `Checked ${when}: your site has no robots.txt file, so it asks no crawler to stay away. Every crawler below may read your site.`;
+  return `Checked ${when}: what ${file} asks of each AI crawler.`;
+}
+
+// A table row's result cell: { text, detail, tone }, tone the results table's cell style ('positive' for allowed,
+// 'negative' for blocked or partly blocked: a word and an icon, never colour alone; blocking is the site's choice, not a
+// fault). No result (an error, or a token added since) reads "Not checked".
+export function crawlerAccessCell(bot) {
+  const access = bot && CRAWLER_ACCESS[bot.access] ? bot.access : null;
+  if (!access) return { text: 'Not checked', detail: '', tone: 'none' };
+  return { text: CRAWLER_ACCESS[access], detail: CRAWLER_FROM[bot.from] || '', tone: access === 'allowed' ? 'positive' : 'negative' };
+}
+
+// The count line under the table ('' without a result).
+export function crawlersSummary(d) {
+  if (!d.latest || d.latest.status === 'error') return '';
+  const crawlers = d.latest.bots.filter(b => !b.setting && b.access);
+  const settings = d.latest.bots.filter(b => b.setting && b.access);
+  const blocked = crawlers.filter(b => b.access === 'blocked').length;
+  const partial = crawlers.filter(b => b.access === 'partial').length;
+  const optedOut = settings.filter(b => b.access === 'blocked').length;
+  const n = crawlers.length;
+  let text;
+  if (blocked && partial) text = `Your robots.txt blocks ${blocked} of the ${n} crawlers and blocks some pages for ${partial} more.`;
+  else if (blocked) text = `Your robots.txt blocks ${blocked} of the ${n} crawlers.`;
+  else if (partial) text = `Your robots.txt blocks some pages for ${partial} of the ${n} crawlers.`;
+  else text = `Your robots.txt lets all ${n} crawlers read your site.`;
+  if (settings.length === 2 && !optedOut) text += ' It opts out of neither AI training setting.';
+  else if (settings.length) text += ` It opts out of ${optedOut} of the ${settings.length} AI training settings.`;
+  return text;
+}
 
 export function gridWindowNote(window) {
   const span = `${formatDay(window.from)} to ${formatDay(window.to)}`;
@@ -585,6 +854,13 @@ export function initDashboard(root) {
   let ownerView = false; // the owner's "View as customer" session (GET /api/auth/me ownerView, Phase 10D)
   let setupMode = false; // the account is not set up yet: the guided setup is shown in place of the sections
   let pendingPrompt = null; // a question to bring into view when the results table is drawn ("See past results")
+  // "Why them, not me?" (Phase 12E): the sources answer for the brand and dates on screen, and the name chosen.
+  const sourcesGate = requestGate();
+  let why = { key: null, data: null };
+  let whyName = null;
+  // "Can AI crawlers read your site?" (Phase 12G): the crawlers answer for the brand on screen (it has no period).
+  const crawlersGate = requestGate();
+  let crawlers = { key: null, data: null };
 
   const shell = initShell(root, section => {
     if (!SECTIONS.includes(section)) return;
@@ -710,6 +986,8 @@ export function initDashboard(root) {
       status.textContent = `${SECTION_LABELS[section]} shown.`;
     }
     if ((section === 'results' || section === 'sources') && shown && shown.outcome === 'ready') ensureGrid();
+    if (section === 'sources' && shown && shown.outcome === 'ready') ensureSources();
+    if (section === 'sources' && shown && shown.outcome === 'ready') ensureCrawlers();
     if (section === 'reports' && !reportsAsked) loadReports();
   }
 
@@ -825,6 +1103,10 @@ export function initDashboard(root) {
     for (const sec of Object.values(parts)) section(sec, 'Loading…', false, 'loading');
     gridGate.cancel();
     grid = { key: null, data: null, loading: false };
+    sourcesGate.cancel();
+    why = { key: null, data: null };
+    crawlersGate.cancel();
+    crawlers = { key: null, data: null };
     const { from, to } = rangeDates(state.range, todayUtc(Date.now()));
     let res;
     try {
@@ -951,6 +1233,7 @@ export function initDashboard(root) {
     value.appendChild(make('span', 'kpi__of', ` ${k.of}`));
     card.appendChild(value);
     if (k.note) card.appendChild(make('p', 'kpi__note', k.note));
+    if (k.position) card.appendChild(make('p', 'kpi__note', k.position));
     if (k.rule) card.appendChild(make('p', 'kpi__note', k.rule));
     if (k.notCounted) card.appendChild(make('p', 'kpi__missed', k.notCounted));
     return card;
@@ -981,7 +1264,9 @@ export function initDashboard(root) {
         list.appendChild(item);
       }
       box.appendChild(list);
+      if (summary.position) box.appendChild(make('p', 'dash__note', summary.position));
       if (summary.notCounted) box.appendChild(make('p', 'dash__card-missed', summary.notCounted));
+      for (const line of summary.google || []) box.appendChild(make('p', 'dash__note', line));
       card.appendChild(box);
       // The team's review of how this assistant describes the brand, beside the Recognised result.
       const review = data.notes && Array.isArray(data.notes.descriptions) ? data.notes.descriptions.find(d => d.engine === engine.id) : null;
@@ -1018,8 +1303,9 @@ export function initDashboard(root) {
     $('[data-app-names-short]').replaceChildren(namesBox(namesList(data.otherNames), 3));
   }
 
-  // The other names: the list (the first `max`), or its empty state.
-  function namesBox(l, max = Infinity) {
+  // The other names: the list (the first `max`), or its empty state. With `onWhy` (Competitors and other names), each
+  // name has a "Why them, not me?" button that opens Sources and citations at that name (Phase 12E).
+  function namesBox(l, max = Infinity, onWhy = null) {
     const box = make('div', 'dash__names-kind');
     if (!l.items.length) {
       box.appendChild(make('p', 'dash__empty dash__empty--small', l.empty));
@@ -1030,6 +1316,13 @@ export function initDashboard(root) {
       const li = make('li');
       li.appendChild(make('span', '', n.tracked ? `${n.name} (a competitor you listed)` : n.name));
       li.appendChild(make('span', 'dash__names-count', mentionCount(n.count)));
+      if (onWhy) {
+        const b = make('button', 'dash__why-button', 'Why them, not me?');
+        b.type = 'button';
+        b.appendChild(make('span', 'visually-hidden', ` ${n.name}: the sites cited in the answers that named them`));
+        b.addEventListener('click', () => onWhy(n.name));
+        li.appendChild(b);
+      }
       return li;
     }));
     box.appendChild(ul);
@@ -1110,7 +1403,206 @@ export function initDashboard(root) {
     }
     const names = namesList(data.otherNames);
     $('[data-app-names-note]').textContent = namesNote(data.namesWindow, names.items.length);
-    $('[data-app-names]').replaceChildren(namesBox(names));
+    $('[data-app-names]').replaceChildren(namesBox(names, Infinity, name => {
+      whyName = name;
+      state.section = 'sources';
+      pushSection(state);
+      show(true);
+    }));
+  }
+
+  // "Why them, not me?" (Phase 12E): asked for when Sources and citations is first shown for a brand and period.
+  async function ensureSources() {
+    const overview = shown.data;
+    const key = `${overview.brand}|${shown.from}|${shown.to}`;
+    if (why.key === key) {
+      if (why.data) guardedWhy(() => renderWhy(overview, why.data));
+      return;
+    }
+    why = { key, data: null };
+    const ticket = sourcesGate.begin();
+    whyState(SOURCES_LOADING, false);
+    $('[data-app-why-body]').hidden = true;
+    let res;
+    try {
+      res = await api('/api/dashboard/sources', { query: { brand: overview.brand, from: shown.from, to: shown.to } });
+    } catch (err) {
+      if (sourcesGate.isCurrent(ticket)) { why.key = null; whyState(SOURCES_FAILED, true, err); }
+      return;
+    }
+    if (!sourcesGate.isCurrent(ticket)) return;
+    if (!res.ok || !isSources(res.data)) { why.key = null; whyState(SOURCES_FAILED, true); return; }
+    why.data = res.data;
+    guardedWhy(() => renderWhy(overview, res.data));
+  }
+
+  function whyState(text, isError, err) {
+    if (err) console.error(err);
+    const msg = $('[data-app-why-state]');
+    msg.classList.toggle('dash__state--error', isError === true);
+    msg.textContent = text;
+  }
+  function guardedWhy(render) {
+    try {
+      render();
+    } catch (err) {
+      $('[data-app-why-body]').hidden = true;
+      whyState(SOURCES_FAILED, true, err);
+    }
+  }
+
+  // One site: its domain, its count line and up to three example pages, all as text.
+  function siteItem(domain, line, examples) {
+    const li = make('li', 'dash__site');
+    li.appendChild(make('p', 'dash__site-domain', domain));
+    li.appendChild(make('p', 'dash__site-count', line));
+    const pages = (Array.isArray(examples) ? examples : []).map(exampleText).filter(Boolean);
+    if (pages.length) {
+      li.appendChild(make('p', 'dash__note', 'Pages cited (shown as text, not links):'));
+      const list = make('ul', 'dash__list dash__sources');
+      for (const t of pages) list.appendChild(make('li', '', t));
+      li.appendChild(list);
+    }
+    return li;
+  }
+
+  function renderWhy(overview, data) {
+    whyState('', false);
+    $('[data-app-why-body]').hidden = false;
+    $('[data-app-why-window]').textContent = sourcesWindowNote(data);
+    const from = citedFromLine(data);
+    $('[data-app-why-cited-from]').textContent = from;
+    $('[data-app-why-cited-from]').hidden = !from;
+    const own = ownSiteLine(data);
+    $('[data-app-why-own]').textContent = own;
+    $('[data-app-why-own]').hidden = !own;
+    // Sites to get onto.
+    const gaps = $('[data-app-gaps]');
+    $('[data-app-gaps-summary]').textContent = data.answers ? gapsSummary(data) : '';
+    if (data.gaps.length) {
+      gaps.replaceChildren(...data.gaps.map(g => siteItem(g.domain, gapLine(g), g.examples)));
+      $('[data-app-gaps-empty]').textContent = '';
+    } else {
+      gaps.replaceChildren();
+      $('[data-app-gaps-empty]').textContent = GAPS_EMPTY;
+    }
+    // Why them, not me?: the name picker, then the chosen name's sites.
+    const select = $('[data-app-why-name]');
+    const names = data.names.slice();
+    if (whyName !== null && !names.some(n => n.name === whyName)) {
+      // A name outside the top ten (chosen in Competitors and other names): asked for on its own.
+      loadWhyName(overview, whyName);
+    }
+    $('[data-app-why-picker]').hidden = !names.length;
+    if (!names.length) {
+      select.replaceChildren();
+      $('[data-app-why-summary]').textContent = WHY_NAMES_EMPTY;
+      $('[data-app-why-sites]').replaceChildren();
+      return;
+    }
+    const chosen = names.find(n => n.name === whyName) || names[0];
+    select.replaceChildren(...names.map(n => new Option(whyOptionText(n), n.name, false, n === chosen)));
+    select.onchange = () => {
+      whyName = select.value;
+      const entry = why.data && why.data.names.find(n => n.name === whyName);
+      if (entry) guardedWhy(() => drawWhyName(entry));
+    };
+    drawWhyName(chosen);
+  }
+
+  function drawWhyName(entry) {
+    $('[data-app-why-summary]').textContent = whySummary(entry);
+    const list = $('[data-app-why-sites]');
+    list.replaceChildren(...entry.domains.map(d => siteItem(d.domain, whyLine(d, entry), d.examples)));
+    $('[data-app-why-empty]').textContent = entry.domains.length ? '' : whyEmpty(entry.name);
+  }
+
+  // One name's sites, for a name the first answer did not include; added to the picker and chosen.
+  async function loadWhyName(overview, name) {
+    const ticket = sourcesGate.begin();
+    let res;
+    try {
+      res = await api('/api/dashboard/sources', { query: { brand: overview.brand, from: shown.from, to: shown.to, name } });
+    } catch (err) {
+      if (sourcesGate.isCurrent(ticket)) whyState(SOURCES_FAILED, true, err);
+      return;
+    }
+    if (!sourcesGate.isCurrent(ticket) || !why.data) return;
+    if (!res.ok || !isSources(res.data) || !res.data.names.length) { whyState(SOURCES_FAILED, true); return; }
+    const entry = res.data.names[0];
+    if (!why.data.names.some(n => n.name === entry.name)) why.data.names.push(entry);
+    whyName = entry.name;
+    guardedWhy(() => renderWhy(overview, why.data));
+  }
+
+  // "Can AI crawlers read your site?" (Phase 12G): asked for when Sources and citations is first shown for a brand.
+  async function ensureCrawlers() {
+    const overview = shown.data;
+    const key = String(overview.brand);
+    if (crawlers.key === key) {
+      if (crawlers.data) guardedCrawlers(() => renderCrawlers(crawlers.data));
+      return;
+    }
+    crawlers = { key, data: null };
+    const ticket = crawlersGate.begin();
+    crawlersState(CRAWLERS_LOADING, false);
+    $('[data-app-crawlers-body]').hidden = true;
+    let res;
+    try {
+      res = await api('/api/dashboard/crawlers', { query: { brand: overview.brand } });
+    } catch (err) {
+      if (crawlersGate.isCurrent(ticket)) { crawlers.key = null; crawlersState(CRAWLERS_FAILED, true, err); }
+      return;
+    }
+    if (!crawlersGate.isCurrent(ticket)) return;
+    if (!res.ok || !isCrawlers(res.data)) { crawlers.key = null; crawlersState(CRAWLERS_FAILED, true); return; }
+    crawlers.data = res.data;
+    guardedCrawlers(() => renderCrawlers(res.data));
+  }
+
+  function crawlersState(text, isError, err) {
+    if (err) console.error(err);
+    const msg = $('[data-app-crawlers-state]');
+    msg.classList.toggle('dash__state--error', isError === true);
+    msg.textContent = text;
+  }
+  function guardedCrawlers(render) {
+    try {
+      render();
+    } catch (err) {
+      $('[data-app-crawlers-body]').hidden = true;
+      crawlersState(CRAWLERS_FAILED, true, err);
+    }
+  }
+
+  function renderCrawlers(data) {
+    crawlersState('', false);
+    $('[data-app-crawlers-body]').hidden = false;
+    $('[data-app-crawlers-checked]').textContent = crawlersStatusLine(data);
+    const summary = crawlersSummary(data);
+    $('[data-app-crawlers-summary]').textContent = summary;
+    $('[data-app-crawlers-summary]').hidden = !summary;
+    const table = $('[data-app-crawlers-table]');
+    if (!data.latest) {
+      table.hidden = true;
+      return;
+    }
+    table.hidden = false;
+    $('[data-app-crawlers-rows]').replaceChildren(...data.latest.bots.map(bot => {
+      const tr = make('tr');
+      const th = make('th');
+      th.scope = 'row';
+      th.appendChild(make('span', 'dash__crawler-token', bot.token));
+      th.appendChild(make('span', 'dash__cell-days', ` ${bot.company}`));
+      tr.appendChild(th);
+      tr.appendChild(make('td', 'dash__crawler-purpose', bot.purpose));
+      const c = crawlerAccessCell(bot);
+      const td = make('td', `dash__crawler-access dash__cell--${c.tone}`);
+      td.appendChild(make('span', 'dash__cell-result', c.text));
+      if (c.detail) td.appendChild(make('span', 'dash__cell-days', ` ${c.detail}`));
+      tr.appendChild(td);
+      return tr;
+    }));
   }
 
   // The team's site readability findings and prioritised recommendations for the brand's latest month with
@@ -1142,23 +1634,42 @@ export function initDashboard(root) {
     const points = chartPoints(data.daily, data.window, ids, data.checkDays);
     const kindRows = chartKindRows(data.daily, data.window, ids, data.checkDays);
     const shownEngines = data.engines.filter(e => !ids.length || ids.includes(e.id)).map(e => engineLabel(e));
-    $('[data-app-chart]').replaceChildren(historyChart(points, shownEngines, chartKindTotals(kindRows), data.checkDays, data.window));
+    // Phase 12C: the bars count answers and are drawn as the day's rate; the first day with several answers per
+    // question is marked in the chart, in its key and in the table.
+    const answers = data.daily.some(hasAnswers);
+    const label = data.multiRunFrom ? multiRunLabel(answersPerQuestion(data.daily, data.multiRunFrom), data.multiRunFrom) : null;
+    const marker = label && kindRows.some(r => r.day === data.multiRunFrom && r.kind !== 'off') ? { day: data.multiRunFrom, ...label } : null;
+    $('[data-app-chart]').replaceChildren(historyChart(points, shownEngines, chartKindTotals(kindRows), data.checkDays, data.window, { answers, marker }));
+    $('[data-app-chart-marker]').hidden = !marker;
+    $('[data-app-chart-marker-text]').textContent = marker ? marker.text : '';
     // The table: one row per day; a day with no checks (a day before the switch with only checks without web search
     // included) says so, and so does a day that is not a check day.
-    $('[data-app-chart-rows]').replaceChildren(...kindRows.map(r => {
+    const rows = [];
+    for (const r of kindRows) {
+      if (marker && r.day === marker.day) {
+        const tr = make('tr', 'dash__group-row');
+        const th = make('th', '', marker.text);
+        th.scope = 'row';
+        th.colSpan = 5;
+        tr.appendChild(th);
+        rows.push(tr);
+      }
       const tr = make('tr');
       const th = make('th', '', formatDay(r.day));
       th.scope = 'row';
       tr.appendChild(th);
       if (r.kind !== 'search') {
         const td = make('td', '', r.kind === 'off' ? NOT_A_CHECK_DAY : 'No checks');
-        td.colSpan = 3;
+        td.colSpan = 4;
         tr.appendChild(td);
-        return tr;
+        rows.push(tr);
+        continue;
       }
       for (const v of [r.named, r.notNamed, r.checks]) tr.appendChild(make('td', 'dash__num', String(v)));
-      return tr;
-    }));
+      tr.appendChild(make('td', 'dash__num', `${ratePercent(r.named, r.checks)}%`));
+      rows.push(tr);
+    }
+    $('[data-app-chart-rows]').replaceChildren(...rows);
   }
 
   // The prompts answer for the brand and dates on screen, asked for once when Results or Sources is first shown,
@@ -1246,7 +1757,13 @@ export function initDashboard(root) {
           b.type = 'button';
           b.appendChild(make('span', 'visually-hidden', `${engineLabel(engine)}, latest result: `));
           b.appendChild(make('span', 'dash__cell-result', c.result));
-          b.appendChild(make('span', 'dash__cell-days', c.days));
+          if (c.latest) {
+            // Phase 12C: the latest day's answers and the period's, short on screen and in words for screen readers.
+            for (const text of [c.latest, c.days]) b.appendChild(make('span', 'dash__cell-days', text)).setAttribute('aria-hidden', 'true');
+            b.appendChild(make('span', 'visually-hidden', `, ${c.spoken}`));
+          } else {
+            b.appendChild(make('span', 'dash__cell-days', c.days));
+          }
           if (c.cited) b.appendChild(make('span', 'dash__cell-days dash__cell-cited', c.cited));
           b.appendChild(make('span', 'visually-hidden', `. Show the answers from ${formatDay(c.day)}.`));
           const day = c.day;
@@ -1342,10 +1859,22 @@ export function initDashboard(root) {
       const head = make('div', 'dash__answer-head');
       head.appendChild(make('h3', 'dash__answer-title', engineLabel(engine)));
       item.appendChild(head);
-      const result = answerResult(a, kind);
-      const tone = a && a.status === 'ok' ? ((kind === 'brand' ? a.recognised : a.named) ? 'positive' : 'negative') : 'none';
+      // Phase 12C: with several answers, the line sums them up ("Named in 2 of 3 answers"), positive when any named.
+      const several = !!a && Array.isArray(a.runs) && a.runs.length > 1;
+      const summary = several ? runsSummary(a.runs, kind) : '';
+      const result = summary || answerResult(a, kind);
+      const positive = summary ? a.runs.some(r => r && r.status === 'ok' && (kind === 'brand' ? r.recognised : r.named))
+        : !!a && (kind === 'brand' ? a.recognised : a.named);
+      const tone = a && a.status === 'ok' ? (positive ? 'positive' : 'negative') : 'none';
       item.appendChild(make('p', `dash__answer-result dash__cell--${tone}`, '')).appendChild(make('span', 'dash__cell-result', result));
       if (a && a.model) item.appendChild(make('p', 'dash__note', `Model: ${a.model}`));
+      // Phase 12C: a check with several answers shows each one, Answer 1 first, with its result, position, text,
+      // sources and other names.
+      if (several) {
+        if (kind !== 'brand' && a.runs.some(r => r && r.status === 'ok' && r.named && positionText(r.position))) item.appendChild(make('p', 'dash__note', POSITION_NOTE));
+        for (const run of a.runs) item.appendChild(runBlock(run, kind, engine, brandDomain));
+        return item;
+      }
       if (a && typeof a.answer === 'string' && a.answer) {
         const text = make('div', 'dash__answer-text', a.answer);
         text.tabIndex = 0;
@@ -1355,13 +1884,14 @@ export function initDashboard(root) {
       } else if (a && a.status === 'ok') {
         item.appendChild(make('p', 'dash__note', 'No answer text was stored for this check.'));
       }
-      // The sources the answer listed, as text only (domain and title), the customer's own site marked.
+      // The sources the answer cited (or, for an older answer, the ones returned with it), as text only (domain and
+      // title), the customer's own site marked.
       if (a && a.status === 'ok') {
-        const sources = sourceItems(a.citations, brandDomain);
-        item.appendChild(make('p', 'dash__note', sources.length ? 'Sources this answer listed (shown as text, not links):' : 'This answer listed no sources.'));
-        if (sources.length) {
+        const sources = answerSources(a, brandDomain);
+        item.appendChild(make('p', 'dash__note', sources.heading));
+        if (sources.items.length) {
           const list = make('ul', 'dash__list dash__sources');
-          for (const src of sources) list.appendChild(make('li', src.own ? 'dash__source--own' : '', src.text));
+          for (const src of sources.items) list.appendChild(make('li', src.own ? 'dash__source--own' : '', src.text));
           item.appendChild(list);
         }
       }
@@ -1373,6 +1903,38 @@ export function initDashboard(root) {
       }
       return item;
     }));
+  }
+
+  // One answer of several (Phase 12C): its heading, result, text, sources and other names, all as text.
+  function runBlock(run, kind, engine, brandDomain) {
+    const box = make('section', 'dash__run');
+    box.appendChild(make('h4', 'dash__run-title', `Answer ${run.run}`));
+    const ok = run.status === 'ok';
+    const positive = ok && (kind === 'brand' ? run.recognised : run.named);
+    box.appendChild(make('p', `dash__answer-result dash__cell--${ok ? (positive ? 'positive' : 'negative') : 'none'}`, '')).appendChild(make('span', 'dash__cell-result', runResult(run, kind)));
+    if (ok && typeof run.answer === 'string' && run.answer) {
+      const text = make('div', 'dash__answer-text', run.answer);
+      text.tabIndex = 0;
+      text.setAttribute('role', 'region');
+      text.setAttribute('aria-label', `${engineLabel(engine)} answer ${run.run}`);
+      box.appendChild(text);
+    }
+    if (ok) {
+      const sources = answerSources(run, brandDomain);
+      box.appendChild(make('p', 'dash__note', sources.heading));
+      if (sources.items.length) {
+        const list = make('ul', 'dash__list dash__sources');
+        for (const src of sources.items) list.appendChild(make('li', src.own ? 'dash__source--own' : '', src.text));
+        box.appendChild(list);
+      }
+    }
+    if (Array.isArray(run.otherNames) && run.otherNames.length) {
+      box.appendChild(make('p', 'dash__note', 'Other names in this answer:'));
+      const list = make('ul', 'dash__list');
+      for (const n of run.otherNames) list.appendChild(make('li', '', n.tracked ? `${n.name} (a competitor you listed)` : n.name));
+      box.appendChild(list);
+    }
+    return box;
   }
 
   // byUser: the Close button, Escape or a click on the backdrop. The page itself closes the sheet (byUser false)

@@ -396,6 +396,8 @@ export async function handleAdminAccount(request, env, ctx, deps = {}) {
 // costMicros, latencyMs }: answers in the order asked, each { ok: true, model, answer, usage, costMicros, latencyMs }
 // (with mode, citations and searches when searching) or { ok: false, error }; costMicros is their sum. 502 with
 // answer 1's error when every answer failed. Without `runs` the answer is as before.
+// Phase 12D: `probe aioverview` asks Google AI Overviews through GOOGLE_AI_PROVIDER (it always searches); when Google
+// showed no overview the answer is { ok: true, ..., answer: null, notShown: true } with the call's cost.
 export async function handleAdminProbe(request, env, ctx, deps = {}) {
   const denied = requireAdmin(request, env);
   if (denied) return denied;
@@ -433,6 +435,8 @@ export async function handleAdminProbe(request, env, ctx, deps = {}) {
     latencyMs: Date.now() - started,
   };
   if (search) Object.assign(out, { mode: 'search', citations: result.citations || [], searches: result.searches || 0 });
+  // Google AI Overviews (Phase 12D): Google showed no overview for the question; answer null, with the call's cost.
+  if (result.notShown === true) Object.assign(out, { answer: null, notShown: true, citations: [] });
   return jsonResponse(out, 200);
 }
 
@@ -461,6 +465,7 @@ async function probeRuns(env, engine, prompt, search, n, fetchFn) {
       latencyMs: Date.now() - t0,
     };
     if (search) Object.assign(out, { mode: 'search', citations: result.citations || [], searches: result.searches || 0 });
+    if (result.notShown === true) Object.assign(out, { answer: null, notShown: true, citations: [] });
     return out;
   };
   const answers = await Promise.all(Array.from({ length: n }, one));

@@ -23,6 +23,13 @@ export const CITED_RUNS = "COALESCE(runs_cited, CASE WHEN status = 'ok' AND cite
 export const POSITION_SUM = "COALESCE(position_sum, CASE WHEN status = 'ok' THEN position END, 0)";
 export const POSITION_N = "COALESCE(position_n, CASE WHEN status = 'ok' AND position IS NOT NULL THEN 1 END, 0)";
 
+// What "Your site cited as a source" counts (12C-12G review): an answer counts when one of the sources it actually cited
+// (citedSources, the basis "Recognised" uses too) is on the brand's site. Rows stored before this day counted every source
+// returned with the answer and keep their stored value; pages and reports whose period starts earlier say so.
+// OWNER: set this to the day the change reached production in all three places: here, CITED_RULE_FROM in js/app/views.js
+// and the date in methodology.html's Sources item (tests keep the three equal).
+export const CITED_RULE_FROM = '2026-12-02';
+
 // A rate as a whole percent (46 for 41 of 90), or null when there is nothing to divide by.
 export function rate(n, d) {
   const num = Number(n) || 0;

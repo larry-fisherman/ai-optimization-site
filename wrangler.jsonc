@@ -78,10 +78,16 @@
 		// SERPAPI_API_KEY) or "dataforseo" (secrets DATAFORSEO_LOGIN and DATAFORSEO_PASSWORD). Empty switches the engine off.
 		// It is in no ENGINES_* list while in pilot: an account gets it only through limits_json.extraEngines.
 		"GOOGLE_AI_PROVIDER": "serpapi",
-		// Provider calls allowed per UTC month across every account (SerpApi's free plan allows 250 searches a month; a
-		// check that follows SerpApi's page token is 2 calls). At the limit a check is stored skipped (quota) without a
-		// call. Empty or 0 means no limit, and the SerpApi calls are then costed as a paid plan.
-		"GOOGLE_MONTHLY_CALL_LIMIT": "240",
+		// Provider calls allowed per UTC month across every account of this environment. Production and staging have
+		// separate databases but share one SerpApi plan of 250 searches a month, so the plan is split: 180 here and 40 in
+		// staging (220 of 250; the other 30 are room for probes, which are not counted, and for checks made at the same
+		// moment). Every request counts, failed ones too; a check that follows SerpApi's page token is 2. At the limit a
+		// check is stored skipped (quota) without a call. "0" means no calls; "unlimited" is the only way to have no limit.
+		// Empty or invalid means no calls too (logged).
+		"GOOGLE_MONTHLY_CALL_LIMIT": "180",
+		// What one SerpApi search costs in US dollars, for the spend caps: "0" on the free plan. Set it when the plan is
+		// paid. Unset or invalid means $0.01 a search (logged).
+		"SERPAPI_COST_USD_PER_CALL": "0",
 		// Checks enqueued per day across all accounts (Workers Free: about 10,000 queue operations a day, 3 per check).
 		"DAILY_CHECK_CAP": "2000",
 		// OWNER: confirm. API spend caps in US dollars: per account per month by plan, and per day across all accounts.
@@ -182,10 +188,13 @@
 				"CHECK_DAYS_STARTER": "1,3,5",
 				// Answers per check (Phase 12B), as in production.
 				"RUNS_PER_CHECK": "3",
-				// Google AI Overviews (Phase 12D): provider and monthly call limit, as in production (one SerpApi plan).
+				// Google AI Overviews (Phase 12D): the provider as in production. The call limit is staging's own share of the one
+				// SerpApi plan both environments use (production 180, staging 40; see the production block).
 				"GOOGLE_AI_PROVIDER": "serpapi",
-				"GOOGLE_MONTHLY_CALL_LIMIT": "240",
+				"GOOGLE_MONTHLY_CALL_LIMIT": "40",
+				"SERPAPI_COST_USD_PER_CALL": "0",
 				// Checks enqueued per day across all accounts (Workers Free: about 10,000 queue operations a day, 3 per check).
+				// Staging is kept small on purpose: one full Starter account with the Google pilot (15 questions x 4) is all 60.
 				"DAILY_CHECK_CAP": "60",
 				// OWNER: confirm. API spend caps in US dollars: per account per month by plan, and per day across all accounts.
 				// A check over a cap is recorded as skipped (cost_cap). An empty or invalid value counts as 0. The plan caps

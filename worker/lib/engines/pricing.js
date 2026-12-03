@@ -23,7 +23,7 @@ export const PRICES = {
     'perplexity/sonar': { input: 1.00, output: 1.00, request: 0.005 },
   },
   // Google AI Overviews (Phase 12D): priced per provider call, keyed by the provider (the adapters' `model`). These are
-  // fallbacks only: the SerpApi adapter reports 0 on the free plan (GOOGLE_MONTHLY_CALL_LIMIT set) and DataForSEO
+  // fallbacks only: the SerpApi adapter uses SERPAPI_COST_USD_PER_CALL ("0" on the free plan) and DataForSEO
   // reports each task's cost. ESTIMATES as of 2026-11-23: SerpApi paid plans about $0.009 to $0.015 a search ($0.01
   // here, which keeps DEFAULT_PRICE dearer than every listed price), DataForSEO about $0.004 a live advanced call.
   aioverview: {

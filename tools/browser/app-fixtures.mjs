@@ -21,6 +21,7 @@
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { CRAWLERS } from '../../worker/lib/crawlers.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 export const ORIGIN = 'http://127.0.0.1:8000';
@@ -248,7 +249,8 @@ function prompts(state, q) {
     const answers = ok + 2 * multi;
     const positiveAnswers = Math.min(answers, positive + Math.floor(r() * (2 * multi + 1)));
     const latestPositive = ok ? Math.floor(r() * 4) : 0;
-    rows.push({ promptId: p.id, engine: e, checked: ok, positive, cited: Math.floor(r() * (ok + 1) * 0.6), failed, skipped: 0,
+    const cited = Math.floor(r() * (ok + 1) * 0.6);
+    rows.push({ promptId: p.id, engine: e, checked: ok, positive, cited, citedAnswers: Math.min(answers, cited * 2), failed, skipped: 0,
       latest: ok ? { day: latestDay, positive: latestPositive > 0, answers: 3, positiveAnswers: latestPositive, positionAvg: p.kind === 'category' && latestPositive ? 1 + (latestPositive % 3) : null } : null,
       answers, positiveAnswers, positionAvg: p.kind === 'category' && positiveAnswers ? Math.round((1.5 + r() * 2) * 10) / 10 : null });
   }
@@ -288,37 +290,23 @@ function sources(state, q) {
 // GET /api/dashboard/crawlers (Phase 12G), as worker/lib/crawlers.js answers it: the brand's latest weekly robots.txt
 // result. Growth: a file that blocks GPTBot, ClaudeBot and CCBot, opts out of Google-Extended and keeps every crawler
 // out of /cart (as a Cloudflare managed AI-block section above the site's own rules would). Starter: not checked yet.
-// Pro: the file could not be read. Read-only (and empty, whose Sources section shows only its empty line): no robots.txt.
-const CRAWLER_LIST = [
-  ['GPTBot', 'OpenAI', 'Collects pages that may be used to train OpenAI’s models.'],
-  ['OAI-SearchBot', 'OpenAI', 'Finds pages to show and link in ChatGPT’s search answers.'],
-  ['ChatGPT-User', 'OpenAI', 'Fetches a page when a person using ChatGPT asks for it.'],
-  ['ClaudeBot', 'Anthropic', 'Collects pages that may be used to train Anthropic’s Claude models.'],
-  ['Claude-SearchBot', 'Anthropic', 'Finds pages to improve Claude’s search answers.'],
-  ['Claude-User', 'Anthropic', 'Fetches a page when a person using Claude asks for it.'],
-  ['PerplexityBot', 'Perplexity', 'Finds pages to show and link in Perplexity’s answers.'],
-  ['Perplexity-User', 'Perplexity', 'Fetches a page when a person using Perplexity asks for it.'],
-  ['Google-Extended', 'Google', 'Not a crawler: a robots.txt setting only, so it never appears in your server logs. It tells Google whether pages Googlebot has read may be used for its Gemini models.', true],
-  ['Googlebot', 'Google', 'Google Search’s crawler. Google’s AI features in Search, such as AI Overviews, use the pages Googlebot reads.'],
-  ['Bingbot', 'Microsoft', 'Bing’s search crawler. Microsoft Copilot draws on Bing’s results.'],
-  ['Applebot-Extended', 'Apple', 'Not a crawler: a robots.txt setting only, so it never appears in your server logs. It tells Apple whether pages Applebot has read may be used to train its AI models.', true],
-  ['CCBot', 'Common Crawl', 'Builds Common Crawl’s open archive of the web, which many AI models are trained on.'],
-];
+// Pro: the site refused the request (403), so the file could not be read. Read-only (and empty, whose Sources section shows only its empty line): no robots.txt.
+const CRAWLER_LIST = CRAWLERS.map(c => [c.token, c.company, c.purpose, c.setting === true, c.advisory === true]);
 function crawlers(state, q) {
   const brandId = q.get('brand') ? Number(q.get('brand')) : 1;
   const base = { brand: brandId, domain: 'sampleledger.example', robotsUrl: 'https://sampleledger.example/robots.txt' };
   if (state === 'starter') return [200, { ...base, latest: null }];
   const checkedAt = new Date(Date.now() - 2 * DAY).toISOString();
   const blocked = ['GPTBot', 'ClaudeBot', 'CCBot', 'Google-Extended'];
-  const bots = CRAWLER_LIST.map(([token, company, purpose, setting]) => {
+  const bots = CRAWLER_LIST.map(([token, company, purpose, setting, advisory]) => {
     let access = 'partial';
     let from = 'any';
     if (state === 'empty' || state === 'readonly') { access = 'allowed'; from = 'none'; } else if (blocked.includes(token)) { access = 'blocked'; from = 'own'; }
     if (state === 'pro') { access = null; from = null; }
-    return { token, company, purpose, setting: setting === true, access, from };
+    return { token, company, purpose, setting, advisory, access, from };
   });
-  if (state === 'pro') return [200, { ...base, latest: { checkedAt, status: 'error', bots, error: 'http_503' } }];
-  if (state === 'empty' || state === 'readonly') return [200, { ...base, latest: { checkedAt, status: 'no_robots', bots, reason: 'http_4xx' } }];
+  if (state === 'pro') return [200, { ...base, latest: { checkedAt, status: 'error', bots, error: 'http_403' } }];
+  if (state === 'empty' || state === 'readonly') return [200, { ...base, latest: { checkedAt, status: 'no_robots', bots } }];
   return [200, { ...base, latest: { checkedAt, status: 'ok', bots } }];
 }
 

@@ -7,7 +7,10 @@ import { ask as askAnthropic } from '../lib/engines/anthropic.js';
 import { ask as askOpenai, OPENAI_URL, stripMarkdownLinks } from '../lib/engines/openai.js';
 import { ask as askGemini, geminiUrl } from '../lib/engines/gemini.js';
 import { ask as askPerplexity, PERPLEXITY_URL } from '../lib/engines/perplexity.js';
-import { ask as askGoogle } from '../lib/engines/google.js';
+import { settleRuns } from '../lib/engines/ask.js';
+import { PERPLEXITY_PACE } from '../lib/engines/index.js';
+import { GEMINI_SEARCH_INSTRUCTION } from '../lib/engines/gemini.js';
+import { ask as askGoogle, googleCallLimit } from '../lib/engines/google.js';
 import { ENGINES, ENGINE_IDS, engineById, configured } from '../lib/engines/index.js';
 import {
   ENGINE_TIMEOUT_MS, MAX_ANSWER, pricedModel, SEARCH_TIMEOUT_MS, timeoutFor, cleanCitations, MAX_CITATIONS, MAX_CITATION_URL, MAX_CITATION_TITLE,
@@ -21,7 +24,7 @@ const ENV = {
   OPENAI_API_KEY: 'fake-openai-key', OPENAI_MODEL: 'gpt-test-model',
   GEMINI_API_KEY: 'fake-gemini-key', GEMINI_MODEL: 'gemini-test-model',
   PERPLEXITY_API_KEY: 'fake-perplexity-key', PERPLEXITY_MODEL: 'perplexity/test-model',
-  GOOGLE_AI_PROVIDER: 'serpapi', SERPAPI_API_KEY: 'fake-serpapi-key', GOOGLE_MONTHLY_CALL_LIMIT: '240',
+  GOOGLE_AI_PROVIDER: 'serpapi', SERPAPI_API_KEY: 'fake-serpapi-key', GOOGLE_MONTHLY_CALL_LIMIT: '240', SERPAPI_COST_USD_PER_CALL: '0',
   ADMIN_API_TOKEN: 'fake-admin-token',
 };
 // The four engines with a key and a model var (Google AI Overviews has its own configured rule, Phase 12D).
@@ -526,14 +529,14 @@ test('search: each client sends its search tool, a longer ceiling where needed, 
   }
   assert.deepEqual(bodies.anthropic, {
     model: 'claude-test-model', max_tokens: 1500, system: BLIND_SYSTEM, messages: [{ role: 'user', content: PROMPT }],
-    tools: [{ type: 'web_search_20250305', name: 'web_search', max_uses: 1 }],
+    tools: [{ type: 'web_search_20250305', name: 'web_search', max_uses: 1 }], tool_choice: { type: 'tool', name: 'web_search' },
   });
   assert.equal(bodies.anthropic.thinking, undefined, 'thinking is left at its default');
   assert.deepEqual(bodies.openai, {
-    model: 'gpt-test-model', instructions: BLIND_SYSTEM, input: PROMPT, max_output_tokens: 2000, reasoning: { effort: 'low' }, tools: [{ type: 'web_search' }],
+    model: 'gpt-test-model', instructions: BLIND_SYSTEM, input: PROMPT, max_output_tokens: 2000, reasoning: { effort: 'low' }, tools: [{ type: 'web_search' }], tool_choice: 'required',
   });
   assert.deepEqual(bodies.gemini, {
-    systemInstruction: { parts: [{ text: BLIND_SYSTEM }] }, contents: [{ role: 'user', parts: [{ text: PROMPT }] }],
+    systemInstruction: { parts: [{ text: `${BLIND_SYSTEM} ${GEMINI_SEARCH_INSTRUCTION}` }] }, contents: [{ role: 'user', parts: [{ text: PROMPT }] }],
     generationConfig: { maxOutputTokens: 500 }, tools: [{ google_search: {} }],
   });
   // Perplexity searches only when its tool is sent: plain mode (the shared plain test above) sends none.
@@ -836,6 +839,48 @@ test('tools/admin.mjs probe (12B): --runs <1-5> is sent as runs, with or without
   }
 });
 
+// --- Paced answers (engines/ask.js, Perplexity) ---
+
+test('settleRuns: a paced engine is asked one answer after another, starts spaced, a 429 asked again after Retry-After, bounded; others at once', async () => {
+  const engine = { id: 'perplexity', pace: PERPLEXITY_PACE };
+  const world = () => {
+    const w = { now: 0, slept: [], starts: [], open: 0, most: 0 };
+    w.deps = { sleep: async ms => { w.slept.push(ms); w.now += ms; }, clock: () => w.now, random: () => 0.5 };
+    w.asking = f => async () => {
+      w.starts.push(w.now);
+      w.most = Math.max(w.most, ++w.open);
+      await null;
+      w.open -= 1;
+      return f(w.starts.length);
+    };
+    return w;
+  };
+  const limited = (retryAfterMs, message = 'perplexity_429') => Object.assign(new Error('ask_failed'), { cause: Object.assign(new Error(message), { retryable: true, retryAfterMs }) });
+  const ok = world();
+  assert.deepEqual((await settleRuns(engine, 3, ok.asking(n => n), ok.deps)).map(s => s.value), [1, 2, 3]);
+  assert.deepEqual([ok.starts, ok.most], [[0, 1100, 2200], 1]);
+  // Retry-After 2 s plus half the jitter, then the answer; the next answer still comes a gap later.
+  const once = world();
+  assert.deepEqual((await settleRuns(engine, 2, once.asking(n => { if (n === 1) throw limited(2000); return n; }), once.deps)).map(s => s.value), [2, 3]);
+  assert.deepEqual(once.starts, [0, 2450, 3550]);
+  // Capped waits and a bounded number of requests.
+  const never = world();
+  const out = await settleRuns(engine, 3, never.asking(() => { throw limited(60000); }), never.deps);
+  assert.ok(out.every(s => s.status === 'rejected' && s.reason.cause.message === 'perplexity_429'));
+  assert.equal(never.starts.length, 3 * (1 + PERPLEXITY_PACE.retries));
+  assert.ok(never.slept.every(ms => ms <= PERPLEXITY_PACE.maxWaitMs));
+  // Any other failure is not asked again.
+  const down = world();
+  await settleRuns(engine, 3, down.asking(() => { throw limited(undefined, 'perplexity_503'); }), down.deps);
+  assert.equal(down.starts.length, 3);
+  const plain = world();
+  await settleRuns({ id: 'openai' }, 3, plain.asking(n => n), plain.deps);
+  assert.deepEqual([plain.starts, plain.most, plain.slept], [[0, 0, 0], 3, []]);
+  assert.deepEqual(ENGINES.filter(e => e.pace).map(e => e.id), ['perplexity']);
+  // The client passes the 429's Retry-After on.
+  await assert.rejects(askPerplexity(ENV, PROMPT, async () => new Response('{}', { status: 429, headers: { 'retry-after': '1' } }), { search: true }), e => e.message === 'perplexity_429' && e.retryAfterMs === 1000);
+});
+
 // --- Google AI Overviews (Phase 12D): the two provider adapters and engines/google.js ---
 // Fictional responses in the shapes a live SerpApi probe returned on 2026-12-01 (DataForSEO's from its documentation).
 
@@ -867,7 +912,7 @@ const SERP_TEXT = [
   'Firm | From',
   'Sample Ledger Co. | $200',
 ].join('\n');
-const GOOGLE_ENV = { GOOGLE_AI_PROVIDER: 'serpapi', SERPAPI_API_KEY: 'fake-serpapi-key', GOOGLE_MONTHLY_CALL_LIMIT: '240' };
+const GOOGLE_ENV = { GOOGLE_AI_PROVIDER: 'serpapi', SERPAPI_API_KEY: 'fake-serpapi-key', GOOGLE_MONTHLY_CALL_LIMIT: '240', SERPAPI_COST_USD_PER_CALL: '0' };
 
 test('google (serpapi): an inline overview is one GET; the text in order, references as citations, free-plan cost 0', async () => {
   const calls = [];
@@ -894,23 +939,70 @@ test('google (serpapi): an inline overview is one GET; the text in order, refere
   assert.equal(estimateCostMicros('aioverview', out.pricedAs, out.usage, out.searches), 0);
 });
 
-test('google (serpapi): a page_token is followed with a second GET (2 calls); with no monthly limit each call is priced', async () => {
+test('google (serpapi): a page_token is followed with a second GET (2 calls); each is priced by SERPAPI_COST_USD_PER_CALL, never by the limit; unset or invalid is the fallback', async () => {
   const urls = [];
   const fetchFn = async url => {
     urls.push(new URL(url));
     return json(urls.length === 1 ? { ai_overview: { page_token: 'fake-token-1', serpapi_link: 'https://serpapi.com/search.json?engine=google_ai_overview' } } : { ai_overview: SERP_OVERVIEW });
   };
-  const out = await askGoogle({ ...GOOGLE_ENV, GOOGLE_MONTHLY_CALL_LIMIT: '' }, PROMPT, fetchFn);
+  const out = await askGoogle({ ...GOOGLE_ENV, SERPAPI_COST_USD_PER_CALL: '0.015' }, PROMPT, fetchFn);
   assert.equal(urls.length, 2);
   assert.deepEqual(Object.fromEntries(urls[1].searchParams), { engine: 'google_ai_overview', page_token: 'fake-token-1', api_key: 'fake-serpapi-key' });
   assert.equal(out.answer, SERP_TEXT);
   assert.equal(out.calls, 2);
-  assert.equal(out.usage.costMicros, 2 * PRICES.aioverview.serpapi.request * 1e6);
+  assert.equal(out.usage.costMicros, 30000, 'a paid plan with a limit kept still costs');
+  for (const value of [undefined, '', 'free', '-1', '1e3', '$0']) {
+    urls.length = 0;
+    const priced = await askGoogle({ ...GOOGLE_ENV, SERPAPI_COST_USD_PER_CALL: value }, PROMPT, fetchFn);
+    assert.equal(priced.usage.costMicros, 2 * PRICES.aioverview.serpapi.request * 1e6, String(value));
+  }
+});
+
+test('google (serpapi): every error carries the calls made and their cost, a timeout, a 5xx and a failed follow-up included', async () => {
+  const env = { ...GOOGLE_ENV, SERPAPI_COST_USD_PER_CALL: '0.01' };
+  const token = () => json({ ai_overview: { page_token: 't' } });
+  const cases = [
+    ['aioverview_503', 1, () => json({}, 503)],
+    ['aioverview_network', 1, () => { throw new Error('gone'); }],
+    ['aioverview_provider_error', 1, () => json({ error: 'Invalid API key.' })],
+    ['aioverview_overview_unreadable', 1, () => json({ ai_overview: { error: 'nothing' } })],
+    ['aioverview_overview_unreadable', 1, () => json({ ai_overview: { text_blocks: [] } })],
+    ['aioverview_503', 2, n => (n === 1 ? token() : json({}, 503))],
+    ['aioverview_followup_empty', 2, n => (n === 1 ? token() : json({ ai_overview: {} }))],
+    ['aioverview_empty', 1, () => json({ ai_overview: { text_blocks: [{ snippet: '[](https://x.example/)' }] } })],
+  ];
+  for (const [message, calls, respond] of cases) {
+    let n = 0;
+    await assert.rejects(askGoogle(env, PROMPT, async () => respond(++n)), e => {
+      assert.deepEqual([e.message, e.calls, e.costMicros, n], [message, calls, calls * 10000, calls]);
+      return true;
+    });
+  }
+  await assert.rejects(askGoogle(env, PROMPT, (url, { signal }) => new Promise((_, no) => signal.addEventListener('abort', () => no(new Error('aborted')))), { timeoutMs: 5 }),
+    e => e.message === 'aioverview_timeout' && e.calls === 1 && e.retryable === true);
+});
+
+test('google: GOOGLE_MONTHLY_CALL_LIMIT is a number, "0" for no calls; only "unlimited" has no limit; empty or invalid allows nothing, whatever the provider', () => {
+  const limit = (v, p = 'serpapi') => googleCallLimit({ GOOGLE_AI_PROVIDER: p, GOOGLE_MONTHLY_CALL_LIMIT: v });
+  assert.equal(limit('180'), 180);
+  assert.equal(limit('0'), 0);
+  assert.equal(limit('unlimited'), Infinity);
+  assert.equal(limit(' Unlimited ', 'dataforseo'), Infinity);
+  const logged = [];
+  const original = console.error;
+  console.error = (...a) => logged.push(a.join(' '));
+  try {
+    for (const bad of [undefined, '', '  ', '240/month', '-5', '1e3']) {
+      assert.equal(limit(bad), 0, String(bad));
+      assert.equal(limit(bad, 'dataforseo'), 0, String(bad));
+    }
+  } finally { console.error = original; }
+  assert.ok(logged.length && logged.every(l => l === 'google_limit_invalid GOOGLE_MONTHLY_CALL_LIMIT'), 'by name, never the value');
 });
 
 test('google (serpapi): no overview is notShown with its calls; errors are aioverview_<code> without the key', async () => {
   const one = body => async () => json(body);
-  for (const body of [{ organic_results: [{ title: 'x' }] }, { error: "Google hasn't returned any results for this query." }, { ai_overview: { error: 'nothing' } }]) {
+  for (const body of [{ organic_results: [{ title: 'x' }] }, { error: "Google hasn't returned any results for this query." }]) {
     const out = await askGoogle(GOOGLE_ENV, PROMPT, one(body));
     assert.deepEqual(out, { notShown: true, usage: { inputTokens: 0, outputTokens: 0, costMicros: 0 }, model: 'serpapi', pricedAs: 'serpapi', calls: 1, searched: true }, JSON.stringify(body));
   }
@@ -965,6 +1057,8 @@ test('google (dataforseo): one POST with Basic auth, US English; the overview it
   const none = await askGoogle(DFS_ENV, PROMPT, async () => json(dfs([{ type: 'organic' }])));
   assert.equal(none.notShown, true);
   assert.equal(none.usage.costMicros, 4200);
+  // An overview item with no readable text is a failure with its cost, as with SerpApi.
+  await assert.rejects(askGoogle(DFS_ENV, PROMPT, async () => json(dfs([{ type: 'ai_overview' }]))), e => e.message === 'aioverview_overview_unreadable' && e.calls === 1 && e.costMicros === 4200);
   // DataForSEO's own status codes: no balance and bad tasks are not retried, throttling and its server errors are.
   for (const [code, retryable] of [[40200, false], [40501, false], [40202, true], [50000, true]]) {
     await assert.rejects(askGoogle(DFS_ENV, PROMPT, async () => json(dfs([], { status_code: code }))), e => e.message === `aioverview_status_${code}` && e.retryable === retryable);

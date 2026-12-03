@@ -1,5 +1,7 @@
 -- Google AI Overviews (Phase 12D). Apply with: wrangler d1 migrations apply DB [--env staging] --remote
--- Apply before deploying the code that writes these columns (worker/lib/pipeline.js), or every check fails.
+-- Apply before deploying the code that uses these columns. Without them every check fails (worker/lib/pipeline.js), and the
+-- pages that read them answer 500: the overview, one day's answers and "Why them, not me?" (dashboard.js, sources.js);
+-- monthly reports fail too (monthly.js).
 -- Only columns are added (daily_rollups.not_shown, checks.cited_json, check_runs.cited_json): no row is changed.
 --
 -- The engine id 'aioverview' asks Google through a search-data provider (GOOGLE_AI_PROVIDER: SerpApi by default,

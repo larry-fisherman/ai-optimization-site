@@ -6,8 +6,11 @@
 // SerpApi plan, so a follow-up check is 2 calls (GOOGLE_MONTHLY_CALL_LIMIT counts them, worker/lib/pipeline.js).
 //
 // The key goes in the query string (SerpApi's api_key); getJson's errors never carry the URL, and nothing here logs.
-// Cost: 0 on the free plan, which is what a set GOOGLE_MONTHLY_CALL_LIMIT means (the free plan's 250 searches a
-// month are why the limit exists); with no limit (a paid plan) each call is priced at the pricing.js fallback.
+// Cost: SERPAPI_COST_USD_PER_CALL for each call ("0" on the free plan); unset or invalid, the pricing.js fallback. It is
+// never inferred from GOOGLE_MONTHLY_CALL_LIMIT, which a paid plan can have too.
+//
+// Every error carries `calls` and `costMicros`: the searches this check had asked SerpApi for when it failed, a timeout
+// or a 5xx included, because SerpApi may have counted them. The pipeline adds them to usage_daily like any other call.
 import { getJson, engineError, configuredValue, hostDomain, SEARCH_TIMEOUT_MS } from '../http.js';
 import { priceFor } from '../pricing.js';
 
@@ -54,25 +57,41 @@ const references = refs => (Array.isArray(refs) ? refs : [])
   .filter(r => r && typeof r.link === 'string')
   .map(r => ({ url: r.link, domain: domainOf(r.link), title: typeof r.title === 'string' ? r.title : '' }));
 
-// GOOGLE_MONTHLY_CALL_LIMIT as a whole number: the Google AI Overviews provider calls allowed per UTC month across
-// every account. Empty or 0 means no limit; anything else that is not a whole number also means no limit, and is
-// logged once per isolate for each setting by the var's name (never its value).
-const loggedLimits = new Set();
+// GOOGLE_MONTHLY_CALL_LIMIT: the Google AI Overviews provider calls allowed per UTC month across every account of this
+// environment, as a whole number. "0" means none. The only way to have no limit is the word "unlimited" (Infinity). Empty
+// or anything else fails closed, whatever the provider: 0 calls are allowed, so every check is stored skipped (quota),
+// and it is logged once per isolate for each setting, by the var's name (never its value).
+const loggedSettings = new Set();
+const logOnce = (code, name, value) => {
+  const key = `${name}\u0000${String(value)}`;
+  if (loggedSettings.has(key)) return;
+  loggedSettings.add(key);
+  console.error(code, name);
+};
 export function callLimit(env) {
   const value = env ? env.GOOGLE_MONTHLY_CALL_LIMIT : undefined;
   const s = String(value ?? '').trim();
-  if (!s) return 0;
   if (/^\d{1,7}$/.test(s)) return Number(s);
-  if (!loggedLimits.has(s)) {
-    loggedLimits.add(s);
-    console.error('google_limit_invalid', 'GOOGLE_MONTHLY_CALL_LIMIT');
-  }
+  if (s.toLowerCase() === 'unlimited') return Infinity;
+  logOnce('google_limit_invalid', 'GOOGLE_MONTHLY_CALL_LIMIT', value);
   return 0;
+}
+
+// SERPAPI_COST_USD_PER_CALL: what one SerpApi search costs, in US dollars, as a plain number ("0", "0.015"). Unset or
+// invalid means the pricing.js fallback ($0.01), logged by name, so the spend caps never read a paid plan as free.
+export function costPerCallUsd(env) {
+  const value = env ? env.SERPAPI_COST_USD_PER_CALL : undefined;
+  const s = String(value ?? '').trim();
+  if (/^\d{1,3}(?:\.\d{1,6})?$/.test(s)) return Number(s);
+  logOnce('serpapi_cost_invalid', 'SERPAPI_COST_USD_PER_CALL', value);
+  return priceFor(ENGINE, PROVIDER).request;
 }
 
 // The adapter contract (shared with dataforseo.js): fetchAiOverview(env, query, fetchFn, { country, language,
 // timeoutMs }) returns { shown, text, references: [{ url, domain, title }], costMicros, model, calls }, or throws
-// engineError('aioverview', code, retryable). `calls` (an addition to the plan's contract) is the provider calls made.
+// engineError('aioverview', code, retryable) with `calls` and `costMicros` set. `calls` (an addition to the plan's
+// contract) is the provider calls made. An overview Google offered that has no readable text is a failure
+// (overview_unreadable, followup_empty), never "not shown".
 // Returns null when SERPAPI_API_KEY is empty.
 export async function fetchAiOverview(env, query, fetchFn = fetch, { country = 'US', language = 'en', timeoutMs } = {}) {
   const key = configuredValue(env && env.SERPAPI_API_KEY);
@@ -85,24 +104,27 @@ export async function fetchAiOverview(env, query, fetchFn = fetch, { country = '
     return u.href;
   };
   let calls = 1;
-  const data = await getJson(ENGINE, url({ engine: 'google', q: query, gl: String(country).toLowerCase(), hl: language, google_domain: 'google.com' }), {}, fetchFn, wait);
-  const cost = () => (callLimit(env) > 0 ? 0 : Math.ceil(calls * priceFor(ENGINE, PROVIDER).request * 1e6));
+  const cost = () => Math.ceil(calls * costPerCallUsd(env) * 1e6);
+  const counted = e => Object.assign(e, { calls, costMicros: cost() });
+  const fail = code => counted(engineError(ENGINE, code));
+  const get = params => getJson(ENGINE, url(params), {}, fetchFn, wait).catch(e => { throw counted(e); });
+  const data = await get({ engine: 'google', q: query, gl: String(country).toLowerCase(), hl: language, google_domain: 'google.com' });
   const notShown = () => ({ shown: false, text: '', references: [], costMicros: cost(), model: PROVIDER, calls });
   if (typeof data.error === 'string' && data.error) {
     // "Google hasn't returned any results for this query.": a search with nothing on the page, so no overview either.
     if (/hasn't returned any results/i.test(data.error)) return notShown();
-    throw engineError(ENGINE, 'provider_error');
+    throw fail('provider_error');
   }
   let overview = data.ai_overview && typeof data.ai_overview === 'object' ? data.ai_overview : null;
   if (!overview) return notShown();
   if (!Array.isArray(overview.text_blocks) && typeof overview.page_token === 'string' && overview.page_token) {
     calls = 2;
-    const more = await getJson(ENGINE, url({ engine: 'google_ai_overview', page_token: overview.page_token }), {}, fetchFn, wait);
+    const more = await get({ engine: 'google_ai_overview', page_token: overview.page_token });
     overview = more.ai_overview && typeof more.ai_overview === 'object' && Array.isArray(more.ai_overview.text_blocks) ? more.ai_overview : null;
     // Google offered an overview but it could not be read: a failure, not "not shown" (the token expires in minutes).
-    if (!overview) throw engineError(ENGINE, 'followup_empty');
+    if (!overview) throw fail('followup_empty');
   }
   const text = overviewText(overview.text_blocks);
-  if (!text) return notShown();
+  if (!text) throw fail('overview_unreadable');
   return { shown: true, text, references: references(overview.references), costMicros: cost(), model: PROVIDER, calls };
 }

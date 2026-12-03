@@ -263,6 +263,9 @@ class Guardrails(unittest.TestCase):
         # Links in emails sent without a request (the monthly report) use SITE_URL: each environment its own site.
         self.assertEqual(prod['SITE_URL'], 'https://legibletechnologies.com')
         self.assertEqual(staging['SITE_URL'], 'https://ai-optimization-site-staging.kmaehren.workers.dev')
+        # One SerpApi plan (250 searches a month) serves both environments, each counting in its own database: the limit is
+        # the one Google var that differs on purpose, and the two together leave room for probes and concurrency.
+        self.assertEqual((prod['GOOGLE_MONTHLY_CALL_LIMIT'], staging['GOOGLE_MONTHLY_CALL_LIMIT']), ('180', '40'))
         for env_vars in (prod, staging):
             self.assertEqual(env_vars['NAMES_MODEL'], 'claude-haiku-5-5')
             # Every check uses live web search (Phase 12A-2): no search-days schedule var of any kind remains.
@@ -274,10 +277,10 @@ class Guardrails(unittest.TestCase):
             # Three answers per check on every plan (Phase 12B, O-Q2); one var, no per-tier value.
             self.assertEqual(env_vars['RUNS_PER_CHECK'], '3')
             self.assertEqual([k for k in env_vars if k.startswith('RUNS_PER_CHECK')], ['RUNS_PER_CHECK'])
-            # Google AI Overviews (Phase 12D): SerpApi's free plan, at most 240 calls a month; in no plan's ENGINES_*
+            # Google AI Overviews (Phase 12D): SerpApi's free plan, so no cost a call; in no plan's ENGINES_*
             # list while in pilot (accounts get it through limits_json.extraEngines).
             self.assertEqual(env_vars['GOOGLE_AI_PROVIDER'], 'serpapi')
-            self.assertEqual(env_vars['GOOGLE_MONTHLY_CALL_LIMIT'], '240')
+            self.assertEqual(env_vars['SERPAPI_COST_USD_PER_CALL'], '0')
             for name in ('ENGINES_STARTER', 'ENGINES_GROWTH', 'ENGINES_PRO'):
                 self.assertNotIn('aioverview', env_vars[name])
             for secret in ('SERPAPI_API_KEY', 'DATAFORSEO_LOGIN', 'DATAFORSEO_PASSWORD'):

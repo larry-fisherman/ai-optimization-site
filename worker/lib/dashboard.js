@@ -35,6 +35,7 @@
 import { jsonResponse } from './http.js';
 import { canRun, limitsFor, enginesFor, promptWithinLimit, checkedPromptIds, checkDaysFor } from './plans.js';
 import { engineById } from './engines/index.js';
+import { ENGINE as GOOGLE_ENGINE } from './engines/google.js';
 import { dayOf, isDay } from './pipeline.js';
 import { OK_RUNS, POSITIVE_RUNS, CITED_RUNS, POSITION_SUM, POSITION_N, avgPosition } from './runs.js';
 
@@ -133,13 +134,12 @@ export function answerCounts(r) {
   };
 }
 
-// The first day (YYYY-MM-DD) among the overview's daily rows with more answers than checks, or null: from then on a
-// question was asked more than once a day (Phase 12B). The chart marks it.
-export function firstMultiRunDay(daily) {
-  for (const r of daily || []) {
-    if (r.answers > r.categoryChecks + r.brandChecks) return r.day;
-  }
-  return null;
+// The chart's marker day (multiRunFrom): `first`, the brand's true first day with more answers than checks (several answers
+// per question, Phase 12B), when the window shows the change: that day is in it and an earlier day of it has answers. A
+// window that starts later shows no change, so it has no marker. Else null.
+export function multiRunDay(first, daily) {
+  if (!first || !(daily || []).some(r => r.day === first)) return null;
+  return daily.some(r => r.day < first && r.answers > 0) ? first : null;
 }
 
 // D1 calls: the session lookup, one batch for the account's brands, prompts and competitors, and (when it has a
@@ -173,7 +173,8 @@ export async function handleOverview(request, env, ctx, account, deps = {}) {
     let multiRunFrom = null;
     if (brand && engineIds.length) {
       const inEngines = marks(engineIds);
-      const [d, t, m, last, capped, n, quota] = await db.batch([
+      const google = engineIds.includes(GOOGLE_ENGINE);
+      const [d, t, m, last, capped, n, multi, quota] = await db.batch([
         // Per day and engine, from daily_rollups (its primary key is brand_id, engine, day): the search counters only.
         // A day with no search check at all (a day from before the switch with only plain checks) has no row here.
         db.prepare(`SELECT day, engine, search_category_checks, search_named, search_brand_checks, search_recognised, cited, search_failed, search_skipped,
@@ -205,12 +206,18 @@ export async function handleOverview(request, env, ctx, account, deps = {}) {
           .bind(brand.id, account.id, brand.id, ...engineIds, s.from, s.to),
         // The team's notes for the latest month with a sent report (migrations/0006_reports.sql), on the (brand_id, month) indexes.
         db.prepare(NOTES_SQL).bind(brand.id, brand.id),
-        // Checks not made because the month's Google calls had reached GOOGLE_MONTHLY_CALL_LIMIT (Phase 12D), per day and
-        // engine, on checks' (brand_id, run_date) index.
-        db.prepare(`SELECT run_date AS day, engine, COUNT(*) AS n FROM checks WHERE brand_id = ? AND account_id = ? AND run_date >= ? AND run_date <= ?
-            AND engine IN (${inEngines}) AND mode = 'search' AND status = 'skipped' AND error = 'quota' GROUP BY run_date, engine`)
-          .bind(brand.id, account.id, s.from, s.to, ...engineIds),
+        // The brand's first day with several answers per question, whatever the window: at most its daily_rollups rows.
+        db.prepare(`SELECT MIN(day) AS day FROM daily_rollups WHERE brand_id = ? AND engine IN (${inEngines})
+            AND category_runs + brand_runs > search_category_checks + search_brand_checks`).bind(brand.id, ...engineIds),
+        // Checks not made because the month's Google calls had reached GOOGLE_MONTHLY_CALL_LIMIT (Phase 12D), per day. Only
+        // for an account with the Google engine, and only on the days daily_rollups shows a skipped Google check that is
+        // not a not_shown one: it reads no checks row otherwise.
+        ...(google ? [db.prepare(`SELECT run_date AS day, engine, COUNT(*) AS n FROM checks WHERE brand_id = ? AND account_id = ?
+            AND run_date IN (SELECT day FROM daily_rollups WHERE brand_id = ? AND engine = '${GOOGLE_ENGINE}' AND day >= ? AND day <= ? AND search_skipped > not_shown)
+            AND engine = '${GOOGLE_ENGINE}' AND mode = 'search' AND status = 'skipped' AND error = 'quota' GROUP BY run_date, engine`)
+          .bind(brand.id, account.id, brand.id, s.from, s.to)] : []),
       ]);
+      const quotaRows = quota ? quota.results : [];
       const order = id => engineIds.indexOf(id);
       // The search counters under the unprefixed names, then the answer counters (Phase 12C).
       const counts = r => ({
@@ -221,13 +228,13 @@ export async function handleOverview(request, env, ctx, account, deps = {}) {
         // Phase 12D: of the skipped, Google showed no AI Overview (notShown) or the monthly Google limit was reached (quota).
         notShown: r.not_shown || 0,
       });
-      const quotaOf = (day, engine) => quota.results.filter(q => q.engine === engine && (day === null || q.day === day)).reduce((t, q) => t + q.n, 0);
+      const quotaOf = (day, engine) => quotaRows.filter(q => q.engine === engine && (day === null || q.day === day)).reduce((t, q) => t + q.n, 0);
       daily = d.results
         .sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : order(a.engine) - order(b.engine)))
         .map(r => ({ day: r.day, engine: r.engine, ...counts(r), quota: quotaOf(r.day, r.engine) }));
       const byEngine = new Map(t.results.map(r => [r.engine, r]));
       totals = engineIds.map(id => ({ engine: id, ...counts(byEngine.get(id) || {}), quota: quotaOf(null, id) }));
-      multiRunFrom = firstMultiRunDay(daily);
+      multiRunFrom = multiRunDay(multi.results[0] && multi.results[0].day, daily);
       otherNames = m.results.map(r => ({ name: r.name, count: r.n, tracked: r.tracked === 1 }));
       const at = last.results[0] && last.results[0].at;
       lastCheckAt = at == null ? null : new Date(at).toISOString();
@@ -268,7 +275,7 @@ export async function handleOverview(request, env, ctx, account, deps = {}) {
       })),
       daily,
       totals,
-      // Phase 12C: the first day of the window with more answers than checks (several answers per question), or null.
+      // Phase 12C: the day the brand's questions began to get several answers, when the window shows that change, or null.
       multiRunFrom,
       otherNames,
       notes,
@@ -290,7 +297,7 @@ export async function handleOverview(request, env, ctx, account, deps = {}) {
 // has `checked` (Phase 12A): false for an active question beyond the account-wide question limit (paused), counted
 // brand by brand then by id as the daily fan-out counts them (plans.js), and for a removed one.
 // Phase 12C: each row also has `answers` (the ok answers in the window), `positiveAnswers` (those that named or
-// recognised the brand) and `positionAvg` (the brand's average position over the answers that named it, one decimal,
+// recognised the brand), `citedAnswers` (those that cited the brand's own site; `cited` is the days with one) and `positionAvg` (the brand's average position over the answers that named it, one decimal,
 // or null), and `latest` adds that day's `answers`, `positiveAnswers` and `positionAvg`. A row from before 12B is one
 // answer (worker/lib/runs.js).
 // With `prompt=<id>&day=<YYYY-MM-DD>`: that day's answers and other names, one entry per engine of the plan, each
@@ -338,7 +345,8 @@ export async function handlePrompts(request, env, ctx, account, deps = {}) {
       db.prepare(`SELECT prompt_id, engine,
           SUM(status = 'ok') AS checked,
           SUM(status = 'ok' AND COALESCE(named, recognised, 0) = 1) AS positive,
-          SUM(status = 'ok' AND cited = 1) AS cited,
+          SUM(${CITED_RUNS} > 0) AS cited,
+          SUM(${CITED_RUNS}) AS cited_answers,
           SUM(status = 'failed') AS failed,
           SUM(status = 'skipped') AS skipped,
           SUM(status = 'skipped' AND error = 'no_search_used') AS skipped_no_search_used,
@@ -387,6 +395,7 @@ export async function handlePrompts(request, env, ctx, account, deps = {}) {
           latest: latestOf(r && r.latest),
           answers: r ? r.answers || 0 : 0,
           positiveAnswers: r ? r.positive_answers || 0 : 0,
+          citedAnswers: r ? r.cited_answers || 0 : 0,
           positionAvg: r ? avgPosition(r.position_sum, r.position_n) : null,
         });
       }

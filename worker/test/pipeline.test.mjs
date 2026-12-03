@@ -2185,7 +2185,7 @@ test('positions (12B re-review): only names found are grouped; containment needs
 
 // --- Google AI Overviews (Phase 12D) ---
 
-const GOOGLE_ENV = { GOOGLE_AI_PROVIDER: 'serpapi', SERPAPI_API_KEY: 'fake-serpapi-key', GOOGLE_MONTHLY_CALL_LIMIT: '240', RUNS_PER_CHECK: '3' };
+const GOOGLE_ENV = { GOOGLE_AI_PROVIDER: 'serpapi', SERPAPI_API_KEY: 'fake-serpapi-key', GOOGLE_MONTHLY_CALL_LIMIT: '240', SERPAPI_COST_USD_PER_CALL: '0', RUNS_PER_CHECK: '3' };
 const PILOT = { ...SEED, limits: { extraEngines: ['aioverview'] } };
 const GCHECK = { kind: 'check', promptId: 1, engine: 'aioverview', day: DAY };
 // A fictional SerpApi answer: an inline overview naming the brand second, with two references.
@@ -2205,7 +2205,7 @@ test('google check: an overview is one call whatever RUNS_PER_CHECK, stored ok w
   const fetchFn = async url => { urls.push(String(url)); return serpOverview(); };
   const message = fakeMessage(GCHECK);
   assert.equal(await handleCheck({ ...env, DB: db }, GCHECK, message, { fetch: fetchFn, now: NOW }), 'ok');
-  assert.equal(db.counter.calls, 3, 'load (with the month\'s Google calls), competitors, one batch');
+  assert.equal(db.counter.calls, 4, 'load (with the month\'s Google calls), competitors, the calls reserved, one batch');
   assert.equal(urls.length, 1, 'maxRuns 1: one Google call per check');
   assert.ok(urls[0].startsWith('https://serpapi.com/search.json?'));
   const [check] = await rows(env, 'SELECT * FROM checks');
@@ -2242,7 +2242,7 @@ test('google check: no AI Overview is stored skipped (not_shown) with its call, 
   await setup(env, PILOT);
   const db = countD1(env.DB);
   assert.equal(await handleCheck({ ...env, DB: db }, GCHECK, fakeMessage(GCHECK), { fetch: async () => json({ organic_results: [] }), now: NOW }), 'skipped');
-  assert.equal(db.counter.calls, 3, 'load, competitors (read before asking), one batch');
+  assert.equal(db.counter.calls, 4, 'load, competitors (read before asking), the calls reserved, one batch');
   const [check] = await rows(env, 'SELECT status, error, answer, named, mode, model, runs, runs_ok FROM checks');
   assert.deepEqual(check, { status: 'skipped', error: 'not_shown', answer: null, named: null, mode: 'search', model: 'serpapi', runs: 1, runs_ok: 0 });
   assert.deepEqual(await rows(env, 'SELECT calls, cost_micros FROM usage_daily'), [{ calls: 1, cost_micros: 0 }], 'the call counts toward the monthly limit');
@@ -2255,7 +2255,7 @@ test('google check: no AI Overview is stored skipped (not_shown) with its call, 
   assert.deepEqual(after, { skipped: 0, search_skipped: 0, not_shown: 0, search_category_checks: 1 });
 });
 
-test('google check: a provider 5xx is retried, then stored failed; unconfigured is skipped with no call', async () => {
+test('google check: a provider 5xx is retried, then stored failed, and every request of every delivery is counted; unconfigured is skipped with no call', async () => {
   const env = makeEnv(GOOGLE_ENV);
   await setup(env, PILOT);
   let n = 0;
@@ -2267,7 +2267,10 @@ test('google check: a provider 5xx is retried, then stored failed; unconfigured 
   assert.equal(n, 2);
   const [check] = await rows(env, 'SELECT status, error FROM checks');
   assert.deepEqual(check, { status: 'failed', error: 'aioverview_503' });
-  assert.equal(await count(env, 'SELECT COUNT(*) AS n FROM usage_daily'), 0);
+  assert.deepEqual(await rows(env, 'SELECT calls, cost_micros FROM usage_daily'), [{ calls: 2, cost_micros: 0 }], 'one call per delivery');
+  // A redelivery of the finished check asks nothing and counts nothing.
+  assert.equal(await handleCheck(env, GCHECK, fakeMessage(GCHECK, 3), { fetch: down, now: NOW }), 'duplicate');
+  assert.deepEqual([n, (await rows(env, 'SELECT calls FROM usage_daily'))[0].calls], [2, 2]);
 
   const off = makeEnv({ ...GOOGLE_ENV, GOOGLE_AI_PROVIDER: '' });
   await setup(off, PILOT);
@@ -2299,13 +2302,108 @@ test('google check: under the monthly limit it calls; at or over it the check is
       assert.equal(called, 1);
     }
   }
-  // Empty or 0 means no limit.
-  for (const limit of ['', '0']) {
+  // "unlimited" is the only way to have no limit; "0", empty or invalid allows no call at all.
+  for (const [limit, expected, asked] of [['unlimited', 'ok', 1], ['0', 'skipped', 0], ['', 'skipped', 0], ['240/month', 'skipped', 0]]) {
     const env = makeEnv({ ...GOOGLE_ENV, GOOGLE_MONTHLY_CALL_LIMIT: limit });
     await setup(env, PILOT);
-    await env.DB.prepare("INSERT INTO usage_daily (account_id, engine, day, calls, cost_micros) VALUES (1, 'aioverview', '2026-11-02', 5000, 0)").run();
-    assert.equal(await handleCheck(env, GCHECK, fakeMessage(GCHECK), { fetch: async () => serpOverview(), now: NOW }), 'ok', `limit "${limit}"`);
+    if (limit === 'unlimited') await env.DB.prepare("INSERT INTO usage_daily (account_id, engine, day, calls, cost_micros) VALUES (1, 'aioverview', '2026-11-02', 5000, 0)").run();
+    let called = 0;
+    assert.equal(await handleCheck(env, GCHECK, fakeMessage(GCHECK), { fetch: async () => { called += 1; return serpOverview(); }, now: NOW }), expected, `limit "${limit}"`);
+    assert.equal(called, asked, `limit "${limit}"`);
+    if (expected === 'skipped') assert.equal((await rows(env, 'SELECT error FROM checks'))[0].error, 'quota');
   }
+});
+
+test('google check: failed and empty follow-ups count both calls, three deliveries count six, with their cost', async () => {
+  const env = makeEnv({ ...GOOGLE_ENV, SERPAPI_COST_USD_PER_CALL: '0.01' });
+  await setup(env, PILOT);
+  let n = 0;
+  const half = async () => (++n % 2 ? json({ ai_overview: { page_token: 'fake-token' } }) : json({}, 503));
+  for (const [attempt, expected] of [[1, 'retry'], [2, 'retry'], [3, 'failed']]) {
+    assert.equal(await handleCheck(env, GCHECK, fakeMessage(GCHECK, attempt), { fetch: half, now: NOW }), expected);
+    assert.deepEqual(await rows(env, 'SELECT calls, cost_micros FROM usage_daily'), [{ calls: 2 * attempt, cost_micros: 20000 * attempt }]);
+  }
+  const empty = makeEnv(GOOGLE_ENV);
+  await setup(empty, PILOT);
+  let m = 0;
+  assert.equal(await handleCheck(empty, GCHECK, fakeMessage(GCHECK), { fetch: async () => (++m === 1 ? json({ ai_overview: { page_token: 't' } }) : json({})), now: NOW }), 'failed');
+  assert.deepEqual(await rows(empty, 'SELECT error, (SELECT calls FROM usage_daily) AS calls FROM checks'), [{ error: 'aioverview_followup_empty', calls: 2 }]);
+});
+
+test('google check: calls are reserved before asking: two checks at once cannot both take the last call, two deliveries of one check both count, and a storing error never loses the calls', async () => {
+  // The limit has one call left: the second check, started while the first is waiting for SerpApi, makes no call.
+  const env = makeEnv({ ...GOOGLE_ENV, GOOGLE_MONTHLY_CALL_LIMIT: '1' });
+  await setup(env, PILOT);
+  const second = { ...GCHECK, promptId: 2 };
+  let called = 0;
+  let other;
+  const result = await handleCheck(env, GCHECK, fakeMessage(GCHECK), { now: NOW, fetch: async () => {
+    called += 1;
+    other = await handleCheck(env, second, fakeMessage(second), { now: NOW, fetch: async () => { called += 1; return serpOverview(); } });
+    return serpOverview();
+  } });
+  assert.deepEqual([result, other, called], ['ok', 'skipped', 1]);
+  assert.deepEqual(await rows(env, 'SELECT calls FROM usage_daily'), [{ calls: 1 }]);
+  // The same check delivered twice at once: both asked Google, so both calls count; one row is stored.
+  const twice = makeEnv(GOOGLE_ENV);
+  await setup(twice, PILOT);
+  let inner;
+  const outer = await handleCheck(twice, GCHECK, fakeMessage(GCHECK), { now: NOW, fetch: async () => {
+    if (!inner) { inner = 'asked'; inner = await handleCheck(twice, GCHECK, fakeMessage(GCHECK), { now: NOW, fetch: async () => serpOverview() }); }
+    return serpOverview();
+  } });
+  assert.deepEqual([inner, outer], ['ok', 'duplicate']);
+  assert.deepEqual(await rows(twice, 'SELECT calls, (SELECT COUNT(*) FROM checks) AS n FROM usage_daily'), [{ calls: 2, n: 1 }]);
+  // D1 fails while storing: the reserved calls stay counted (here 2, the most one check makes).
+  const broken = makeEnv(GOOGLE_ENV);
+  await setup(broken, PILOT);
+  const DB = new Proxy(broken.DB, { get: (t, k) => (k === 'batch' ? async () => { throw new Error('D1_ERROR'); } : typeof t[k] === 'function' ? t[k].bind(t) : t[k]) });
+  await assert.rejects(handleCheck({ ...broken, DB }, GCHECK, fakeMessage(GCHECK), { now: NOW, fetch: async () => serpOverview() }));
+  assert.deepEqual(await rows(broken, 'SELECT calls FROM usage_daily'), [{ calls: 2 }]);
+});
+
+test('google check: an unexpected exception keeps the reserved calls: both requests may have been made', async () => {
+  const env = makeEnv(GOOGLE_ENV);
+  await setup(env, PILOT);
+  const engine = { id: 'aioverview', search: true, maxRuns: 1, ask: async () => { throw new TypeError('unexpected'); } };
+  assert.equal(await handleCheck(env, GCHECK, fakeMessage(GCHECK), { fetch: async () => serpOverview(), now: NOW, engineById: () => engine }), 'failed');
+  assert.deepEqual(await rows(env, 'SELECT calls, (SELECT error FROM checks) AS error FROM usage_daily'), [{ calls: 2, error: 'aioverview_error' }]);
+});
+
+test('perplexity check: three answers one after another; a 429 is asked again inside the check, with no extra D1 call and three answers stored', async () => {
+  const env = makeEnv({ ...RUN3, PERPLEXITY_API_KEY: 'fake-perplexity-key', PERPLEXITY_MODEL: 'perplexity/sonar' });
+  await setup(env, { ...SEED, tier: 'growth' });
+  const check = { ...CHECK, engine: 'perplexity' };
+  const slept = [];
+  let open = 0;
+  let most = 0;
+  let n = 0;
+  const fetchFn = async url => {
+    if (!String(url).includes('perplexity')) return json({ model: 'claude-haiku-5-5', stop_reason: 'end_turn', content: [{ type: 'text', text: '{"names":[]}' }], usage: { input_tokens: 1, output_tokens: 1 } });
+    n += 1;
+    most = Math.max(most, ++open);
+    await null;
+    open -= 1;
+    if (n === 2) return new Response('{}', { status: 429, headers: { 'retry-after': '1' } });
+    return json({ model: 'perplexity/sonar', output: [{ type: 'message', content: [{ type: 'output_text', text: 'An answer.' }] }], usage: { input_tokens: 1, output_tokens: 1, cost: { currency: 'USD', total_cost: 0.004 } } });
+  };
+  const db = countD1(env.DB);
+  assert.equal(await handleCheck({ ...env, DB: db }, check, fakeMessage(check), { fetch: fetchFn, now: NOW, sleep: async ms => { slept.push(ms); } }), 'ok');
+  assert.deepEqual([n, most, db.counter.calls], [4, 1, 3]);
+  assert.ok(slept.length >= 3 && slept.every(ms => ms <= 5000));
+  assert.deepEqual(await rows(env, 'SELECT runs, runs_ok FROM checks'), [{ runs: 3, runs_ok: 3 }]);
+});
+
+test('google check: the month is the clock\'s: a check for the last day of October asked on 1 November counts in, and against, November', async () => {
+  const env = makeEnv(GOOGLE_ENV);
+  await setup(env, PILOT);
+  const day = '2026-10-31';
+  const now = Date.parse('2026-11-01T07:00:00Z');
+  await env.DB.prepare("INSERT INTO usage_daily (account_id, engine, day, calls, cost_micros) VALUES (1, 'aioverview', '2026-10-30', 5000, 0)").run();
+  const msg = { ...GCHECK, day };
+  assert.equal(await handleCheck(env, msg, fakeMessage(msg), { fetch: async () => serpOverview(), now }), 'ok');
+  assert.deepEqual(await rows(env, "SELECT day, calls FROM usage_daily WHERE day > '2026-10-30'"), [{ day: '2026-11-01', calls: 1 }]);
+  assert.equal((await rows(env, 'SELECT run_date FROM checks'))[0].run_date, day);
 });
 
 test('google engines per account: extraEngines plans one extra check per question; other accounts plan none; a check for an account without it is stopped', async () => {
@@ -2338,10 +2436,12 @@ test('digest (12D): the month\'s Google calls against GOOGLE_MONTHLY_CALL_LIMIT 
   const db = countD1(env.DB);
   const { lines } = await buildDigest({ ...env, DB: db }, NOW + 24 * 3600 * 1000, day);
   assert.equal(db.counter.calls, 2, 'one batch and the plan query, as before');
-  assert.ok(lines.includes(`Google AI Overviews calls this month (UTC, all accounts): 41 of GOOGLE_MONTHLY_CALL_LIMIT 240; on ${day}: no AI Overview shown 1, skipped at the monthly limit (quota) 0`), lines.join('\n'));
+  assert.ok(lines.includes(`Google AI Overviews calls this month (UTC, all accounts of this environment): 41 of GOOGLE_MONTHLY_CALL_LIMIT 240; on ${day}: no AI Overview shown 1, skipped at the monthly limit (quota) 0`), lines.join('\n'));
   assert.ok(lines.includes('Google AI Overviews: 0 ok, 0 failed, 1 skipped, spend $0.0000'));
-  const unlimited = (await buildDigest({ ...env, GOOGLE_MONTHLY_CALL_LIMIT: '' }, NOW + 24 * 3600 * 1000, day)).lines;
-  assert.ok(unlimited.some(l => l.startsWith('Google AI Overviews calls this month (UTC, all accounts): 41 of no limit')));
+  const unlimited = (await buildDigest({ ...env, GOOGLE_MONTHLY_CALL_LIMIT: 'unlimited' }, NOW + 24 * 3600 * 1000, day)).lines;
+  assert.ok(unlimited.some(l => l.includes('of this environment): 41 of no limit')));
+  const unread = (await buildDigest({ ...env, GOOGLE_MONTHLY_CALL_LIMIT: '' }, NOW + 24 * 3600 * 1000, day)).lines;
+  assert.ok(unread.some(l => l.includes('41 of none allowed: GOOGLE_MONTHLY_CALL_LIMIT is 0, empty or invalid')));
   // Off and unused: no Google line at all (the earlier digests are unchanged).
   const off = makeEnv();
   await setup(off, SEED);
@@ -2349,6 +2449,27 @@ test('digest (12D): the month\'s Google calls against GOOGLE_MONTHLY_CALL_LIMIT 
 });
 
 // --- cited sources (Phase 12E; migrations/0013 cited_json) ---
+
+test('check (12R): the site counts as cited only in an answer that cited it, over every answer; a source only returned with the answer does not count', async () => {
+  const env = makeEnv({ ...RUN3 });
+  await setup(env, SEED);
+  const own = 'https://sampleledger.example/about';
+  let n = 0;
+  const fetchFn = async (_url, init) => {
+    if (JSON.parse(init.body).output_config) return json({ model: 'claude-haiku-5-5', stop_reason: 'end_turn', content: [{ type: 'text', text: '{"names":[]}' }], usage: { input_tokens: 1, output_tokens: 1 } });
+    n += 1;
+    const cited = n === 2 ? own : 'https://other.test/a';
+    return json({ model: 'claude-haiku-5-5-20261001', usage: { input_tokens: 66, output_tokens: 240 }, content: [
+      SEARCH_BLOCK,
+      { type: 'web_search_tool_result', tool_use_id: 'srvtoolu_0', content: [own, 'https://other.test/a'].map(url => ({ type: 'web_search_result', url, title: 'x' })) },
+      { type: 'text', text: `1. **Harbour Lane Accounts** - answer ${n}`, citations: [{ type: 'web_search_result_location', url: cited, title: 'Cited', cited_text: 'x' }] },
+    ] });
+  };
+  assert.equal(await handleCheck(env, CHECK, fakeMessage(CHECK), { fetch: fetchFn, now: NOW }), 'ok');
+  assert.deepEqual(await rows(env, 'SELECT cited, runs_cited FROM checks'), [{ cited: 0, runs_cited: 1 }]);
+  assert.deepEqual(await rows(env, 'SELECT run_no, cited FROM check_runs ORDER BY run_no'), [{ run_no: 2, cited: 1 }, { run_no: 3, cited: 0 }]);
+  assert.deepEqual(await rows(env, 'SELECT cited, cited_runs FROM daily_rollups'), [{ cited: 0, cited_runs: 1 }]);
+});
 
 test('check (12E): cited_json holds the sources each answer cited (the engine\'s citedSources), citations_json every source returned; NULL on failed rows', async () => {
   const env = makeEnv({ ...RUN3 });

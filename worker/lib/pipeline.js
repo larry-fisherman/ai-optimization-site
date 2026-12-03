@@ -21,15 +21,20 @@
 // Starter accounts are checked on their check days only (CHECK_DAYS_STARTER, Phase 12A-3): on another day the
 // fan-out sends nothing for them. Growth, Pro and Enterprise are checked every day.
 // Google AI Overviews (Phase 12D, engine 'aioverview', worker/lib/engines/google.js): one provider call per check (two
-// with SerpApi's follow-up). Before calling, the month's Google calls across every account (usage_daily.calls, this
-// UTC month) are read with the check itself; at or over GOOGLE_MONTHLY_CALL_LIMIT the check is stored skipped (quota)
-// without a call. When Google shows no AI Overview the check is stored skipped (not_shown) with the call's cost and
+// with SerpApi's follow-up). Before calling, the month's Google calls across every account (usage_daily.calls, the
+// clock's UTC month) are read with the check itself; at or over GOOGLE_MONTHLY_CALL_LIMIT the check is stored skipped
+// (quota) without a call. Under it, the calls the check may make are first added to usage_daily in one conditional
+// statement (RESERVE_GOOGLE) and corrected to the calls it made when its result is stored or it is handed back for a
+// retry. So every request is counted, failures, timeouts and each delivery included, and a Worker that dies in between
+// leaves the count too high, never too low.
+// When Google shows no AI Overview the check is stored skipped (not_shown) with the call's cost and
 // counted in daily_rollups.not_shown (migrations/0013_google.sql). Neither is ever a result or "Not named".
 // Nothing here logs a prompt, an answer or a key.
 import { RUN_STATUSES, canRun, limitsFor, enginesFor, capOf, costCapUsd, promptWithinLimit, isCheckDay, runsFor, DAY_SPEND_SQL, daySpendArgs } from './plans.js';
 import { ENGINES, ENGINE_IDS, engineById, configured } from './engines/index.js';
+import { settleRuns } from './engines/ask.js';
 import { estimateCostMicros } from './engines/pricing.js';
-import { googleCallLimit, ENGINE as GOOGLE_ENGINE } from './engines/google.js';
+import { googleCallLimit, maxCallsPerAsk, ENGINE as GOOGLE_ENGINE } from './engines/google.js';
 import { isMentionedAny, isRecognisedSearch, extractNames, firstMentionIndex } from './findings.js';
 import { sendEmail } from './resend.js';
 import { escapeHtml } from './report.js';
@@ -67,7 +72,7 @@ export { capOf };
 // Every row a check stores is a web search row (Phase 12A-2), a skipped or failed one included.
 export const CHECK_MODE = 'search';
 
-// Is the brand's own site among the citations? 1 when any citation's domain is the brand's domain or a subdomain
+// Is the brand's own site among the sources an answer cited (its citedSources)? 1 when any citation's domain is the brand's domain or a subdomain
 // of it, 0 when there are citations but none is, null when there are none. A look-alike
 // ("evilsampleledger.example") is not a subdomain of "sampleledger.example".
 export function citedBrand(citations, brandDomain) {
@@ -208,6 +213,8 @@ export async function handleFanout(env, body) {
 // usage_daily's primary key. Today's spend adds the free previews requested that UTC day (audit_requests.cost_micros,
 // Phase 12B), in the same query, so DAILY_SPEND_CAP_USD covers both. google_month_calls (Phase 12D): the Google AI
 // Overviews provider calls of every account this UTC month, on usage_daily's day index, for GOOGLE_MONTHLY_CALL_LIMIT.
+// `clockDay` is the UTC day now: Google's month is the clock's, whatever run date the check is for (the provider counts
+// when it is asked), and a Google check's usage is kept, and its spend measured, on that day.
 const CHECK_SQL = `SELECT p.id AS prompt_id, p.kind, p.text, p.active AS prompt_active,
     b.id AS brand_id, b.name, b.domain, b.aliases_json, b.active AS brand_active,
     a.id AS account_id, a.status, a.tier, a.limits_json,
@@ -220,8 +227,21 @@ const CHECK_SQL = `SELECT p.id AS prompt_id, p.kind, p.text, p.active AS prompt_
   FROM prompts p JOIN brands b ON b.id = p.brand_id JOIN accounts a ON a.id = p.account_id
   WHERE p.id = ?`;
 
-const loadCheck = (env, promptId, engine, day) => env.DB.prepare(CHECK_SQL)
-  .bind(engine, day, engine, day, ...ENGINE_IDS, `${day.slice(0, 8)}01`, day, ...daySpendArgs(day), `${day.slice(0, 8)}01`, day, promptId).first();
+const loadCheck = (env, promptId, engine, day, clockDay = day) => {
+  const spendDay = engine === GOOGLE_ENGINE ? clockDay : day;
+  return env.DB.prepare(CHECK_SQL)
+    .bind(engine, day, engine, day, ...ENGINE_IDS, `${spendDay.slice(0, 8)}01`, spendDay, ...daySpendArgs(spendDay), ...monthOf(clockDay), promptId).first();
+};
+const monthOf = day => [`${day.slice(0, 8)}01`, `${day.slice(0, 8)}31`];
+
+// Adds the calls a Google check may make to usage_daily, only while the month's calls are under the limit: one statement,
+// so two checks at once cannot both take the last call. SETTLE_GOOGLE then corrects the calls and adds the cost.
+const RESERVE_GOOGLE = `INSERT INTO usage_daily (account_id, engine, day, calls, cost_micros)
+  SELECT ?, '${GOOGLE_ENGINE}', ?, ?, 0
+  WHERE (SELECT COALESCE(SUM(g.calls), 0) FROM usage_daily g WHERE g.engine = '${GOOGLE_ENGINE}' AND g.day >= ? AND g.day <= ?) < ?
+  ON CONFLICT(account_id, engine, day) DO UPDATE SET calls = calls + excluded.calls`;
+const SETTLE_GOOGLE = `UPDATE usage_daily SET calls = MAX(calls + ?, 0), cost_micros = cost_micros + ?
+  WHERE account_id = ? AND engine = '${GOOGLE_ENGINE}' AND day = ?`;
 
 // The run columns (migrations/0012_runs.sql): answers asked, ok, named, recognised and cited, answer 1's position
 // and the position sum and count over the ok answers.
@@ -262,7 +282,9 @@ const UPSERT_ROLLUP = 'INSERT INTO daily_rollups (brand_id, engine, day, categor
 // run columns (absent: NULL, a row stored without asking); `outcome.extraRuns` are answers 2..N for check_runs;
 // each mention carries its runNo and position; `outcome.calls` and `outcome.usageMicros` are every answer's calls
 // and cost for usage_daily (by default 1 call and the row's cost_micros). `outcome.recordCalls` (Phase 12D) writes the
-// usage row even at no cost: a not_shown Google check on the free plan made calls that the monthly limit must count.
+// usage row even at no cost. `outcome.reserved` ({ day, calls }): a Google check's calls are already in usage_daily
+// (RESERVE_GOOGLE), so the batch corrects that row instead of adding to it; a duplicate, whose batch rolled back, corrects
+// it on its own, because its requests were made too.
 async function storeCheck(env, row, engine, day, outcome, now, replace = null) {
   const db = env.DB;
   const ok = outcome.status === 'ok';
@@ -309,7 +331,11 @@ async function storeCheck(env, row, engine, day, outcome, now, replace = null) {
     statements.push(db.prepare(INSERT_MENTION).bind(row.prompt_id, engine, day, row.brand_id, day, m.name, m.tracked ? 1 : 0, m.runNo ?? 1, m.position ?? null));
   }
   // A billed call counts toward usage (and both spend caps) even when its answer is not used (no_search_used).
-  if (ok || usageMicros > 0 || outcome.recordCalls === true) statements.push(db.prepare(UPSERT_USAGE).bind(row.account_id, engine, day, outcome.calls ?? 1, usageMicros));
+  const reserved = outcome.reserved || null;
+  const settle = reserved
+    ? () => db.prepare(SETTLE_GOOGLE).bind((outcome.calls ?? 1) - reserved.calls, usageMicros, row.account_id, reserved.day) : null;
+  if (settle) statements.push(settle());
+  else if (ok || usageMicros > 0 || outcome.recordCalls === true) statements.push(db.prepare(UPSERT_USAGE).bind(row.account_id, engine, day, outcome.calls ?? 1, usageMicros));
   statements.push(db.prepare(UPSERT_ROLLUP).bind(
     row.brand_id, engine, day,
     ok && category ? 1 : 0, ok && category && outcome.named ? 1 : 0,
@@ -328,7 +354,10 @@ async function storeCheck(env, row, engine, day, outcome, now, replace = null) {
     await db.batch(statements);
     return true;
   } catch (e) {
-    if (/UNIQUE constraint failed/i.test(String(e && e.message)) && /checks\./.test(String(e && e.message))) return false;
+    if (/UNIQUE constraint failed/i.test(String(e && e.message)) && /checks\./.test(String(e && e.message))) {
+      if (settle) await settle().run().catch(err => console.error('google_settle_failed', errorCode(err)));
+      return false;
+    }
     throw e;
   }
 }
@@ -418,7 +447,8 @@ export async function handleCheck(env, body, message, deps = {}) {
     console.error('check_invalid_message');
     return 'invalid';
   }
-  const row = await loadCheck(env, promptId, engine, day);
+  const clockDay = dayOf(now);
+  const row = await loadCheck(env, promptId, engine, day, clockDay);
   if (!row) return 'gone';
   // A retry run may replace a failed or skipped row; anything else that exists ends the message.
   const replace = row.done && body.retry === true && (row.done_status === 'failed' || row.done_status === 'skipped')
@@ -436,11 +466,11 @@ export async function handleCheck(env, body, message, deps = {}) {
   // An engine that cannot search is never asked: its row is skipped (no_search), never a plain answer.
   if (client.search !== true) return store({ status: 'skipped', error: 'no_search' });
   if (!configured(env, engine)) return store({ status: 'skipped', error: 'unconfigured' });
-  // Google AI Overviews: the month's provider calls against GOOGLE_MONTHLY_CALL_LIMIT (empty or 0: no limit).
-  if (engine === GOOGLE_ENGINE) {
-    const limit = googleCallLimit(env);
-    if (limit > 0 && (Number(row.google_month_calls) || 0) >= limit) return store({ status: 'skipped', error: 'quota' });
-  }
+  // Google AI Overviews: the month's provider calls against GOOGLE_MONTHLY_CALL_LIMIT (googleCallLimit: Infinity for
+  // "unlimited", 0 when it is 0 or cannot be read).
+  const google = engine === GOOGLE_ENGINE;
+  const googleLimit = google ? googleCallLimit(env) : Infinity;
+  if (google && (Number(row.google_month_calls) || 0) >= googleLimit) return store({ status: 'skipped', error: 'quota' });
 
   // Other names are kept for category prompts only: a question about the brand itself is often answered with
   // a list of its services, which are not other businesses. So a brand prompt needs no competitor list.
@@ -451,7 +481,8 @@ export async function handleCheck(env, body, message, deps = {}) {
       .results.map(c => ({ name: c.name, aliases: parseList(c.aliases_json) }))
     : [];
 
-  // Phase 12B: the engine is asked runsFor(env, engine) times at once (RUNS_PER_CHECK), always with web search.
+  // Phase 12B: the engine is asked runsFor(env, engine) times (RUNS_PER_CHECK), always with web search: at once, or one
+  // after another where the registry paces it (engines/ask.js, Perplexity).
   // - No ok answer: when every answer threw, the check is retried while any error is retryable and deliveries remain,
   //   then stored failed (answer 1's error) with no check_runs; an answer the engine gave without searching makes it
   //   skipped (no_search_used) with every answer's cost instead; a client that returned nothing, skipped (unconfigured).
@@ -459,6 +490,15 @@ export async function handleCheck(env, body, message, deps = {}) {
   //   the other answers, ok or not, go in check_runs as 2..N in the order they were asked; the run columns and the
   //   *_runs counters add up the ok answers. A failed search is never asked again without search.
   const runs = runsFor(env, engine);
+  // Last thing before asking, so nothing else can throw in between.
+  let reserved = null;
+  if (google) {
+    const calls = runs * maxCallsPerAsk(env);
+    const out = await env.DB.prepare(RESERVE_GOOGLE)
+      .bind(row.account_id, clockDay, calls, ...monthOf(clockDay), Math.min(googleLimit, Number.MAX_SAFE_INTEGER)).run();
+    if (!out.meta.changes) return store({ status: 'skipped', error: 'quota' });
+    reserved = { day: clockDay, calls };
+  }
   const ask = async () => {
     const started = Date.now();
     try {
@@ -467,12 +507,13 @@ export async function handleCheck(env, body, message, deps = {}) {
       throw Object.assign(new Error('ask_failed'), { cause: e, latencyMs: Date.now() - started });
     }
   };
-  const settled = await Promise.allSettled(Array.from({ length: runs }, ask));
+  const settled = await settleRuns(client, runs, ask, { sleep: deps.sleep });
   const answers = settled.map(s => {
     if (s.status === 'rejected') {
       const e = s.reason && s.reason.cause;
       const known = e && typeof e.retryable === 'boolean' && /^[a-z]+_[a-z0-9_]+$/.test(e.message);
-      return { kind: 'failed', error: known ? e.message : `${engine}_error`, retryable: Boolean(known && e.retryable), latencyMs: s.reason.latencyMs };
+      return { kind: 'failed', error: known ? e.message : `${engine}_error`, retryable: Boolean(known && e.retryable), latencyMs: s.reason.latencyMs,
+        ...(known && Number.isInteger(e.calls) ? { calls: e.calls, costMicros: Math.max(0, Number(e.costMicros) || 0) } : {}) };
     }
     const { result, latencyMs } = s.value;
     if (!result) return { kind: 'unconfigured', latencyMs };
@@ -487,16 +528,20 @@ export async function handleCheck(env, body, message, deps = {}) {
   const oks = answers.filter(a => a.kind === 'ok');
   const billed = answers.reduce((n, a) => n + (a.costMicros || 0), 0);
   // Provider calls for usage_daily: one per answer asked, except where a client reports its own count (Google: two
-  // with SerpApi's follow-up). A failed answer counts its one call, as before.
-  const callCount = a => (a.kind === 'ok' && Number.isInteger(a.result.calls) && a.result.calls > 0 ? a.result.calls
-    : Number.isInteger(a.calls) && a.calls > 0 ? a.calls : 1);
+  // with SerpApi's follow-up, on an answer and on an error alike). A failed answer without a count is one call, or for
+  // Google the number reserved for it (an unexpected exception: both requests may have been made); a Google answer that
+  // came back unconfigured made none.
+  const callCount = a => (google && a.kind === 'unconfigured' ? 0
+    : a.kind === 'ok' && Number.isInteger(a.result.calls) && a.result.calls > 0 ? a.result.calls
+    : Number.isInteger(a.calls) && a.calls > 0 ? a.calls
+    : google && a.kind === 'failed' ? maxCallsPerAsk(env) : 1);
   const calls = answers.reduce((n, a) => n + callCount(a), 0);
 
   if (!oks.length) {
     const hidden = answers.find(a => a.kind === 'not_shown');
     if (hidden) {
       return store({ status: 'skipped', error: 'not_shown', model: hidden.model, latencyMs: hidden.latencyMs, costMicros: billed,
-        calls, recordCalls: true, runs: { asked: runs, ok: 0 } });
+        calls, recordCalls: true, reserved, runs: { asked: runs, ok: 0 } });
     }
     const unused = answers.find(a => a.kind === 'no_search_used');
     if (unused) {
@@ -504,13 +549,18 @@ export async function handleCheck(env, body, message, deps = {}) {
         calls: runs, runs: { asked: runs, ok: 0 } });
     }
     const failed = answers.filter(a => a.kind === 'failed');
-    if (!failed.length) return store({ status: 'skipped', error: 'unconfigured' });
+    if (!failed.length) return store({ status: 'skipped', error: 'unconfigured', calls, reserved });
     const attempts = Number(message && message.attempts) || 1;
     if (failed.some(a => a.retryable) && attempts < MAX_ATTEMPTS) {
+      // The requests this delivery made stay counted; a failed correction leaves the reserved number, which is never lower.
+      if (reserved) {
+        await env.DB.prepare(SETTLE_GOOGLE).bind(calls - reserved.calls, billed, row.account_id, reserved.day).run()
+          .catch(e => console.error('google_settle_failed', errorCode(e)));
+      }
       message.retry({ delaySeconds: RETRY_DELAYS[attempts - 1] ?? RETRY_DELAYS[RETRY_DELAYS.length - 1] });
       return 'retry';
     }
-    return store({ status: 'failed', error: failed[0].error, latencyMs: failed[0].latencyMs, runs: { asked: runs, ok: 0 } });
+    return store({ status: 'failed', error: failed[0].error, latencyMs: failed[0].latencyMs, costMicros: billed, calls, reserved, runs: { asked: runs, ok: 0 } });
   }
 
   // A category answer's other names: one call to NAMES_MODEL (names.js) per ok answer, at once, each falling back to
@@ -533,7 +583,8 @@ export async function handleCheck(env, body, message, deps = {}) {
       position: positions ? positions.brand : null,
       citations,
       citedSources: Array.isArray(result.citedSources) ? result.citedSources : [],
-      cited: citedBrand(citations, row.domain),
+      // The sources the answer cited, not every one returned with it: the same basis as Recognised.
+      cited: citedBrand(result.citedSources, row.domain),
       latencyMs: a.latencyMs,
       costMicros: a.costMicros + (found[i] ? found[i].costMicros : 0),
       namesSource: found[i] ? found[i].source : null,
@@ -572,6 +623,7 @@ export async function handleCheck(env, body, message, deps = {}) {
     mentions: read.flatMap((r, i) => r.names.map(m => ({ ...m, runNo: ordered.indexOf(oks[i]) + 1 }))),
     extraRuns,
     calls,
+    reserved,
     usageMicros: billed + found.reduce((n, f) => n + (f ? f.costMicros : 0), 0),
     runs: {
       asked: runs,
@@ -733,7 +785,9 @@ export async function buildDigest(env, now = Date.now(), day = dayOf(now - DAY_M
   const googleRows = count(GOOGLE_ENGINE, () => true);
   if (googleRows || googleCalls || configured(env, GOOGLE_ENGINE)) {
     const limit = googleCallLimit(env);
-    lines.push(`Google AI Overviews calls this month (UTC, all accounts): ${googleCalls} of ${limit > 0 ? `GOOGLE_MONTHLY_CALL_LIMIT ${limit}` : 'no limit (GOOGLE_MONTHLY_CALL_LIMIT is empty or 0)'}; `
+    const limitText = limit === Infinity ? 'no limit (GOOGLE_MONTHLY_CALL_LIMIT is unlimited)'
+      : limit > 0 ? `GOOGLE_MONTHLY_CALL_LIMIT ${limit}` : 'none allowed: GOOGLE_MONTHLY_CALL_LIMIT is 0, empty or invalid';
+    lines.push(`Google AI Overviews calls this month (UTC, all accounts of this environment): ${googleCalls} of ${limitText}; `
       + `on ${day}: no AI Overview shown ${count(GOOGLE_ENGINE, r => r.status === 'skipped' && r.error === 'not_shown')}, `
       + `skipped at the monthly limit (quota) ${count(GOOGLE_ENGINE, r => r.status === 'skipped' && r.error === 'quota')}`);
   }

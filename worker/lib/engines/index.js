@@ -13,10 +13,14 @@ import { ask as askGemini } from './gemini.js';
 import { ask as askGoogle, googleConfigured } from './google.js';
 import { configuredValue } from './http.js';
 
+// Perplexity's account allows one request a second (its 429s answered x-ratelimit-limit 1 and Retry-After 1, live
+// 2026-12-02), so its answers are asked one after another (engines/ask.js).
+export const PERPLEXITY_PACE = Object.freeze({ gapMs: 1100, retries: 3, jitterMs: 900, maxWaitMs: 5000 });
+
 export const ENGINES = Object.freeze([
   Object.freeze({ id: 'anthropic', label: 'Claude', shortLabel: 'Claude', search: true, keyVar: 'ANTHROPIC_API_KEY', modelVar: 'ANTHROPIC_RUN_MODEL', ask: askAnthropic }),
   Object.freeze({ id: 'openai', label: 'ChatGPT (via API)', shortLabel: 'ChatGPT', search: true, keyVar: 'OPENAI_API_KEY', modelVar: 'OPENAI_MODEL', ask: askOpenai }),
-  Object.freeze({ id: 'perplexity', label: 'Perplexity', shortLabel: 'Perplexity', search: true, keyVar: 'PERPLEXITY_API_KEY', modelVar: 'PERPLEXITY_MODEL', ask: askPerplexity }),
+  Object.freeze({ id: 'perplexity', label: 'Perplexity', shortLabel: 'Perplexity', search: true, keyVar: 'PERPLEXITY_API_KEY', modelVar: 'PERPLEXITY_MODEL', ask: askPerplexity, pace: PERPLEXITY_PACE }),
   Object.freeze({ id: 'gemini', label: 'Gemini', shortLabel: 'Gemini', search: true, keyVar: 'GEMINI_API_KEY', modelVar: 'GEMINI_MODEL', ask: askGemini }),
   Object.freeze({ id: 'aioverview', label: 'Google AI Overviews', shortLabel: 'Google AIO', search: true, maxRuns: 1, configured: googleConfigured, ask: askGoogle }),
 ]);

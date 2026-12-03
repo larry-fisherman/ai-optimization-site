@@ -64,6 +64,7 @@ export async function fetchAiOverview(env, query, fetchFn = fetch, { country = '
   const notShown = { shown: false, text: '', references: [], costMicros, model: PROVIDER, calls: 1 };
   if (!item) return notShown;
   const text = overviewText(item);
-  if (!text) return notShown;
+  // Google offered an overview that could not be read: a failure, never "not shown" (as serpapi.js).
+  if (!text) throw Object.assign(engineError(ENGINE, 'overview_unreadable'), { calls: 1, costMicros });
   return { shown: true, text, references: references(item), costMicros, model: PROVIDER, calls: 1 };
 }

@@ -5,6 +5,7 @@ import { jsonResponse } from './http.js';
 import { timingSafeEqual } from './stripe.js';
 import { parseEmail, parseBrand, accountEmailKey, cleanText, MAX_PROMPT } from './validate.js';
 import { ENGINE_IDS, engineById, configured } from './engines/index.js';
+import { settleRuns } from './engines/ask.js';
 import { estimateCostMicros } from './engines/pricing.js';
 import {
   ACCOUNT_TIERS, ACCOUNT_STATUSES, RUN_STATUSES, limitsFor, enginesFor, parseLimits, overLimit, canRun, MAX_RUNS,
@@ -413,7 +414,7 @@ export async function handleAdminProbe(request, env, ctx, deps = {}) {
   const runs = read.body.runs;
   if (runs !== undefined && !(Number.isInteger(runs) && runs >= 1 && runs <= MAX_RUNS)) return invalid('invalid_runs', { max: MAX_RUNS });
   if (!configured(env, engine.id)) return jsonResponse({ ok: false, error: 'unconfigured' }, 200);
-  if (runs !== undefined) return probeRuns(env, engine, prompt, search, Math.min(runs, Number.isInteger(engine.maxRuns) ? engine.maxRuns : MAX_RUNS), fetchFn);
+  if (runs !== undefined) return probeRuns(env, engine, prompt, search, Math.min(runs, Number.isInteger(engine.maxRuns) ? engine.maxRuns : MAX_RUNS), fetchFn, deps.sleep);
   const started = Date.now();
   let result;
   try {
@@ -443,17 +444,20 @@ export async function handleAdminProbe(request, env, ctx, deps = {}) {
 const probeCode = (engine, e) => (e && typeof e.retryable === 'boolean' && /^[a-z]+_[a-z0-9_]+$/.test(e.message) ? e.message : `${engine.id}_error`);
 
 // The probe with `runs` (Phase 12B): `n` answers at once. Stores nothing; logs error codes only.
-async function probeRuns(env, engine, prompt, search, n, fetchFn) {
+async function probeRuns(env, engine, prompt, search, n, fetchFn, sleep) {
   const started = Date.now();
+  const failed = reason => {
+    const code = probeCode(engine, reason && reason.cause);
+    console.error('admin_probe_failed', code);
+    return { ok: false, error: code };
+  };
   const one = async () => {
     const t0 = Date.now();
     let result;
     try {
       result = await engine.ask(env, prompt, fetchFn, { search });
     } catch (e) {
-      const code = probeCode(engine, e);
-      console.error('admin_probe_failed', code);
-      return { ok: false, error: code };
+      throw Object.assign(new Error('ask_failed'), { cause: e });
     }
     if (!result) return { ok: false, error: 'unconfigured' };
     const out = {
@@ -468,7 +472,7 @@ async function probeRuns(env, engine, prompt, search, n, fetchFn) {
     if (result.notShown === true) Object.assign(out, { answer: null, notShown: true, citations: [] });
     return out;
   };
-  const answers = await Promise.all(Array.from({ length: n }, one));
+  const answers = (await settleRuns(engine, n, one, { sleep })).map((s, i) => (s.status === 'fulfilled' ? s.value : failed(s.reason, i)));
   if (answers.every(a => !a.ok)) {
     return answers.every(a => a.error === 'unconfigured')
       ? jsonResponse({ ok: false, error: 'unconfigured' }, 200)

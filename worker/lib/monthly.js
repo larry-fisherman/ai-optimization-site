@@ -5,7 +5,7 @@ import { canRun, enginesFor, RUN_STATUSES, checkDaysFor, weekdaysAnd } from './p
 import { engineById } from './engines/index.js';
 import { ENGINE as GOOGLE_ENGINE } from './engines/google.js';
 import { escapeHtml } from './report.js';
-import { OK_RUNS, POSITIVE_RUNS, CITED_RUNS, POSITION_SUM, POSITION_N, avgPosition } from './runs.js';
+import { OK_RUNS, POSITIVE_RUNS, CITED_RUNS, POSITION_SUM, POSITION_N, avgPosition, CITED_RULE_FROM } from './runs.js';
 import { sendEmail } from './resend.js';
 import {
   C, FONT, DEFAULT_SITE_URL, siteUrl, dashboardUrl, emailHtml, textFooter, h1, h2, eyebrow, p, list, button, fallbackLink, panel, divider,
@@ -121,7 +121,7 @@ export async function queryReport(env, context, month) {
     db.prepare(`SELECT MIN(day) AS first, MAX(day) AS last, COUNT(DISTINCT day) AS days FROM daily_rollups
       WHERE brand_id = ? AND engine IN (${inE}) AND day >= ? AND day <= ? AND search_category_checks + search_brand_checks > 0`).bind(b, ...engines, from, to),
     db.prepare(`SELECT prompt_id, engine, SUM(status = 'ok') AS checked, SUM(status = 'ok' AND COALESCE(named, recognised, 0) = 1) AS positive,
-        SUM(status = 'ok' AND cited = 1) AS cited,
+        SUM(${CITED_RUNS} > 0) AS cited,
         SUM(${OK_RUNS}) AS answers, SUM(${POSITIVE_RUNS}) AS positive_answers, SUM(${CITED_RUNS}) AS cited_answers,
         SUM(${POSITION_SUM}) AS position_sum, SUM(${POSITION_N}) AS position_n,
         SUM(status = 'skipped' AND error = 'not_shown') AS not_shown, SUM(status = 'skipped' AND error = 'quota') AS quota
@@ -292,7 +292,7 @@ export async function buildReport(env, brandId, month, context) {
 
 // Web search only (Phase 12A-2, wording item 12A2-02): one sentence on how each assistant is asked. Phase 12F
 // (wording item 12F-08, owner O-Q7): the closing sentence is the two-line honesty copy.
-export const MONTHLY_DISCLAIMER_SEARCH = 'How these results are made: each assistant is asked through its API with live web search, so its answers may differ from what its own app shows a person. “Named” and “recognised” are simple text checks on each answer. Your dashboard has every answer, exactly as the AI gave it, with the sources it cited. No one can guarantee an AI assistant will mention or cite you.';
+export const MONTHLY_DISCLAIMER_SEARCH = 'How these results are made: each assistant is asked through its API with live web search, so its answers may differ from what its own app shows a person. “Named” and “recognised” are simple text checks on each answer. For 90 days your dashboard shows every answer as the AI gave it, with its sources; links are shown as text and an answer is cut to 4,000 characters. No one can guarantee an AI assistant will mention or cite you.';
 // The disclaimer of the reports built with Phase 7b's two kinds of result, kept for their unsent drafts. Their
 // schedule differed by plan and phase and is not in the snapshot, so it names no days (wording item 12A2-21; sent
 // reports are frozen text and unchanged).
@@ -303,6 +303,10 @@ export const SEARCH_LABEL = 'With live web search';
 export const PLAIN_LABEL = 'From built-in knowledge';
 export const CITED_TITLE = 'Where your site was cited';
 export const CHATGPT_NOTE = 'ChatGPT results come from OpenAI’s API, which can answer differently from the ChatGPT app.';
+// Added when the report has Google AI Overviews, which no API of Google's gives.
+export const GOOGLE_NOTE = 'Google AI Overviews has no API of its own. We run each question as a Google search through a search-data provider, once per check, and read the AI Overview when Google shows one.';
+// Added when the month started before the cited rule changed (runs.js CITED_RULE_FROM).
+export const CITED_RULE_NOTE = `From ${dayLabel(CITED_RULE_FROM)}, “Your site cited as a source” counts only sources the answer cited. Before that it counted every source returned with the answer.`;
 export const NAMES_NOTE = 'The names the assistants gave in their answers to questions about your field, with how many answers gave each. The assistants chose these names; Legible does not.';
 // With the two kinds shown, the note says the lists are kept apart.
 export const NAMES_NOTE_MODES = 'The names the assistants gave in their answers to questions about your field, with how many answers gave each, for each kind of answer apart. The assistants chose these names; Legible does not.';
@@ -517,7 +521,7 @@ const cellText = (kind, c) => {
 };
 export const LEGEND = '✓ on every day it was checked · ◐ on some days · ✗ on none of them · – no answer this month. Day counts are in brackets.';
 // Phase 12C (wording item 12C-15): a snapshot with answers.
-export const LEGEND_RUNS = '✓ in every answer · ◐ in some answers · ✗ in none of them · – no answer this month. Each question is asked several times a day, and every answer is counted.';
+export const LEGEND_RUNS = '✓ in every answer · ◐ in some answers · ✗ in none of them · – no answer this month. Every answer the assistants gave this month is counted.';
 // One cell of a snapshot with answers as a mark, a word and its line beneath: "41 of 90 answers · average position 2".
 export function runCellMark(kind, c) {
   const brand = kind === 'brand';
@@ -750,13 +754,17 @@ ${half(`Questions about ${b}`, recognised, f.r, f.rm, true)}
 
   // How these results are made: quiet, near the end.
   const disclaimer = isSearchOnly(data) ? MONTHLY_DISCLAIMER_SEARCH : modes ? MONTHLY_DISCLAIMER : MONTHLY_DISCLAIMER_PLAIN;
+  const more = [
+    ...(hasChatGpt ? [CHATGPT_NOTE] : []),
+    ...(isSearchOnly(data) && data.engines.some(e => e.id === 'aioverview') ? [GOOGLE_NOTE] : []),
+    ...(isSearchOnly(data) && monthRange(data.month).from < CITED_RULE_FROM ? [CITED_RULE_NOTE] : []),
+  ];
   const split = disclaimer.indexOf(': ');
   const how = disclaimer.slice(0, split);
   const rest = disclaimer.slice(split + 2).replace(/^./, ch => ch.toUpperCase());
   html.push(panel(`<p class="em-text" style="margin:0 0 6px;${S};font-size:14px;line-height:20px;font-weight:700;color:${C.charcoal}">${escapeHtml(how)}</p>`
-    + p(rest, { muted: true, small: true, margin: hasChatGpt ? '0 0 8px' : '0' })
-    + (hasChatGpt ? p(CHATGPT_NOTE, { muted: true, small: true, margin: '0' }) : '')));
-  text.push('', 'HOW THESE RESULTS ARE MADE', disclaimer, ...(hasChatGpt ? [CHATGPT_NOTE] : []));
+    + [rest, ...more].map((line, i) => p(line, { muted: true, small: true, margin: i < more.length ? '0 0 8px' : '0' })).join('')));
+  text.push('', 'HOW THESE RESULTS ARE MADE', disclaimer, ...more);
 
   const engines = data.engines.map(e => e.label);
   const preheader = `${b}, ${data.monthLabel}: how ${engines.length > 1 ? `${engines.slice(0, -1).join(', ')} and ${engines.at(-1)}` : engines[0]} answered this month.`;

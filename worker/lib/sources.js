@@ -13,23 +13,28 @@
 // Attribution. An answer's sources belong to the whole answer, not to one name in it: a site counted under a name was
 // cited in an answer that named it, which does not mean the name came from that site. Nothing here claims more.
 //
-// Domains. Each cited source's domain is folded to its registrable domain (findings.js registrableDomain:
-// m.yelp.com and www.yelp.com are yelp.com), except the brand's own domain and its subdomains, which stay the brand's
-// domain and are reported apart (`ownSite`), never as a site to get onto. An answer counts once per domain however
-// many of its sources are on it.
+// Domains. Each cited source's domain is folded to its registrable domain (m.yelp.com and www.yelp.com are yelp.com; the
+// rule of findings.js registrableDomain, written in SQL below), except the brand's own domain and its subdomains, which
+// stay the brand's domain and are reported apart (`ownSite`), never as a site to get onto. An answer counts once per
+// domain however many of its sources are on it.
 //
 // Returns { brand, window: { from, to, clipped }, engines, answers, excluded, citedFrom, ownSite: { domain,
 // answersCiting }, gapAnswers, gaps: [{ domain, answersCiting, examples }], names: [{ name, tracked, answers,
 // alsoNamedYou, domains: [{ domain, answersCiting, alsoNamedYou, examples }] }] }:
 //   answers       the answers counted (ok, web search, with their cited sources recorded);
-//   names         the top TOP_NAMES other names by the answers that gave them (or, with `name`, that name only), each
-//                 with the domains cited in the answers that named it (top TOP_DOMAINS): answersCiting of `answers`,
-//                 alsoNamedYou of those that also named the brand;
+//   names         the top TOP_NAMES other names by the answers that gave them, each with the domains cited in the answers
+//                 that named it (top TOP_DOMAINS): answersCiting of `answers`, alsoNamedYou of those that also named the
+//                 brand;
 //   gaps          domains ranked by the answers that named another name but not the brand (gapAnswers of them);
 //   examples      up to MAX_EXAMPLES { title, url } per domain, as text: the page never makes them links.
-// D1 calls: the session lookup, the account's brands, one batch of three reads. 3.
+// With `name` (a name outside the top ten, chosen in Competitors and other names) it returns { brand, window, engines,
+// names: [that name] } only, from the answers that gave the name: the whole period is not read again.
+//
+// All grouping and counting is done in SQL (a Growth brand's month is about 7,400 answers, 37,000 cited sources and up to
+// 60,000 names), so the Worker receives at most MAX_ROWS short rows: the totals, the names, TOP_DOMAINS a name, the gaps
+// and MAX_EXAMPLES a domain shown.
+// D1 calls: the session lookup, the account's brands, one query. 3.
 import { jsonResponse } from './http.js';
-import { registrableDomain } from './findings.js';
 import { scope, rawWindow, planEngines } from './dashboard.js';
 
 export const TOP_NAMES = 10;
@@ -37,123 +42,105 @@ export const TOP_DOMAINS = 10;
 export const TOP_GAPS = 10;
 export const MAX_EXAMPLES = 3;
 export const MAX_NAME = 200;
+export const MAX_ROWS = 1 + TOP_NAMES + TOP_NAMES * TOP_DOMAINS + TOP_GAPS + MAX_EXAMPLES * (TOP_NAMES * TOP_DOMAINS + TOP_GAPS);
 
 const errorCode = e => String((e && e.message) || 'error').split(':')[0].slice(0, 60);
 const fail = (error, status) => jsonResponse({ error }, status);
-const marks = list => list.map(() => '?').join(', ');
 const BRANDS_SQL = 'SELECT id, name, domain FROM brands WHERE account_id = ? AND active = 1 ORDER BY id';
 
 const bareDomain = d => String(d ?? '').trim().toLowerCase().replace(/\.$/, '').replace(/^www\./, '');
 
-// The key a cited domain is counted under: the brand's own domain for it and its subdomains, else the registrable
-// domain. '' for nothing usable.
-export function domainKey(domain, brandDomain) {
-  const d = bareDomain(domain);
-  if (!d) return '';
-  const own = bareDomain(brandDomain);
-  if (own && (d === own || d.endsWith(`.${own}`))) return own;
-  return registrableDomain(d);
+// The SQL. Bound once each, by number: 1 brand id, 2 account id, 3 from, 4 to, 5 the brand's own bare domain, 6 the asked
+// name (or NULL), then the engine ids.
+const inScope = n => `c.brand_id = ?1 AND c.account_id = ?2 AND c.run_date >= ?3 AND c.run_date <= ?4
+        AND c.engine IN (${Array.from({ length: n }, (_, i) => `?${7 + i}`).join(', ')}) AND c.mode = 'search' AND c.status = 'ok'`;
+
+// The answers with their cited sources recorded: answer 1 from checks, ok answers 2..N from check_runs.
+const answersSql = n => `SELECT c.id AS check_id, 1 AS run_no, c.run_date AS day, COALESCE(c.named, 0) = 1 AS named, c.cited_json AS cited_json FROM checks c
+      WHERE ${inScope(n)}
+    UNION ALL
+    SELECT r.check_id, r.run_no, c.run_date, COALESCE(r.named, 0) = 1, r.cited_json
+      FROM checks c JOIN check_runs r ON r.check_id = c.id WHERE ${inScope(n)} AND r.status = 'ok'`;
+
+// The names of those answers, one row per answer and name (NULL run_no is answer 1).
+const namesSql = (n, one) => `SELECT m.check_id AS check_id, COALESCE(m.run_no, 1) AS run_no, m.name AS name, MAX(m.tracked = 1) AS tracked,
+      MAX(COALESCE(CASE WHEN COALESCE(m.run_no, 1) = 1 THEN c.named ELSE r.named END, 0) = 1) AS named
+    FROM mentions m JOIN checks c ON c.id = m.check_id LEFT JOIN check_runs r ON r.check_id = m.check_id AND r.run_no = m.run_no
+    WHERE m.brand_id = ?1 AND m.run_date >= ?3 AND m.run_date <= ?4 AND ${inScope(n)}${one ? ' AND m.name = ?6' : ''}
+      AND CASE WHEN COALESCE(m.run_no, 1) = 1 THEN c.cited_json IS NOT NULL ELSE r.status = 'ok' AND r.cited_json IS NOT NULL END
+    GROUP BY m.check_id, COALESCE(m.run_no, 1), m.name`;
+
+// A stored value that is not a JSON array reads as no sources.
+const eachSource = json => `json_each(CASE WHEN json_valid(${json}) AND json_type(${json}) = 'array' THEN ${json} ELSE '[]' END)`;
+
+// One row per answer and stored domain: the first of its sources on that domain, by position in the list (SQLite takes
+// the bare url and title from the row MIN picks).
+const rawSql = from => `SELECT a.check_id AS check_id, a.run_no AS run_no, j.value ->> '$.domain' AS stored,
+      a.check_id * 1000 + a.run_no * 100 + MIN(CAST(j.key AS INTEGER)) AS ord, j.value ->> '$.url' AS url, j.value ->> '$.title' AS title
+    FROM (${from}) a, ${eachSource('a.cited_json')} j
+    WHERE a.cited_json IS NOT NULL AND j.type = 'object' AND json_type(j.value, '$.domain') = 'text'
+    GROUP BY a.check_id, a.run_no, stored`;
+
+// Each stored domain folded, once. The fold peels labels off the end: rtrim(x, <x without its dots>) is x without its last
+// label. Step by step: d the bare domain, b1 and r1 without its last label, b2 without its last two. A two-letter ending
+// after co, com, org, net, gov, ac or edu keeps three labels, anything else two.
+const foldCtes = `f0 AS MATERIALIZED (SELECT stored, rtrim(lower(trim(stored)), '.') AS t FROM (SELECT DISTINCT stored FROM raw)),
+    f1 AS MATERIALIZED (SELECT stored, CASE WHEN substr(t, 1, 4) = 'www.' THEN substr(t, 5) ELSE t END AS d FROM f0),
+    f2 AS MATERIALIZED (SELECT stored, d, rtrim(d, replace(d, '.', '')) AS b1, rtrim(rtrim(d, replace(d, '.', '')), '.') AS r1 FROM f1 WHERE d <> ''),
+    f3 AS MATERIALIZED (SELECT stored, d, b1, r1, rtrim(r1, replace(r1, '.', '')) AS b2 FROM f2),
+    fold AS MATERIALIZED (SELECT stored, CASE
+        WHEN ?5 <> '' AND (d = ?5 OR substr(d, -length(?5) - 1) = '.' || ?5) THEN ?5
+        WHEN length(d) - length(b1) = 2 AND substr(r1, length(b2) + 1) IN ('co', 'com', 'org', 'net', 'gov', 'ac', 'edu')
+          THEN substr(d, length(rtrim(rtrim(b2, '.'), replace(b2, '.', ''))) + 1)
+        ELSE substr(d, length(b2) + 1) END AS domain FROM f3)`;
+
+// Every row: kind, name, domain, n (answers), also (of them, those that named the brand), x and y by kind.
+// 'total': n counted answers, also excluded ones, x the first counted day, y answers citing the own site, name gap answers.
+export function sourcesSql(engines, one = false) {
+  // For one name: only the answers that gave it, by primary key.
+  const from = one
+    ? `SELECT nm.check_id, nm.run_no, CASE WHEN nm.run_no = 1 THEN c.cited_json ELSE r.cited_json END AS cited_json
+        FROM nm JOIN checks c ON c.id = nm.check_id LEFT JOIN check_runs r ON r.check_id = nm.check_id AND r.run_no = nm.run_no`
+    : answersSql(engines);
+  return `WITH nm AS MATERIALIZED (${namesSql(engines, one)}),
+    raw AS MATERIALIZED (${rawSql(from)}),
+    ${foldCtes},
+    doms AS MATERIALIZED (SELECT DISTINCT raw.check_id AS check_id, raw.run_no AS run_no, fold.domain AS domain FROM raw JOIN fold ON fold.stored = raw.stored),
+    top AS MATERIALIZED (SELECT name, COUNT(*) AS n, SUM(named) AS also, MAX(tracked) AS tracked FROM nm GROUP BY name ORDER BY n DESC, name LIMIT ${TOP_NAMES}),
+    per AS MATERIALIZED (SELECT name, domain, n, also FROM (
+      SELECT name, domain, n, also, ROW_NUMBER() OVER (PARTITION BY name ORDER BY n DESC, domain) AS place FROM (
+        SELECT nm.name AS name, d.domain AS domain, COUNT(*) AS n, SUM(nm.named) AS also
+        FROM nm JOIN doms d ON d.check_id = nm.check_id AND d.run_no = nm.run_no
+        WHERE nm.name IN (SELECT name FROM top) AND d.domain <> ?5 GROUP BY nm.name, d.domain))
+      WHERE place <= ${TOP_DOMAINS}),
+    gapped AS MATERIALIZED (SELECT DISTINCT check_id, run_no FROM nm WHERE named = 0${one ? ' AND 0' : ''}),
+    gap AS MATERIALIZED (SELECT d.domain AS domain, COUNT(*) AS n FROM gapped g JOIN doms d ON d.check_id = g.check_id AND d.run_no = g.run_no
+      WHERE d.domain <> ?5 GROUP BY d.domain ORDER BY n DESC, d.domain LIMIT ${TOP_GAPS}),
+    ex AS (SELECT domain, url, title, ROW_NUMBER() OVER (PARTITION BY domain ORDER BY first) AS place FROM (
+      SELECT fold.domain AS domain, url, title, MIN(ord) AS first FROM fold JOIN raw ON raw.stored = fold.stored
+      WHERE typeof(url) = 'text' AND url <> '' AND (fold.domain IN (SELECT domain FROM per) OR fold.domain IN (SELECT domain FROM gap)) GROUP BY fold.domain, url))
+  ${one ? '' : `SELECT 'total' AS kind, (SELECT COUNT(*) FROM gapped) AS name, NULL AS domain, COALESCE(SUM(has), 0) AS n, COALESCE(SUM(NOT has), 0) AS also,
+      MIN(CASE WHEN has THEN day END) AS x, (SELECT COUNT(*) FROM doms WHERE domain = ?5) AS y
+    FROM (SELECT day, cited_json IS NOT NULL AS has FROM (${answersSql(engines)}))
+  UNION ALL `}SELECT 'name' AS kind, name, NULL AS domain, n, also, tracked AS x, NULL AS y FROM top
+  UNION ALL SELECT 'per', name, domain, n, also, NULL, NULL FROM per
+  UNION ALL SELECT 'gap', NULL, domain, n, NULL, NULL, NULL FROM gap
+  UNION ALL SELECT 'ex', NULL, domain, place, NULL, url, CASE WHEN typeof(title) = 'text' THEN title ELSE '' END FROM ex WHERE place <= ${MAX_EXAMPLES}`;
 }
 
-// The answers of the brand in the window, one row each: answer 1 from checks, ok answers 2..N from check_runs.
-// Bound: brand id, account id, from, to, engine ids; twice (once per half of the union).
-const answersSql = engineIds => {
-  const where = `c.brand_id = ? AND c.account_id = ? AND c.run_date >= ? AND c.run_date <= ? AND c.engine IN (${marks(engineIds)}) AND c.mode = 'search'`;
-  return `SELECT c.id AS check_id, 1 AS run_no, c.run_date AS day, c.named AS named, c.cited_json AS cited_json FROM checks c
-      WHERE ${where} AND c.status = 'ok'
-    UNION ALL
-    SELECT r.check_id AS check_id, r.run_no AS run_no, c.run_date AS day, r.named AS named, r.cited_json AS cited_json
-      FROM check_runs r JOIN checks c ON c.id = r.check_id
-      WHERE ${where} AND c.status = 'ok' AND r.status = 'ok'`;
-};
-
-// Turns the three reads into the response's counts. `answerRows`: { check_id, run_no, day, named, has };
-// `sourceRows`: { check_id, run_no, domain, url, title } (one per answer and stored domain); `nameRows`: { check_id,
-// run_no, name, tracked }. Exported for the tests.
-export function sourcesFrom(brand, answerRows, sourceRows, nameRows, { name = null } = {}) {
-  const key = (c, r) => `${c}:${r}`;
-  const answers = Object.create(null);
-  let excluded = 0;
-  let citedFrom = null;
-  for (const r of answerRows) {
-    if (!r.has) { excluded += 1; continue; }
-    answers[key(r.check_id, r.run_no)] = { named: r.named === 1, domains: Object.create(null), names: Object.create(null) };
-    if (citedFrom === null || r.day < citedFrom) citedFrom = r.day;
-  }
-  const own = bareDomain(brand.domain);
-  // Examples per domain, over every answer counted: the first MAX_EXAMPLES distinct URLs met.
-  const examples = Object.create(null);
-  for (const s of sourceRows) {
-    const a = answers[key(s.check_id, s.run_no)];
-    if (!a) continue;
-    const d = domainKey(s.domain, brand.domain);
-    if (!d) continue;
-    a.domains[d] = true;
-    const list = examples[d] || (examples[d] = []);
-    const url = typeof s.url === 'string' ? s.url : '';
-    if (list.length < MAX_EXAMPLES && url && !list.some(e => e.url === url)) list.push({ title: typeof s.title === 'string' ? s.title : '', url });
-  }
-  const tracked = Object.create(null);
-  for (const m of nameRows) {
-    const a = answers[key(m.check_id, m.run_no)];
-    if (!a || typeof m.name !== 'string') continue;
-    a.names[m.name] = true;
-    if (m.tracked === 1) tracked[m.name] = true;
-  }
-  const list = Object.values(answers);
-  const rank = (counts, n) => Object.keys(counts)
-    .map(d => ({ domain: d, ...counts[d] }))
-    .sort((x, y) => y.answersCiting - x.answersCiting || (x.domain < y.domain ? -1 : x.domain > y.domain ? 1 : 0))
-    .slice(0, n)
-    .map(x => ({ ...x, examples: examples[x.domain] || [] }));
-
-  // Per name: the answers that gave it, and the domains those answers cited.
-  const perName = Object.create(null);
-  for (const a of list) {
-    for (const n of Object.keys(a.names)) {
-      const p = perName[n] || (perName[n] = { answers: 0, alsoNamedYou: 0, domains: Object.create(null) });
-      p.answers += 1;
-      if (a.named) p.alsoNamedYou += 1;
-      for (const d of Object.keys(a.domains)) {
-        if (d === own) continue;
-        const c = p.domains[d] || (p.domains[d] = { answersCiting: 0, alsoNamedYou: 0 });
-        c.answersCiting += 1;
-        if (a.named) c.alsoNamedYou += 1;
-      }
-    }
-  }
-  const nameEntry = n => {
-    const p = perName[n] || { answers: 0, alsoNamedYou: 0, domains: Object.create(null) };
-    return { name: n, tracked: tracked[n] === true, answers: p.answers, alsoNamedYou: p.alsoNamedYou, domains: rank(p.domains, TOP_DOMAINS) };
-  };
-  const names = name !== null
-    ? [nameEntry(name)]
-    : Object.keys(perName)
-      .sort((x, y) => perName[y].answers - perName[x].answers || (x < y ? -1 : x > y ? 1 : 0))
-      .slice(0, TOP_NAMES).map(nameEntry);
-
-  // Gaps: the answers that named another name but not the brand, and the domains they cited.
-  const gapCounts = Object.create(null);
-  let gapAnswers = 0;
-  for (const a of list) {
-    if (a.named || !Object.keys(a.names).length) continue;
-    gapAnswers += 1;
-    for (const d of Object.keys(a.domains)) {
-      if (d === own) continue;
-      const c = gapCounts[d] || (gapCounts[d] = { answersCiting: 0 });
-      c.answersCiting += 1;
-    }
-  }
-  const gaps = rank(gapCounts, TOP_GAPS);
-
+// The response's counts from the query's rows (sourcesSql), in the order they are shown.
+function countsFrom(rows) {
+  const of = kind => rows.filter(r => r.kind === kind);
+  const byCount = (a, b) => b.n - a.n || (a.domain < b.domain ? -1 : 1);
+  const examples = domain => of('ex').filter(r => r.domain === domain).sort((a, b) => a.n - b.n).map(r => ({ title: r.y, url: r.x }));
   return {
-    answers: list.length,
-    excluded,
-    citedFrom,
-    ownSite: { domain: own, answersCiting: own ? list.filter(a => a.domains[own]).length : 0 },
-    gapAnswers,
-    gaps,
-    names,
+    total: of('total')[0] || null,
+    gaps: of('gap').sort(byCount).map(r => ({ domain: r.domain, answersCiting: r.n, examples: examples(r.domain) })),
+    names: of('name').sort((a, b) => b.n - a.n || (a.name < b.name ? -1 : 1)).map(r => ({
+      name: r.name, tracked: r.x === 1, answers: r.n, alsoNamedYou: r.also,
+      domains: of('per').filter(p => p.name === r.name).sort(byCount)
+        .map(p => ({ domain: p.domain, answersCiting: p.n, alsoNamedYou: p.also, examples: examples(p.domain) })),
+    })),
   };
 }
 
@@ -175,28 +162,21 @@ export async function handleSources(request, env, ctx, account, deps = {}) {
     const brands = (await db.prepare(BRANDS_SQL).bind(account.id).all()).results;
     const brand = s.brandId === null ? brands[0] || null : brands.find(b => b.id === s.brandId);
     if (s.brandId !== null && !brand) return fail('not_found', 404);
-    const empty = { answers: 0, excluded: 0, citedFrom: null, ownSite: { domain: brand ? bareDomain(brand.domain) : '', answersCiting: 0 }, gapAnswers: 0, gaps: [], names: name === null ? [] : [{ name, tracked: false, answers: 0, alsoNamedYou: 0, domains: [] }] };
     const base = { brand: brand ? brand.id : null, window: w, engines };
-    if (!brand || !engineIds.length) return jsonResponse({ ...base, ...empty }, 200);
-    const args = [brand.id, account.id, w.from, w.to, ...engineIds];
-    const answers = answersSql(engineIds);
-    const [a, src, m] = await db.batch([
-      // Every ok answer, and whether its cited sources were recorded (cited_json not NULL).
-      db.prepare(`SELECT check_id, run_no, day, named, cited_json IS NOT NULL AS has FROM (${answers})`).bind(...args, ...args),
-      // The cited sources, one row per answer and stored domain (the first of its sources on that domain, by position
-      // in the list: SQLite takes the bare url and title from the row MIN picks). A malformed value reads as none.
-      db.prepare(`SELECT a.check_id, a.run_no, json_extract(j.value, '$.domain') AS domain, MIN(CAST(j.key AS INTEGER)) AS k,
-            json_extract(j.value, '$.url') AS url, json_extract(j.value, '$.title') AS title
-          FROM (${answers}) a, json_each(CASE WHEN json_valid(a.cited_json) AND json_type(a.cited_json) = 'array' THEN a.cited_json ELSE '[]' END) j
-          WHERE a.cited_json IS NOT NULL AND json_type(j.value) = 'object'
-          GROUP BY a.check_id, a.run_no, json_extract(j.value, '$.domain')`).bind(...args, ...args),
-      // The other names of every answer of the brand's web search checks in the window (NULL run_no is answer 1).
-      db.prepare(`SELECT m.check_id, COALESCE(m.run_no, 1) AS run_no, m.name, m.tracked
-          FROM mentions m JOIN checks c ON c.id = m.check_id
-          WHERE m.brand_id = ? AND m.run_date >= ? AND m.run_date <= ? AND c.account_id = ? AND c.engine IN (${marks(engineIds)}) AND c.mode = 'search'`)
-        .bind(brand.id, w.from, w.to, account.id, ...engineIds),
-    ]);
-    return jsonResponse({ ...base, ...sourcesFrom(brand, a.results, src.results, m.results, { name }) }, 200);
+    const noAnswers = name === null ? [] : [{ name, tracked: false, answers: 0, alsoNamedYou: 0, domains: [] }];
+    const own = brand ? bareDomain(brand.domain) : '';
+    const nothing = { answers: 0, excluded: 0, citedFrom: null, ownSite: { domain: own, answersCiting: 0 }, gapAnswers: 0, gaps: [] };
+    if (!brand || !engineIds.length) return jsonResponse({ ...base, ...(name === null ? nothing : {}), names: noAnswers }, 200);
+    const rows = (await db.prepare(sourcesSql(engineIds.length, name !== null))
+      .bind(brand.id, account.id, w.from, w.to, own, name, ...engineIds).all()).results;
+    const { total, gaps, names } = countsFrom(rows);
+    if (name !== null) return jsonResponse({ ...base, names: names.length ? names : noAnswers }, 200);
+    return jsonResponse({
+      ...base,
+      answers: total.n, excluded: total.also, citedFrom: total.x,
+      ownSite: { domain: own, answersCiting: own ? total.y : 0 },
+      gapAnswers: total.name, gaps, names,
+    }, 200);
   } catch (e) {
     console.error('dashboard_sources_failed', errorCode(e));
     return fail('server_error', 500);

@@ -7,7 +7,8 @@ import { createD1 } from './_d1.mjs';
 import { countD1 } from './_queue.mjs';
 import worker from '../index.js';
 import { createLoginToken, handleAuthVerify } from '../lib/auth.js';
-import { domainKey, sourcesFrom } from '../lib/sources.js';
+import { MAX_ROWS, TOP_NAMES, sourcesSql } from '../lib/sources.js';
+import { registrableDomain } from '../lib/findings.js';
 
 const SITE = 'https://site.test';
 const ENV = {
@@ -97,13 +98,6 @@ async function world() {
   const otherBrand = await addBrand(db, b, 'Other Co', 'other.example');
   return { env, a, b, brand, otherBrand };
 }
-
-test('domainKey: subdomains fold to the registrable domain; the brand\'s own domain and its subdomains stay the brand\'s', () => {
-  assert.equal(domainKey('m.yelp.com', 'sampleledger.example'), 'yelp.com');
-  assert.equal(domainKey('www.yelp.co.uk', 'sampleledger.example'), 'yelp.co.uk');
-  assert.equal(domainKey('blog.sampleledger.example', 'www.sampleledger.example'), 'sampleledger.example');
-  assert.equal(domainKey('', 'x.example'), '');
-});
 
 test('sources (12E): names and the domains cited in the answers that named them, alsoNamedYou, gaps, own site; cited sources only; 3 D1 calls', async () => {
   const { env, a, brand } = await world();
@@ -205,14 +199,69 @@ test('sources (12E): no brand, no answers; every answer from before cited source
   assert.deepEqual([old.body.answers, old.body.excluded, old.body.citedFrom, old.body.names, old.body.gaps], [0, 2, null, [], []]);
 });
 
-test('sourcesFrom: a malformed row is skipped; an answer naming only the brand is not a gap', () => {
-  const out = sourcesFrom({ domain: 'b.example' }, [
-    { check_id: 1, run_no: 1, day: '2026-11-20', named: 1, has: 1 },
-    { check_id: 2, run_no: 1, day: '2026-11-20', named: 0, has: 1 },
-  ], [
-    { check_id: 1, run_no: 1, domain: 'yelp.com', url: 'https://yelp.com/', title: null },
-    { check_id: 2, run_no: 1, domain: null, url: null, title: null },
-    { check_id: 9, run_no: 1, domain: 'ghost.example', url: 'https://ghost.example/', title: 'x' },
-  ], [{ check_id: 9, run_no: 1, name: 'Ghost', tracked: 0 }]);
-  assert.deepEqual([out.answers, out.gapAnswers, out.gaps, out.names], [2, 0, [], []]);
+test('domains (12E): folded in SQL by the rule of registrableDomain; the brand\'s own domain and its subdomains stay the brand\'s; malformed sources are skipped; an answer naming only the brand is not a gap', async () => {
+  const env = { ...ENV, DB: createD1() };
+  const db = env.DB;
+  const a = await addAccount(db, 'fold@brand.test');
+  const brand = await addBrand(db, a, 'Fold Co', 'www.sampleledger.co.uk');
+  const p = await addPrompt(db, a, brand);
+  const hosts = ['yelp.com', 'm.yelp.com', 'www.yelp.co.uk', 'a.b.yelp.co.uk', 'deep.er.still.example', 'x.gov.au', 'co.uk', 'localhost', 'shop.io', 'a.shop.io', 'my.com.example', 'notsampleledger.co.uk'];
+  const day = n => `2026-11-${String(n).padStart(2, '0')}`;
+  for (const [i, h] of hosts.entries()) {
+    await addCheck(db, { account: a, brand, prompt: p, day: day(i + 1), answers: [{ cited: [{ url: `https://${h}/`, domain: h, title: 'T' }], names: [['X Co', false]] }] });
+  }
+  await addCheck(db, { account: a, brand, prompt: p, day: day(20), answers: [
+    { named: 1, cited: [{ url: 'https://blog.sampleledger.co.uk/', domain: 'blog.sampleledger.co.uk', title: 'T' }, { url: 'https://sampleledger.co.uk/', domain: 'sampleledger.co.uk', title: 'T' }], names: [] },
+    { cited: [null, 'text', {}, { domain: 5 }, { domain: '' }, { domain: 'nourl.example' }, { url: 7, domain: 'nourl.example', title: 3 }], names: [['Y Co', true]] },
+  ] });
+  const bad = await addCheck(db, { account: a, brand, prompt: p, day: day(21), answers: [{ cited: [], names: [['Z Co', false]] }] });
+  await run(db, "UPDATE checks SET cited_json = 'not json' WHERE id = ?", bad);
+  const cookie = await signIn(env, a);
+  const { status, body } = await get(env, `/api/dashboard/sources?brand=${brand}&from=2026-11-01&to=2026-11-30`, cookie);
+  assert.equal(status, 200);
+  const expected = {};
+  for (const h of hosts) expected[registrableDomain(h)] = (expected[registrableDomain(h)] || 0) + 1;
+  const x = body.names.find(n => n.name === 'X Co');
+  assert.equal(x.answers, hosts.length);
+  assert.deepEqual(Object.fromEntries(x.domains.map(d => [d.domain, d.answersCiting])), expected);
+  assert.deepEqual(body.ownSite, { domain: 'sampleledger.co.uk', answersCiting: 1 });
+  assert.equal(body.answers, hosts.length + 3);
+  assert.equal(body.gapAnswers, hosts.length + 2, 'not the answer that named only the brand');
+  assert.deepEqual(body.names.find(n => n.name === 'Y Co').domains, [{ domain: 'nourl.example', answersCiting: 1, alsoNamedYou: 0, examples: [] }]);
+  assert.deepEqual(body.names.find(n => n.name === 'Z Co').domains, []);
+});
+
+test('a full Growth month (12E review): the Worker receives a bounded number of grouped rows; a name outside the top ten is read alone', async () => {
+  const env = { ...ENV, DB: createD1() };
+  const db = env.DB;
+  const a = await addAccount(db, 'big@brand.test', 'growth');
+  const brand = await addBrand(db, a, 'Big Co', 'big.example');
+  const prompts = [];
+  for (let i = 0; i < 20; i++) prompts.push(await addPrompt(db, a, brand));
+  // 20 questions x 4 engines x 31 days x 3 answers, 5 sources and 8 names an answer, written in SQL.
+  await run(db, `INSERT INTO checks (account_id, brand_id, prompt_id, engine, run_date, status, answer, named, mode, cited_json, created_at)
+    WITH RECURSIVE d(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM d WHERE n < 30), e(id) AS (VALUES ('anthropic'), ('openai'), ('perplexity'), ('gemini')), s(i) AS (VALUES (0), (1), (2), (3), (4))
+    SELECT ?, ?, p.id, e.id, date('2026-11-01', '+' || d.n || ' days'), 'ok', 'x', (p.id + d.n) % 3 = 0, 'search',
+      (SELECT json_group_array(json_object('url', 'https://m.site' || ((p.id * 7 + d.n + s.i * 13) % 400) || '.example/' || d.n, 'domain', 'm.site' || ((p.id * 7 + d.n + s.i * 13) % 400) || '.example', 'title', 'T')) FROM s), 1
+    FROM prompts p, d, e WHERE p.brand_id = ?`, a, brand, brand);
+  await run(db, "INSERT INTO check_runs (check_id, run_no, status, answer, named, cited_json, created_at) SELECT c.id, r.n, 'ok', 'x', c.named, c.cited_json, 1 FROM checks c, (SELECT 2 AS n UNION SELECT 3) r");
+  await run(db, `INSERT INTO mentions (check_id, brand_id, run_date, name, tracked, run_no)
+    SELECT c.id, c.brand_id, c.run_date, 'Name ' || ((c.id * 3 + r.n + k.n * k.n) % 60), 0, r.n FROM checks c, (SELECT 1 AS n UNION SELECT 2 UNION SELECT 3) r,
+      (SELECT 0 AS n UNION SELECT 1 UNION SELECT 2 UNION SELECT 3 UNION SELECT 4 UNION SELECT 5 UNION SELECT 6 UNION SELECT 7) k`);
+  const cookie = await signIn(env, a);
+  const read = async name => (await db.prepare(sourcesSql(4, name !== null))
+    .bind(brand, a, '2026-11-01', '2026-12-01', 'big.example', name, 'anthropic', 'openai', 'perplexity', 'gemini').all()).results.length;
+  const q = `/api/dashboard/sources?brand=${brand}&from=2026-11-01&to=2026-12-01`;
+  const r = await get(env, q, cookie);
+  assert.equal(r.status, 200);
+  assert.equal(r.body.answers, 7440);
+  assert.equal(r.body.names.length, TOP_NAMES);
+  const received = await read(null);
+  assert.ok(received > 50 && received <= MAX_ROWS, `${received} rows`);
+  const other = Array.from({ length: 60 }, (_, i) => `Name ${i}`).find(n => !r.body.names.some(x => x.name === n));
+  const single = await get(env, `${q}&name=${encodeURIComponent(other)}`, cookie);
+  assert.equal(single.calls, 3);
+  assert.deepEqual(Object.keys(single.body), ['brand', 'window', 'engines', 'names']);
+  assert.equal(single.body.names[0].name, other);
+  assert.ok(single.body.names[0].answers > 0 && single.body.names[0].domains.length === 10 && await read(other) <= 41);
 });

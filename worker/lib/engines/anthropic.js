@@ -13,6 +13,9 @@ const ENGINE = 'anthropic';
 // left at the model's default.
 export const ANTHROPIC_SEARCH_TOOL = Object.freeze({ type: 'web_search_20250305', name: 'web_search', max_uses: 1 });
 export const ANTHROPIC_SEARCH_MAX_TOKENS = 1500;
+// The tool is forced: offered only, Claude answered about a quarter of category answers without searching (staging, a
+// week of checks to 2026-12-02). Forced, it searches once and then writes its cited answer (live, 2026-12-02).
+export const ANTHROPIC_SEARCH_CHOICE = Object.freeze({ type: 'tool', name: 'web_search' });
 
 // Returns { answer, usage, model, pricedAs } (model: the id the provider answered with; pricedAs: the id to cost it by), or null when the key or ANTHROPIC_RUN_MODEL is empty (unconfigured means off).
 // With { search: true } it also returns citations ([{ url, domain, title }]: the text blocks' inline citations
@@ -30,7 +33,7 @@ export async function ask(env, prompt, fetchFn = fetch, { timeoutMs, search = fa
     system: BLIND_SYSTEM,
     messages: [{ role: 'user', content: prompt }],
   };
-  if (search) body.tools = [{ ...ANTHROPIC_SEARCH_TOOL }];
+  if (search) Object.assign(body, { tools: [{ ...ANTHROPIC_SEARCH_TOOL }], tool_choice: { ...ANTHROPIC_SEARCH_CHOICE } });
   const data = await postJson(ENGINE, ANTHROPIC_URL, { 'x-api-key': key, 'anthropic-version': '2023-06-01' }, body, fetchFn, timeoutFor(timeoutMs, search));
   const blocks = (Array.isArray(data.content) ? data.content : []).filter(b => b && b.type === 'text' && typeof b.text === 'string');
   const text = blocks.map(b => b.text).join(search ? '' : '\n');

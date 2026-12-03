@@ -18,6 +18,12 @@ export function engineError(engine, code, retryable = false) {
 
 const isEngineError = (e, engine) => e instanceof Error && typeof e.retryable === 'boolean' && e.message.startsWith(`${engine}_`);
 
+// A 429's Retry-After in whole seconds as { retryAfterMs }, or {} (no header, or a date, which no provider here sends).
+const retryAfter = res => {
+  const s = res.status === 429 && res.headers ? String(res.headers.get('retry-after') ?? '').trim() : '';
+  return /^\d{1,5}$/.test(s) ? { retryAfterMs: Number(s) * 1000 } : {};
+};
+
 // POSTs `body` as JSON and returns the parsed response. The timeout covers reading the body too.
 // Throws engineError only: <engine>_<status>, <engine>_timeout, <engine>_network or <engine>_bad_response.
 export async function postJson(engine, url, headers, body, fetchFn = fetch, timeoutMs = ENGINE_TIMEOUT_MS) {
@@ -30,7 +36,7 @@ export async function postJson(engine, url, headers, body, fetchFn = fetch, time
       headers: { 'content-type': 'application/json', ...headers },
       body: JSON.stringify(body),
     });
-    if (!res.ok) throw engineError(engine, res.status, res.status === 429 || res.status >= 500);
+    if (!res.ok) throw Object.assign(engineError(engine, res.status, res.status === 429 || res.status >= 500), retryAfter(res));
     let data;
     try { data = await res.json(); } catch (e) {
       if (ctrl.signal.aborted) throw e;

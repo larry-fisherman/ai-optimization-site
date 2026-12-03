@@ -96,6 +96,13 @@ export const NOT_A_CHECK_DAY = 'Not a check day';
 export const RECOGNISED_RULE_FROM = '2026-11-24';
 // The note on the Recognised figure when the period starts before that day (wording item 12A2-24).
 export const recognisedRuleNote = day => `From ${formatDay(day)}, an answer counts only if it cited your website.`;
+// The day "Your site cited as a source" began to count only the sources an answer cited (worker/lib/runs.js
+// CITED_RULE_FROM). OWNER: set this to the day the change reached production in all three places: here, worker/lib/runs.js
+// and the date in methodology.html's Sources item (tests keep the three equal).
+export const CITED_RULE_FROM = '2026-12-02';
+// The note under the cited figures when the period starts before that day ('' otherwise; wording item 12R-01).
+export const citedRuleNote = window => (window && typeof window.from === 'string' && window.from < CITED_RULE_FROM
+  ? `From ${formatDay(CITED_RULE_FROM)}, this counts only sources the answer cited. Before that it counted every source returned with the answer.` : '');
 // The dashboard's sections (D20), in the sidebar's order; the default is the overview. `section` in the address is
 // one of these or reads as the default.
 export const SECTIONS = Object.freeze(['overview', 'results', 'sources', 'competitors', 'questions', 'reports', 'account', 'help']);
@@ -290,11 +297,12 @@ export const positionLine = (sum, n) => (avgOf(sum, n) === null ? '' : `Average 
 
 // The overview's first row (Phase 11B step 6): one figure for each kind of question, summed over the plan's
 // assistants, then how many search answers cited the customer's site. [{ id, title, value, of, note, notCounted,
-// rule?, position? }]: `rule` (the Recognised card only) when `window.from` is before RECOGNISED_RULE_FROM.
+// rule?, position? }]: `rule` on Recognised and Your site cited, when `window.from` is before that figure's rule changed.
 // Phase 12C: with answer counts, each figure counts answers with its rate ("46" "of 90 answers · 51%"), and the Named
 // figure has `position` ("Average position 2.1 when named"); the not-counted line stays a count of checks. Without
 // them (an older Worker), counts of checks only.
 export function kpiCards(totals, window) {
+  const citedRule = citedRuleNote(window) ? { rule: citedRuleNote(window) } : {};
   const before = !!window && typeof window.from === 'string' && window.from < RECOGNISED_RULE_FROM;
   if ((totals || []).some(hasAnswers)) {
     const keys = ['categoryAnswers', 'namedAnswers', 'brandAnswers', 'recognisedAnswers', 'citedAnswers', 'answers', 'positionSum', 'positionN', 'failed', 'skipped', 'notShown', 'quota'];
@@ -308,7 +316,7 @@ export function kpiCards(totals, window) {
       { id: 'recognised', title: 'Recognised', value: String(a.recognisedAnswers), of: ofAnswers(a.recognisedAnswers, a.brandAnswers), note: 'Questions about your brand.', notCounted: notCountedLine(a),
         ...(before ? { rule: recognisedRuleNote(RECOGNISED_RULE_FROM) } : {}) },
       { id: 'cited', title: 'Your site cited', value: String(a.citedAnswers), of: ofAnswers(a.citedAnswers, a.answers, 'search answer'),
-        note: 'Search answers that listed a page of your website as a source.', notCounted: '' },
+        note: 'Search answers that cited a page of your website as a source.', notCounted: '', ...citedRule },
     ];
   }
   const sum = { categoryChecks: 0, named: 0, brandChecks: 0, recognised: 0, failed: 0, skipped: 0, cited: 0, notShown: 0, quota: 0 };
@@ -320,7 +328,7 @@ export function kpiCards(totals, window) {
     { id: 'recognised', title: 'Recognised', value: String(sum.recognised), of: of(sum.brandChecks, 'check'), note: 'Questions about your brand.', notCounted: notCountedLine(sum),
       ...(before ? { rule: recognisedRuleNote(RECOGNISED_RULE_FROM) } : {}) },
     { id: 'cited', title: 'Your site cited', value: String(sum.cited), of: of(answers, 'search answer'),
-      note: 'Search answers that listed a page of your website as a source.', notCounted: '' },
+      note: 'Search answers that cited a page of your website as a source.', notCounted: '', ...citedRule },
   ];
 }
 
@@ -333,12 +341,15 @@ export function citedFigure(t) {
   return { value: String(num(x.cited)), of: answers ? `of ${answers} search ${answers === 1 ? 'answer' : 'answers'}` : 'no search answers in this period' };
 }
 
-// One cell of the "cited, by question" table, from a prompts row: on how many of the days with an answer that
-// answer cited the customer's site. { text, tone }.
+// One cell of the "cited, by question" table, from a prompts row: how many of the period's answers cited the customer's
+// site (without answer counts: on how many of the days with an answer). { text, tone }.
 export function citedCell(row) {
   const r = row || {};
   const checked = num(r.checked);
   if (!checked) return { text: 'No web search answer', tone: 'none' };
+  if (typeof r.citedAnswers === 'number' && num(r.answers)) {
+    return { text: `Cited in ${r.citedAnswers} of ${num(r.answers)} ${num(r.answers) === 1 ? 'answer' : 'answers'}`, tone: r.citedAnswers ? 'positive' : 'negative' };
+  }
   const cited = Math.min(num(r.cited), checked);
   return { text: `Cited on ${cited} of ${checked} ${checked === 1 ? 'day' : 'days'}`, tone: cited ? 'positive' : 'negative' };
 }
@@ -437,7 +448,7 @@ export function cellText(row, kind) {
 }
 
 // One cell of the results table: cellText's result and days, plus `day`, the day the cell opens (the latest
-// answer), and `cited`: on how many days the answer listed the customer's own site as a source ('' when none).
+// answer), and `cited`: in how many answers (without answer counts, on how many days) the customer's own site was cited ('' when none).
 // With no check at all in the period: "No web search answer".
 // Phase 12C: a row with answer counts (GET /api/dashboard/prompts since 12C) reads in answers. `result` is the latest
 // day's ("Named" when any of that day's answers named the brand); `latest` that day's answers, "2 of 3 · #2" (#2: the
@@ -454,7 +465,9 @@ export function resultCell(row, kind) {
     const verb = brand ? 'recognised' : 'named';
     const dayPos = pos(l.positionAvg);
     const periodPos = pos(r.positionAvg);
-    const cited = num(r.cited) ? `your site cited on ${num(r.cited) === 1 ? '1 day' : `${num(r.cited)} days`}` : '';
+    const n = typeof r.citedAnswers === 'number' ? r.citedAnswers : null;
+    const cited = n ? `your site cited in ${n === 1 ? '1 answer' : `${n} answers`}`
+      : n === null && num(r.cited) ? `your site cited on ${num(r.cited) === 1 ? '1 day' : `${num(r.cited)} days`}` : '';
     return {
       result: word,
       latest: `${num(l.positiveAnswers)} of ${num(l.answers)}${dayPos ? ` · #${dayPos}` : ''}`,
@@ -684,7 +697,7 @@ export function exampleText(e) {
   return title && title !== url ? `${title} (${url})` : url;
 }
 
-// ---------- "Can AI crawlers read your site?" (Phase 12G; GET /api/dashboard/crawlers; wording items 12G-01 to 12G-27) ----------
+// ---------- "Can AI crawlers read your site?" (Phase 12G; GET /api/dashboard/crawlers; wording items 12G-01 to 12G-21) ----------
 // What the brand's robots.txt asks of each AI crawler, read once a week. It says what the file allows, never that a
 // crawler visited (v1 has no visit evidence). Google-Extended and Applebot-Extended are robots.txt settings only: they
 // never appear in server logs.
@@ -692,6 +705,9 @@ export function exampleText(e) {
 export const CRAWLERS_LOADING = 'Loading the crawler check…';
 export const CRAWLERS_FAILED = 'Sorry, the crawler check didn’t load. Refresh the page to try again.';
 export const CRAWLER_ACCESS = Object.freeze({ allowed: 'Allowed', partial: 'Some pages blocked', blocked: 'Blocked' });
+// For a fetcher whose maker says robots.txt may not apply to it (`advisory`: ChatGPT-User, Perplexity-User): what the file
+// asks, never that it blocks.
+export const CRAWLER_ACCESS_ADVISORY = Object.freeze({ allowed: 'Not asked to stay away', partial: 'Asked to skip some pages', blocked: 'Asked to stay away' });
 export const CRAWLER_FROM = Object.freeze({
   own: 'A rule for this crawler',
   any: 'Your rule for all crawlers',
@@ -709,8 +725,15 @@ export function crawlersStatusLine(d) {
   const file = d.robotsUrl || 'your site’s robots.txt';
   if (!d.latest) return `Not checked yet. We read ${file} once a week, on Sundays, and the result shows here.`;
   const when = formatDay(String(d.latest.checkedAt).slice(0, 10));
+  if (d.latest.status === 'error') {
+    const code = /^http_(4\d\d)$/.exec(d.latest.error || '');
+    const why = code && code[1] !== '429' ? `the site refused our request (error ${code[1]}), which a firewall can do`
+      : d.latest.error === 'html' ? 'the site answered with a web page instead of the file'
+        : d.latest.error === 'too_complex' ? 'the file is too long or complex for our check' : '';
+    if (why) return `On ${when}, ${file} could not be read: ${why}. So we can’t say what it allows. We’ll try again next week.`;
+  }
   if (d.latest.status === 'error') return `On ${when} we couldn’t read ${file}, so we can’t say what it allows. We’ll try again next week.`;
-  if (d.latest.status === 'no_robots') return `Checked ${when}: your site has no robots.txt file, so it asks no crawler to stay away. Every crawler below may read your site.`;
+  if (d.latest.status === 'no_robots') return `Checked ${when}: we found no robots.txt at ${file}, so nothing there asks a crawler to stay away. By the robots.txt standard, every crawler below may read your site.`;
   return `Checked ${when}: what ${file} asks of each AI crawler.`;
 }
 
@@ -720,12 +743,12 @@ export function crawlersStatusLine(d) {
 export function crawlerAccessCell(bot) {
   const access = bot && CRAWLER_ACCESS[bot.access] ? bot.access : null;
   if (!access) return { text: 'Not checked', detail: '', tone: 'none' };
-  return { text: CRAWLER_ACCESS[access], detail: CRAWLER_FROM[bot.from] || '', tone: access === 'allowed' ? 'positive' : 'negative' };
+  return { text: (bot.advisory ? CRAWLER_ACCESS_ADVISORY : CRAWLER_ACCESS)[access], detail: CRAWLER_FROM[bot.from] || '', tone: access === 'allowed' ? 'positive' : 'negative' };
 }
 
 // The count line under the table ('' without a result).
 export function crawlersSummary(d) {
-  if (!d.latest || d.latest.status === 'error') return '';
+  if (!d.latest || d.latest.status !== 'ok') return '';
   const crawlers = d.latest.bots.filter(b => !b.setting && b.access);
   const settings = d.latest.bots.filter(b => b.setting && b.access);
   const blocked = crawlers.filter(b => b.access === 'blocked').length;
@@ -733,12 +756,12 @@ export function crawlersSummary(d) {
   const optedOut = settings.filter(b => b.access === 'blocked').length;
   const n = crawlers.length;
   let text;
-  if (blocked && partial) text = `Your robots.txt blocks ${blocked} of the ${n} crawlers and blocks some pages for ${partial} more.`;
-  else if (blocked) text = `Your robots.txt blocks ${blocked} of the ${n} crawlers.`;
-  else if (partial) text = `Your robots.txt blocks some pages for ${partial} of the ${n} crawlers.`;
-  else text = `Your robots.txt lets all ${n} crawlers read your site.`;
-  if (settings.length === 2 && !optedOut) text += ' It opts out of neither AI training setting.';
-  else if (settings.length) text += ` It opts out of ${optedOut} of the ${settings.length} AI training settings.`;
+  if (blocked && partial) text = `Your robots.txt asks ${blocked} of the ${n} crawlers to stay away and ${partial} more to skip some pages.`;
+  else if (blocked) text = `Your robots.txt asks ${blocked} of the ${n} crawlers to stay away.`;
+  else if (partial) text = `Your robots.txt asks ${partial} of the ${n} crawlers to skip some pages.`;
+  else text = `Your robots.txt asks none of the ${n} crawlers to stay away.`;
+  if (settings.length === 2 && !optedOut) text += ' It opts out of neither AI-use setting.';
+  else if (settings.length) text += ` It opts out of ${optedOut} of the ${settings.length} AI-use settings.`;
   return text;
 }
 
@@ -1128,6 +1151,8 @@ export function initDashboard(root) {
     await meReady;
     if (!pageGate.isCurrent(ticket)) return;
     const data = res.data;
+    // A name chosen in "Why them, not me?" for one brand means nothing for another.
+    if (shown && shown.data && shown.data.brand !== data.brand) whyName = null;
     shown = { data, outcome, from, to };
     // The words that say when checks run (Phase 12A-3): the plan's check days, or the every-day text as written.
     $('[data-app-prompts-title]').textContent = questionsTitle(data.checkDays);
@@ -1344,6 +1369,8 @@ export function initDashboard(root) {
       const f = citedFigure(t);
       return figureCard({ title: engineLabel(engine), value: f.value, of: f.of, note: '', notCounted: '' }, 'kpi kpi--compact');
     }));
+    $('[data-app-cited-rule]').textContent = citedRuleNote(data.window);
+    $('[data-app-cited-rule]').hidden = !citedRuleNote(data.window);
     const citedState = $('[data-app-cited-state]');
     citedState.classList.toggle('dash__state--error', false);
     citedState.textContent = 'Loading the table by question…';
@@ -1353,7 +1380,7 @@ export function initDashboard(root) {
 
   function renderCitedTable(overview, data) {
     const citedState = $('[data-app-cited-state]');
-    $('[data-app-cited-note]').textContent = `On how many of the days with a live web search answer that answer listed a page of your website. ${gridWindowNote(data.window)}`;
+    $('[data-app-cited-note]').textContent = [`How many of the live web search answers cited a page of your website. ${gridWindowNote(data.window)}`, citedRuleNote(data.window)].filter(Boolean).join(' ');
     if (!data.prompts.length) {
       citedState.textContent = 'No questions are set up for this brand yet.';
       return;
@@ -1528,7 +1555,7 @@ export function initDashboard(root) {
       return;
     }
     if (!sourcesGate.isCurrent(ticket) || !why.data) return;
-    if (!res.ok || !isSources(res.data) || !res.data.names.length) { whyState(SOURCES_FAILED, true); return; }
+    if (!res.ok || !res.data || !Array.isArray(res.data.names) || !res.data.names.length) { whyState(SOURCES_FAILED, true); return; }
     const entry = res.data.names[0];
     if (!why.data.names.some(n => n.name === entry.name)) why.data.names.push(entry);
     whyName = entry.name;

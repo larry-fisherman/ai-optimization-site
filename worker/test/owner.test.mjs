@@ -445,17 +445,17 @@ test('account: setup, spend, last check, the last 7 days of web search checks by
   assert.equal(typeof out.account.spendUsd, 'number');
   assert.deepEqual(out.brands.map(b => [b.name, b.domain, b.aliases, b.prompts.map(p => p.kind), b.competitors.map(c => c.name)]),
     [['Sample Ledger Co.', 'sampleledger.example', ['Sample Ledger'], ['category', 'brand'], ['Example Books & Tax']]]);
-  // Phase 12C: `answers` beside each count; these rows are from before 12B (runs NULL), one answer each.
+  // Phase 12C: `answers` beside each count; these rows have no run count (runs NULL): one answer when ok, none when failed or skipped without asking.
   assert.deepEqual(out.checks, { from: sixAgo, to: today, rows: [
-    { engine: 'anthropic', mode: 'search', status: 'failed', n: 1, answers: 1 },
+    { engine: 'anthropic', mode: 'search', status: 'failed', n: 1, answers: 0 },
     { engine: 'anthropic', mode: 'search', status: 'ok', n: 1, answers: 1 },
-    { engine: 'gemini', mode: 'search', status: 'skipped', n: 1, answers: 1 },
+    { engine: 'gemini', mode: 'search', status: 'skipped', n: 1, answers: 0 },
   ], earlierPlain: 2 }, 'web search rows only; the plain and NULL-mode rows are counted apart; the day seven days ago is left out');
   // A check that asked three times counts three answers; a plain row with runs set is still not counted.
   await env.DB.prepare("UPDATE checks SET runs = 3 WHERE run_date = ? AND engine = 'anthropic' AND status = 'ok'").bind(today).run();
   await env.DB.prepare("UPDATE checks SET runs = 3 WHERE mode = 'plain'").run();
   const again = await (await call(env, '/api/owner/account?id=1', { cookie: owner })).json();
-  assert.deepEqual(again.checks.rows.map(r => [r.engine, r.status, r.n, r.answers]), [['anthropic', 'failed', 1, 1], ['anthropic', 'ok', 1, 3], ['gemini', 'skipped', 1, 1]]);
+  assert.deepEqual(again.checks.rows.map(r => [r.engine, r.status, r.n, r.answers]), [['anthropic', 'failed', 1, 0], ['anthropic', 'ok', 1, 3], ['gemini', 'skipped', 1, 0]]);
   assert.equal(again.checks.earlierPlain, 2);
   assert.deepEqual(out.reports.map(r => [r.id, r.month, r.status, r.brand.name]), [[1, LAST_MONTH, 'draft', 'Sample Ledger Co.']]);
   assert.ok(out.engineLabels.some(e => e.id === 'openai' && e.label === 'ChatGPT (via API)'));

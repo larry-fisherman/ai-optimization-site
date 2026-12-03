@@ -24,9 +24,10 @@ import {
   hasAnswers, positionText, ofAnswers, positionLine, runResult, runsSummary, POSITION_NOTE,
   ATTRIBUTION_NOTE, GAPS_EMPTY, WHY_NAMES_EMPTY, isSources, sourcesWindowNote, citedFromLine, gapLine, gapsSummary, whySummary, whyLine, whyEmpty,
   whyOptionText, ownSiteLine, exampleText, answerSources,
-  CRAWLERS_LOADING, CRAWLERS_FAILED, CRAWLER_ACCESS, CRAWLER_FROM, isCrawlers, crawlersStatusLine, crawlerAccessCell, crawlersSummary,
+  CITED_RULE_FROM, citedRuleNote, CRAWLERS_LOADING, CRAWLERS_FAILED, CRAWLER_ACCESS, CRAWLER_FROM, isCrawlers, crawlersStatusLine, crawlerAccessCell, crawlersSummary,
 } from '../../js/app/views.js';
 import { CRAWLERS as CRAWLER_TOKENS } from '../lib/crawlers.js';
+import { CITED_RULE_FROM as WORKER_CITED_RULE_FROM } from '../lib/runs.js';
 import { setupScheduleText } from '../../js/app/setup-data.js';
 import { isPlainClick, drawerNext } from '../../js/app/shell.js';
 import { shortEmail, accountInitial, menuNext, EMAIL_MAX } from '../../js/app/account.js';
@@ -598,7 +599,8 @@ test('views (12A-2 review): the Recognised figure says the rule changed when the
   assert.equal(recognisedRuleNote(RECOGNISED_RULE_FROM), 'From 24 Nov 2026, an answer counts only if it cited your website.');
   const before = Object.fromEntries(kpiCards(totals, { from: '2026-11-01', to: '2026-11-30' }).map(c => [c.id, c]));
   assert.equal(before.recognised.rule, 'From 24 Nov 2026, an answer counts only if it cited your website.');
-  assert.ok(!('rule' in before.named) && !('rule' in before.cited), 'only on the Recognised figure');
+  assert.ok(!('rule' in before.named), 'the Named rule did not change');
+  assert.equal(before.cited.rule, citedRuleNote({ from: '2026-11-01' }));
   for (const w of [{ from: '2026-11-24', to: '2026-11-30' }, { from: '2026-12-01', to: '2026-12-30' }, undefined]) {
     assert.ok(!('rule' in kpiCards(totals, w).find(c => c.id === 'recognised')), JSON.stringify(w));
   }
@@ -666,6 +668,12 @@ test('12C: a results cell reads "2 of 3 · #2" for the latest day and "41 of 90 
     spoken: 'named in 2 of 3 answers on 30 Nov 2026, position 2; in this period named in 41 of 90 answers, average position 2.3',
     tone: 'positive', open: true, day: '2026-11-30', cited: 'your site cited on 2 days',
   });
+  // With the count of answers that cited the site, the cells count answers.
+  assert.equal(resultCell({ ...row, citedAnswers: 5 }, 'category').cited, 'your site cited in 5 answers');
+  assert.equal(resultCell({ ...row, citedAnswers: 1 }, 'category').cited, 'your site cited in 1 answer');
+  assert.equal(resultCell({ ...row, citedAnswers: 0 }, 'category').cited, '');
+  assert.deepEqual(citedCell({ ...row, citedAnswers: 5 }), { text: 'Cited in 5 of 90 answers', tone: 'positive' });
+  assert.deepEqual(citedCell({ ...row, citedAnswers: 0 }), { text: 'Cited in 0 of 90 answers', tone: 'negative' });
   // Named by any answer of the day, though answer 1 did not; none named: Not named, no position.
   const not = resultCell({ ...row, positiveAnswers: 0, positionAvg: null, latest: { ...row.latest, positiveAnswers: 0, positionAvg: null } }, 'category');
   assert.deepEqual([not.result, not.latest, not.days, not.tone], ['Not named', '0 of 3', '0 of 90', 'negative']);
@@ -824,6 +832,13 @@ test('Phase 12F: an answer\'s sources in the answers sheet are the ones it cited
   assert.deepEqual(answerSources(null, 'own.example'), { heading: 'No sources were returned with this answer.', items: [] });
 });
 
+test('12R: the cited rule note shows only when the period starts before the rule changed; the page and the Worker hold the same day', () => {
+  assert.equal(CITED_RULE_FROM, WORKER_CITED_RULE_FROM);
+  assert.equal(citedRuleNote({ from: CITED_RULE_FROM }), '');
+  assert.equal(citedRuleNote(undefined), '');
+  assert.equal(citedRuleNote({ from: '2026-11-01' }), 'From 2 Dec 2026, this counts only sources the answer cited. Before that it counted every source returned with the answer.');
+});
+
 // --- "Can AI crawlers read your site?" (Phase 12G) ---
 
 test('crawlers (12G): the status lines, the cells and the summary; the Google-Extended and no-visit notes are on the page', async () => {
@@ -848,9 +863,20 @@ test('crawlers (12G): the status lines, the cells and the summary; the Google-Ex
   assert.equal(crawlersStatusLine({ robotsUrl, latest: null }), `Not checked yet. We read ${robotsUrl} once a week, on Sundays, and the result shows here.`);
   assert.equal(crawlersStatusLine({ robotsUrl, latest: { checkedAt: at, status: 'ok', bots: [] } }), `Checked 6 Dec 2026: what ${robotsUrl} asks of each AI crawler.`);
   assert.equal(crawlersStatusLine({ robotsUrl, latest: { checkedAt: at, status: 'no_robots', bots: [] } }),
-    'Checked 6 Dec 2026: your site has no robots.txt file, so it asks no crawler to stay away. Every crawler below may read your site.');
+    `Checked 6 Dec 2026: we found no robots.txt at ${robotsUrl}, so nothing there asks a crawler to stay away. By the robots.txt standard, every crawler below may read your site.`);
+  assert.equal(crawlersSummary({ robotsUrl, latest: { checkedAt: at, status: 'no_robots', bots: [bot('GPTBot', 'allowed', 'none')] } }), '', 'no file, so no line about what it does');
   assert.equal(crawlersStatusLine({ robotsUrl, latest: { checkedAt: at, status: 'error', bots: [] } }),
     `On 6 Dec 2026 we couldn’t read ${robotsUrl}, so we can’t say what it allows. We’ll try again next week.`);
+  const failed = error => crawlersStatusLine({ robotsUrl, latest: { checkedAt: at, status: 'error', error, bots: [] } });
+  assert.equal(failed('http_503'), failed(undefined));
+  assert.equal(failed('http_403'), `On 6 Dec 2026, ${robotsUrl} could not be read: the site refused our request (error 403), which a firewall can do. So we can’t say what it allows. We’ll try again next week.`);
+  assert.match(failed('http_401'), /could not be read: the site refused our request \(error 401\)/);
+  assert.match(failed('html'), /could not be read: the site answered with a web page instead of the file\./);
+  assert.match(failed('too_complex'), /could not be read: the file is too long or complex for our check\./);
+  // The two fetchers whose makers say robots.txt may not apply: what the file asks, never "Blocked".
+  assert.deepEqual(['blocked', 'partial', 'allowed'].map(a => crawlerAccessCell({ ...bot('ChatGPT-User', a, 'own'), advisory: true }).text),
+    ['Asked to stay away', 'Asked to skip some pages', 'Not asked to stay away']);
+  assert.ok(html.includes('An “Allowed” Googlebot does not mean your site appears in Google’s AI Overviews or AI Mode.'));
 
   assert.deepEqual(crawlerAccessCell(bot('GPTBot', 'blocked', 'own')), { text: 'Blocked', detail: 'A rule for this crawler', tone: 'negative' });
   assert.deepEqual(crawlerAccessCell(bot('Bingbot', 'partial', 'any')), { text: 'Some pages blocked', detail: 'Your rule for all crawlers', tone: 'negative' });
@@ -861,10 +887,10 @@ test('crawlers (12G): the status lines, the cells and the summary; the Google-Ex
 
   const all = CRAWLER_TOKENS.map(c => bot(c.token, 'allowed', 'none', c.setting === true));
   const d = bots => ({ robotsUrl, latest: { checkedAt: at, status: 'ok', bots } });
-  assert.equal(crawlersSummary(d(all)), 'Your robots.txt lets all 11 crawlers read your site. It opts out of neither AI training setting.');
+  assert.equal(crawlersSummary(d(all)), 'Your robots.txt asks none of the 11 crawlers to stay away. It opts out of neither AI-use setting.');
   const some = all.map(b => (b.token === 'GPTBot' || b.token === 'Google-Extended' ? { ...b, access: 'blocked' } : b.token === 'Bingbot' ? { ...b, access: 'partial' } : b));
-  assert.equal(crawlersSummary(d(some)), 'Your robots.txt blocks 1 of the 11 crawlers and blocks some pages for 1 more. It opts out of 1 of the 2 AI training settings.');
-  assert.equal(crawlersSummary(d(all.map(b => (b.token === 'Bingbot' ? { ...b, access: 'partial' } : b)))), 'Your robots.txt blocks some pages for 1 of the 11 crawlers. It opts out of neither AI training setting.');
+  assert.equal(crawlersSummary(d(some)), 'Your robots.txt asks 1 of the 11 crawlers to stay away and 1 more to skip some pages. It opts out of 1 of the 2 AI-use settings.');
+  assert.equal(crawlersSummary(d(all.map(b => (b.token === 'Bingbot' ? { ...b, access: 'partial' } : b)))), 'Your robots.txt asks 1 of the 11 crawlers to skip some pages. It opts out of neither AI-use setting.');
   assert.equal(crawlersSummary({ robotsUrl, latest: null }), '');
   assert.equal(crawlersSummary({ robotsUrl, latest: { checkedAt: at, status: 'error', bots: all.map(b => ({ ...b, access: null })) } }), '');
   // No line claims a visit.

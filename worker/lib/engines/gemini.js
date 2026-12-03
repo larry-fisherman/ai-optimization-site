@@ -7,6 +7,10 @@ import {
 
 const ENGINE = 'gemini';
 export const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta/models/';
+// Gemini has no way to force its Google Search tool, so search mode adds this to the system text. It says to search,
+// never what to answer. Live (2026-12-02) it made the questions about a field search; a question about a name Gemini
+// did not know still came back without a search, which stays skipped (no_search_used).
+export const GEMINI_SEARCH_INSTRUCTION = 'Always use Google Search before you answer, even when you think you already know the answer or that there is nothing to find.';
 export const geminiUrl = model => `${GEMINI_BASE}${encodeURIComponent(model)}:generateContent`;
 
 // Returns { answer, usage, model, pricedAs } (model: the id the provider answered with; pricedAs: the id to cost it by), or null when the key or GEMINI_MODEL is empty.
@@ -19,7 +23,7 @@ export async function ask(env, prompt, fetchFn = fetch, { timeoutMs, search = fa
   const model = configuredValue(env.GEMINI_MODEL);
   if (!key || !model) return null;
   const body = {
-    systemInstruction: { parts: [{ text: BLIND_SYSTEM }] },
+    systemInstruction: { parts: [{ text: search ? `${BLIND_SYSTEM} ${GEMINI_SEARCH_INSTRUCTION}` : BLIND_SYSTEM }] },
     contents: [{ role: 'user', parts: [{ text: prompt }] }],
     generationConfig: { maxOutputTokens: MAX_OUTPUT_TOKENS },
   };

@@ -43,7 +43,9 @@ export async function ask(env, prompt, fetchFn = fetch, { timeoutMs, search = fa
     max_output_tokens: search ? OPENAI_SEARCH_MAX_OUTPUT_TOKENS : OPENAI_MAX_OUTPUT_TOKENS,
     reasoning: { effort: 'low' },
   };
-  if (search) body.tools = [{ type: 'web_search' }];
+  // Required, not only offered: offered, most category answers came without a search (staging, a week to 2026-12-02).
+  // web_search is the only tool, so requiring a tool requires a search.
+  if (search) Object.assign(body, { tools: [{ type: 'web_search' }], tool_choice: 'required' });
   const data = await postJson(ENGINE, OPENAI_URL, { Authorization: `Bearer ${key}` }, body, fetchFn, timeoutFor(timeoutMs, search));
   const usage = data.usage || {};
   const out = {

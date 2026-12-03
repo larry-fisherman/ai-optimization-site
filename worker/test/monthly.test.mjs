@@ -7,7 +7,7 @@ import { fakeQueue, countD1 } from './_queue.mjs';
 import { handleAdminAccounts, handleAdminNotes, handleAdminReports, handleAdminTrigger } from '../lib/admin.js';
 import {
   buildReport, assembleReport, withNotes, rawExpired, loginUrl, renderMonthly, cellResult, MONTHLY_DISCLAIMER, MONTHLY_DISCLAIMER_PLAIN, MONTHLY_DISCLAIMER_SEARCH,
-  isMonth, previousMonth, monthOf, hasModes, citedRows, LEGEND, LEGEND_MODES, LEGEND_RUNS, runCellResult, hasRuns,
+  isMonth, previousMonth, monthOf, hasModes, citedRows, LEGEND, LEGEND_MODES, LEGEND_RUNS, GOOGLE_NOTE, CITED_RULE_NOTE, runCellResult, hasRuns,
   enqueueMonthly, handleReportMessage, handleReportNotice, NOTICE_DELAY_SECONDS,
 } from '../lib/monthly.js';
 import { handleQueue, CRON_CLEANUP } from '../lib/pipeline.js';
@@ -1225,6 +1225,10 @@ test('assembleReport and the email (12D): Google\'s total and cells count no-ove
   }
   assert.ok(mail.text.includes('  Google AI Overviews: – No AI Overview shown'));
   assert.ok(mail.text.includes('  Google AI Overviews: – Not checked (monthly Google limit)'));
+  // How Google is asked, and the cited rule's change for a month that started before it.
+  for (const note of [GOOGLE_NOTE, CITED_RULE_NOTE]) assert.ok(mail.text.includes(note) && mail.html.includes(note), note);
+  const later = renderMonthly(withNotes(assembleReport({ ...input, month: '2027-01' }), []));
+  assert.ok(later.text.includes(GOOGLE_NOTE) && !later.text.includes(CITED_RULE_NOTE));
   // Google's skips are not in its "Not counted" line (it has none left), nor counted as Not named anywhere.
   const googleSummary = mail.text.split('\n').find(l => l.startsWith('Google AI Overviews named'));
   assert.ok(googleSummary && !googleSummary.includes('Not counted'), googleSummary);

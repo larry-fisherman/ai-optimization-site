@@ -322,7 +322,7 @@ test('prompts: one row per prompt and engine in plan order, counted in SQL; 3 D1
   assert.equal(res.status, 200);
   assert.equal(calls, 3);
   // Each row counts web search checks only (Phase 12A-2); world()'s checks are all search checks.
-  const modes = r => ({ cited: 0, skippedNoSearchUsed: 0, skippedNoSearch: 0, skippedNotShown: 0, skippedQuota: 0, ...r, answers: r.checked, positiveAnswers: r.positive, positionAvg: null });
+  const modes = r => ({ cited: 0, skippedNoSearchUsed: 0, skippedNoSearch: 0, skippedNotShown: 0, skippedQuota: 0, ...r, answers: r.checked, positiveAnswers: r.positive, citedAnswers: r.cited ?? 0, positionAvg: null });
   const none = { checked: 0, positive: 0, cited: 0, failed: 0, skipped: 0, skippedNoSearchUsed: 0, skippedNoSearch: 0, skippedNotShown: 0, skippedQuota: 0, latest: null };
   const latest = (day, positive) => ({ day, positive, answers: 1, positiveAnswers: positive ? 1 : 0, positionAvg: null });
   assert.deepEqual(body, {
@@ -586,9 +586,9 @@ test('prompts: every count is of web search checks only; a removed question chec
   // The plain answer on the 17th is later, but the latest is the latest web search answer.
   // Phase 12C: one answer per check, so the answer counts equal the check counts.
   const day = positive => ({ day: '2026-11-16', positive, answers: 1, positiveAnswers: positive ? 1 : 0, positionAvg: null });
-  const ans = (answers, positiveAnswers) => ({ answers, positiveAnswers, positionAvg: null });
+  const ans = (answers, positiveAnswers, citedAnswers = 0) => ({ answers, positiveAnswers, citedAnswers, positionAvg: null });
   assert.deepEqual(row(ids.p1, 'anthropic'), {
-    promptId: ids.p1, engine: 'anthropic', checked: 3, positive: 2, cited: 1, failed: 0, skipped: 1, skippedNoSearchUsed: 0, skippedNoSearch: 0, skippedNotShown: 0, skippedQuota: 0, latest: day(true), ...ans(3, 2),
+    promptId: ids.p1, engine: 'anthropic', checked: 3, positive: 2, cited: 1, failed: 0, skipped: 1, skippedNoSearchUsed: 0, skippedNoSearch: 0, skippedNotShown: 0, skippedQuota: 0, latest: day(true), ...ans(3, 2, 1),
   });
   assert.deepEqual(row(ids.p1, 'openai'), { promptId: ids.p1, engine: 'openai', checked: 2, positive: 0, cited: 0, failed: 0, skipped: 0, skippedNoSearchUsed: 0, skippedNoSearch: 0, skippedNotShown: 0, skippedQuota: 0, latest: day(false), ...ans(2, 0) });
   assert.deepEqual(row(ids.p2, 'anthropic'), { promptId: ids.p2, engine: 'anthropic', checked: 2, positive: 2, cited: 0, failed: 0, skipped: 0, skippedNoSearchUsed: 0, skippedNoSearch: 0, skippedNotShown: 0, skippedQuota: 0, latest: day(true), ...ans(2, 2) });
@@ -678,6 +678,10 @@ test('Phase 12C: answers beside checks: several answers per check, old rows as o
   // Earlier days are one answer per check, so the first day with more answers than checks is the 16th.
   assert.equal(over.body.multiRunFrom, '2026-11-16');
   assert.equal((await counted(env, `/api/dashboard/overview?from=2026-11-17&to=${TO}`, cookie)).body.multiRunFrom, null, 'a window after it holds no such day');
+  // The marker is the true first day, so it never moves with the window: none when no earlier day of the window has answers.
+  assert.equal((await counted(env, `/api/dashboard/overview?from=2026-11-16&to=${TO}`, cookie)).body.multiRunFrom, null, 'a window that starts on it shows no change');
+  await run(env.DB, "UPDATE daily_rollups SET category_runs = category_runs + 2 WHERE day = '2026-11-17' AND engine = 'anthropic'");
+  assert.equal((await counted(env, `/api/dashboard/overview?from=2026-11-17&to=${TO}`, cookie)).body.multiRunFrom, null, 'a later several-answer day is not the first');
   assert.equal((await counted(env, '/api/dashboard/overview?from=2026-11-01&to=2026-11-15', cookie)).body.multiRunFrom, null, 'nor one before it');
   // Every answer's names: Harbour Lane gains answer 2; the names only answers 2 and 3 gave are counted too.
   const names = Object.fromEntries(over.body.otherNames.map(n => [n.name, n.count]));
@@ -689,7 +693,7 @@ test('Phase 12C: answers beside checks: several answers per check, old rows as o
   assert.deepEqual(row, {
     promptId: ids.p1, engine: 'anthropic', checked: 3, positive: 2, cited: 1, failed: 0, skipped: 1, skippedNoSearchUsed: 0, skippedNoSearch: 0, skippedNotShown: 0, skippedQuota: 0,
     latest: { day: '2026-11-16', positive: true, answers: 3, positiveAnswers: 2, positionAvg: 2 },
-    answers: 5, positiveAnswers: 3, positionAvg: 2,
+    answers: 5, positiveAnswers: 3, citedAnswers: 1, positionAvg: 2,
   });
   // Failed rows have no answers; the plain row's run columns are not read.
   const gemini = grid.body.rows.find(r => r.promptId === ids.p1 && r.engine === 'gemini');
@@ -711,6 +715,30 @@ test('Phase 12C: answers beside checks: several answers per check, old rows as o
   assert.deepEqual(day.body.answers.map(x => x.runs.map(r => r.status)), [['ok', 'ok', 'ok'], ['ok'], ['failed']]);
   // Another account's answers stay out: account B cannot read A's day, and A's answers 2 and 3 never show to B.
   assert.equal((await get(env, `/api/dashboard/prompts?prompt=${ids.p1}&day=2026-11-16`, await signIn(env, ids.b))).status, 404);
+});
+
+test('12R: the site cited in answer 2 or 3 counts in the grid: cited is the days with such an answer, citedAnswers the answers', async () => {
+  const { env, ids } = await searchWorld();
+  const cookie = await signIn(env, ids.a);
+  const row = async () => (await counted(env, `/api/dashboard/prompts?from=${FROM}&to=${TO}`, cookie)).body.rows.find(r => r.promptId === ids.p1 && r.engine === 'anthropic');
+  await run(env.DB, 'UPDATE checks SET cited = 0 WHERE id = ?', ids.s1);
+  assert.deepEqual([(await row()).cited, (await row()).citedAnswers], [0, 0]);
+  await addRuns(env.DB, ids.s1, { answers: [{ cited: 1, answer: 'Second.' }, { cited: 1, answer: 'Third.' }] });
+  assert.deepEqual([(await row()).cited, (await row()).citedAnswers], [1, 2]);
+});
+
+test('12R: the overview reads no checks rows for the Google quota unless the account has the Google engine', async () => {
+  const { env, ids } = await searchWorld();
+  const cookie = await signIn(env, ids.a);
+  const seen = [];
+  const DB = { ...env.DB, prepare: sql => { seen.push(sql); return env.DB.prepare(sql); } };
+  const quotaReads = () => seen.filter(q => q.includes("error = 'quota'")).length;
+  const ask = () => worker.fetch(new Request(`${SITE}/api/dashboard/overview?from=${FROM}&to=${TO}`, { headers: { Cookie: cookie } }), { ...env, DB }, {});
+  assert.equal((await ask()).status, 200);
+  assert.equal(quotaReads(), 0);
+  await run(env.DB, `UPDATE accounts SET limits_json = '{"extraEngines":["aioverview"]}' WHERE id = ?`, ids.a);
+  assert.equal((await ask()).status, 200);
+  assert.equal(quotaReads(), 1);
 });
 
 test('cross-account: the search counts, cited counts and sources of another account never show', async () => {

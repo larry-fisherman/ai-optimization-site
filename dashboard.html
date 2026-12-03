@@ -193,7 +193,8 @@
               <div class="dash__stack" data-section-body hidden>
                 <div class="card">
                   <h2 class="card__title">Your site cited as a source, by AI assistant</h2>
-                  <p class="dash__note">Each assistant answers with live web search and lists the pages it used. These are the answers that listed a page of your website among their sources.</p>
+                  <p class="dash__note">Each assistant answers with live web search and cites pages it used. These are the answers that cited a page of your website.</p>
+                  <p class="dash__note" data-app-cited-rule hidden></p>
                   <div class="kpis kpis--compact" data-app-cited-engines></div>
                 </div>
                 <div class="card">
@@ -202,7 +203,7 @@
                   <p class="dash__state" role="status" aria-live="polite" data-app-cited-state></p>
                   <div class="table-scroll" role="region" aria-label="Your site cited as a source, by question and AI assistant, scrollable table" tabindex="0" data-app-cited-table>
                     <table class="data-table dash__grid">
-                      <caption class="visually-hidden">Days your site was cited as a source, of the days with a search answer, per question and AI assistant</caption>
+                      <caption class="visually-hidden">Answers that cited your site as a source, of the search answers in the period, per question and AI assistant</caption>
                       <thead><tr data-app-cited-head></tr></thead>
                       <tbody data-app-cited-rows></tbody>
                     </table>
@@ -247,6 +248,7 @@
                       </table>
                     </div>
                     <p class="dash__note">Google-Extended and Applebot-Extended are robots.txt settings, not crawlers: they never visit, so they never appear in your server logs. Google reads your pages as Googlebot, and blocking Google-Extended does not take your site out of Google Search or its AI Overviews.</p>
+                    <p class="dash__note">An “Allowed” Googlebot does not mean your site appears in Google’s AI Overviews or AI Mode. That is also governed by a setting in Google Search Console and by the nosnippet, max-snippet and noindex rules on your pages, which this check does not read.</p>
                     <p class="dash__note">robots.txt is a request, not a lock: it shows what your file asks, not whether any crawler has visited or followed it.</p>
                   </div>
                 </div>
@@ -545,7 +547,7 @@
         </div>
 
         <div class="dash__foot">
-          <p>How these results are made: each AI assistant is asked through its API with live web search, so its answers reflect what it finds online. They can differ from what the assistants’ own apps show a person. “Named” and “recognised” are simple text checks on each answer, not a judgement of what the answer says. “Your site cited as a source” counts the answers that listed a page of your website among their sources. <a href="/methodology#plans">How the checks work</a>.</p>
+          <p>How these results are made: each AI assistant is asked through its API with live web search, so its answers reflect what it finds online. They can differ from what the assistants’ own apps show a person. “Named” and “recognised” are simple text checks on each answer, not a judgement of what the answer says. “Your site cited as a source” counts the answers that cited a page of your website. <a href="/methodology#plans">How the checks work</a>.</p>
         </div>
         <p class="audit-form__fallback">The dashboard needs JavaScript. If you cannot turn it on, email <a href="mailto:contact@legibletechnologies.com">contact@legibletechnologies.com</a> and we will send your results.</p>
         <!-- The app's own quiet link row: the shared site footer below stays in the markup (byte-identical on every

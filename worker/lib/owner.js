@@ -159,8 +159,9 @@ export async function handleOwnerAccount(request, env, ctx, owner, deps = {}) {
     if (!account) return fail('account_not_found', 404);
     const setup = await loadSetup(env, account);
     const [checks, plain, reports, spend, last, help] = await db.batch([
-      // Phase 12C: answers beside checks, SUM(COALESCE(runs, 1)) (a row from before 12B is one answer).
-      db.prepare(`SELECT engine, mode, status, COUNT(*) AS n, SUM(COALESCE(runs, 1)) AS answers FROM checks
+      // Phase 12C: answers beside checks, as the digest counts them: a row with no run count is one answer when ok (stored
+      // before 12B), and none otherwise (skipped without asking, such as quota or cost_cap, or a dead letter).
+      db.prepare(`SELECT engine, mode, status, COUNT(*) AS n, SUM(COALESCE(runs, status = 'ok')) AS answers FROM checks
         WHERE account_id = ? AND run_date >= ? AND run_date <= ? AND mode = 'search' GROUP BY engine, status ORDER BY engine, status`)
         .bind(id, from, to),
       db.prepare(`SELECT COUNT(*) AS n FROM checks WHERE account_id = ? AND run_date >= ? AND run_date <= ? AND COALESCE(mode, 'plain') <> 'search'`)

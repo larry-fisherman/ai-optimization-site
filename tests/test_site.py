@@ -124,6 +124,24 @@ class Booking(unittest.TestCase):
             with self.subTest(page=p):
                 self.assertRegex(read(p), r'<a class="button button--pill" href="%s" rel="noopener" data-track="CTA Click"' % re.escape(self.URL))
 
+    def test_cited_rule_date_in_three_places(self):
+        # worker/lib/runs.js, js/app/views.js and methodology.html carry the same day; the owner sets all three.
+        days = {re.search(r"CITED_RULE_FROM = '(\d{4})-(\d{2})-(\d{2})'", read(p)).groups() for p in ('worker/lib/runs.js', 'js/app/views.js')}
+        self.assertEqual(len(days), 1)
+        year, month, day = next(iter(days))
+        names = 'January February March April May June July August September October November December'.split()
+        self.assertIn(f'Before {int(day)} {names[int(month) - 1]} {year} it counted every source returned', read('methodology.html'))
+
+    def test_about_lists_only_the_assistants_that_run(self):
+        # The plans ask these four through their APIs; Google AI Overviews is a pilot on no plan, and nothing measures
+        # referral traffic (12C-12G review).
+        about = read('about.html')
+        for name in ('ChatGPT', 'Claude', 'Perplexity', 'Gemini'):
+            self.assertIn(name, about)
+        for claim in ('AI Overviews', 'referral traffic', 'Grok'):
+            self.assertNotIn(claim, about)
+        self.assertNotIn('Grok', read('ai-visibility-audit.html'))
+
     def test_founded_by_line_only_on_about(self):
         for p in pages():
             self.assertEqual('Founded by Lucas' in read(p), p == 'about.html', p)

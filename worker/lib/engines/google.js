@@ -14,8 +14,8 @@ import * as serpapi from './serp/serpapi.js';
 import * as dataforseo from './serp/dataforseo.js';
 
 export const ENGINE = 'aioverview';
-// GOOGLE_MONTHLY_CALL_LIMIT (serp/serpapi.js callLimit): the month's provider calls allowed, 0 for no limit. Applies
-// whatever the provider.
+// GOOGLE_MONTHLY_CALL_LIMIT (serp/serpapi.js callLimit): the month's provider calls allowed, Infinity for "unlimited", 0
+// for none (also a setting that cannot be read). Applies whatever the provider.
 export const googleCallLimit = serpapi.callLimit;
 export const PROVIDERS = Object.freeze({ serpapi, dataforseo });
 // What each provider needs configured: its secrets.
@@ -27,6 +27,9 @@ export function providerOf(env) {
   return Object.hasOwn(PROVIDERS, id) ? id : null;
 }
 
+// The most provider calls one ask can make (SerpApi's follow-up is a second one): what the pipeline reserves before asking.
+export const maxCallsPerAsk = env => (providerOf(env) === 'dataforseo' ? 1 : 2);
+
 // The registry's `configured` rule: a known provider and every one of its secrets set.
 export function googleConfigured(env) {
   const id = providerOf(env);
@@ -36,7 +39,8 @@ export function googleConfigured(env) {
 // Returns, like the other engine clients, { answer, usage, model, pricedAs, citations, citedSources, searches, searched }
 // plus `calls` (provider calls made); or { notShown: true, usage, model, pricedAs, calls, searched: true } when Google
 // showed no AI Overview; or null when the engine is not configured. usage.costMicros is the provider's cost (0 on the
-// SerpApi free plan). Throws engineError('aioverview', ...) as the adapters do.
+// SerpApi free plan). Throws engineError('aioverview', ...) as the adapters do, with the provider `calls` made (and their
+// `costMicros` where the adapter knows it).
 export async function ask(env, prompt, fetchFn = fetch, { timeoutMs } = {}) {
   const id = providerOf(env);
   if (!id || !googleConfigured(env)) return null;
@@ -47,8 +51,14 @@ export async function ask(env, prompt, fetchFn = fetch, { timeoutMs } = {}) {
   const base = { usage, model: got.model || id, pricedAs: id, calls };
   if (!got.shown) return { notShown: true, ...base, searched: true };
   const citations = cleanCitations(got.references);
+  let answer;
+  try {
+    answer = finishAnswer(ENGINE, stripMarkdownLinks(got.text));
+  } catch (e) {
+    throw Object.assign(e, { calls, costMicros: usage.costMicros });
+  }
   return {
-    answer: finishAnswer(ENGINE, stripMarkdownLinks(got.text)),
+    answer,
     ...base,
     citations,
     citedSources: citations,

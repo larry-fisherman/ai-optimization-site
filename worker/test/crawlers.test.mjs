@@ -5,6 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createD1 } from './_d1.mjs';
+import { MAX_PAGE_BYTES } from '../lib/fetchpage.js';
 import { countD1, fakeQueue, fakeMessage } from './_queue.mjs';
 import { handleQueue } from '../lib/pipeline.js';
 import worker, { runScheduled } from '../index.js';
@@ -12,7 +13,7 @@ import { createLoginToken, handleAuthVerify } from '../lib/auth.js';
 import { CRON_CLEANUP, CRON_DAILY } from '../lib/pipeline.js';
 import {
   CRAWLERS, TOKENS, ROBOTS_USER_AGENT, DUPLICATE_MS, parseRobots, rulesFor, isAllowed, accessFor, evaluateRobots,
-  checkRobots, handleCrawlerMessage, enqueueCrawlers,
+  checkRobots, handleCrawlerMessage, enqueueCrawlers, MAX_LINES, MAX_GROUPS, MAX_RULES,
 } from '../lib/crawlers.js';
 
 const NOW = Date.UTC(2026, 11, 6, 3, 0, 0); // a Sunday
@@ -193,14 +194,13 @@ test('fetch: a redirect away from robots.txt is refused before any request to it
   assert.equal(q.calls.length, 1);
 });
 
-test('fetch: 404 and 403 mean no robots.txt (everything allowed); 429, 5xx, a loop, a private host, a binary type and a failed connection are errors', async () => {
-  for (const status of [404, 403, 410]) {
+test('fetch: only 404 and 410 mean no robots.txt (everything allowed); 401, 403 and every other 4xx, 429, 5xx, a loop, a private host, a binary type and a failed connection are errors', async () => {
+  for (const status of [404, 410]) {
     const out = await checkRobots('shop.example.com', fakeFetch({ 'https://shop.example.com/robots.txt': () => text('Not found', status) }));
     assert.equal(out.status, 'no_robots', String(status));
-    assert.equal(out.rules.reason, 'http_4xx');
     assert.ok(out.rules.bots.every(b => b.access === 'allowed' && b.from === 'none'));
   }
-  for (const status of [429, 500, 503]) {
+  for (const status of [400, 401, 403, 405, 406, 418, 429, 451, 500, 503]) {
     assert.deepEqual(await checkRobots('shop.example.com', fakeFetch({ 'https://shop.example.com/robots.txt': () => text('busy', status) })),
       { status: 'error', rules: { error: `http_${status}` } });
   }
@@ -217,14 +217,41 @@ test('fetch: 404 and 403 mean no robots.txt (everything allowed); 429, 5xx, a lo
   assert.deepEqual(await checkRobots('shop.example.com', aborted), { status: 'error', rules: { error: 'timeout' } });
 });
 
-test('fetch: an HTML page served as robots.txt (a catch-all site) reads as no robots.txt; a large file is read up to the fetchpage.js cap', async () => {
+test('fetch: an HTML page served as robots.txt (a catch-all site) could not be read, so nothing is claimed; nor from a file cut at the fetchpage.js cap', async () => {
   const html = await checkRobots('shop.example.com', fakeFetch({ 'https://shop.example.com/robots.txt': () => text('<!DOCTYPE html><html><body>Shop</body></html>', 200, 'text/html') }));
-  assert.equal(html.status, 'no_robots');
-  assert.equal(html.rules.reason, 'html');
+  assert.deepEqual(html, { status: 'error', rules: { error: 'html' } });
+  for (const page of ['  \n<html lang="en">', '<!-- a comment --><html>', '<?xml version="1.0"?><x/>', '\uFEFF<head>']) {
+    assert.deepEqual(await checkRobots('shop.example.com', fakeFetch({ 'https://shop.example.com/robots.txt': () => text(page) })), { status: 'error', rules: { error: 'html' } }, page);
+  }
   const big = 'User-agent: GPTBot\nDisallow: /\n' + '# filler line for size\n'.repeat(20000);
   const out = await checkRobots('shop.example.com', fakeFetch({ 'https://shop.example.com/robots.txt': () => text(big) }));
-  assert.equal(out.status, 'ok');
-  assert.equal(byToken(out.rules.bots).GPTBot, 'blocked/own');
+  assert.deepEqual(out, { status: 'error', rules: { error: 'too_complex' } });
+  const read = body => checkRobots('shop.example.com', fakeFetch({ 'https://shop.example.com/robots.txt': () => text(body) }));
+  // At the cap, just under it, and cut inside a two-byte character or after a byte order mark.
+  const pad = n => `User-agent: GPTBot\nDisallow: /\n#${'x'.repeat(n - 32)}`;
+  assert.equal(new TextEncoder().encode(pad(MAX_PAGE_BYTES)).length, MAX_PAGE_BYTES);
+  assert.equal((await read(pad(MAX_PAGE_BYTES))).status, 'error');
+  assert.equal((await read(`${pad(MAX_PAGE_BYTES - 1)}é`)).status, 'error');
+  assert.equal((await read(`\uFEFF${pad(MAX_PAGE_BYTES)}`)).status, 'error');
+  const under = await read(pad(MAX_PAGE_BYTES - 100));
+  assert.deepEqual([under.status, byToken(under.rules.bots).GPTBot], ['ok', 'blocked/own']);
+});
+
+test('parser: a product token is its leading letters, "-" and "_"; "*" stands alone; a path without a leading "/" or "*" matches nothing', () => {
+  for (const ua of ['GPTBot', 'GPTBot,', 'GPTBot;', 'GPTBot/1.2', 'gptbot (compatible)', 'GPTBot\tx', 'GPTBot:']) {
+    assert.equal(byToken(evaluateRobots(`User-agent: ${ua}\nDisallow: /`)).GPTBot, 'blocked/own', ua);
+  }
+  for (const ua of ['GPTBot-Other', 'GPTBot_x', 'xGPTBot', '1GPTBot']) assert.equal(byToken(evaluateRobots(`User-agent: ${ua}\nDisallow: /`)).GPTBot, 'allowed/none', ua);
+  assert.equal(byToken(evaluateRobots('User-agent: *\nDisallow: /')).GPTBot, 'blocked/any');
+  assert.equal(byToken(evaluateRobots('User-agent: * # everyone\nDisallow: /')).GPTBot, 'blocked/any');
+  assert.equal(byToken(evaluateRobots('User-agent: *bot\nDisallow: /')).GPTBot, 'allowed/none');
+  for (const path of ['private', 'https://shop.example.com/', '$', './x']) {
+    assert.equal(byToken(evaluateRobots(`User-agent: *\nDisallow: ${path}`)).GPTBot, 'allowed/any', path);
+  }
+  assert.equal(byToken(evaluateRobots('User-agent: *\nDisallow: *.pdf')).GPTBot, 'partial/any');
+  // A rule that matches nothing still ends the list of user-agents.
+  const r = byToken(evaluateRobots('User-agent: GPTBot\nDisallow: private\nUser-agent: CCBot\nDisallow: /'));
+  assert.deepEqual([r.GPTBot, r.CCBot], ['allowed/own', 'blocked/own']);
 });
 
 // --- The queue message ---
@@ -268,7 +295,7 @@ test('message: two deliveries racing store one row; a failed fetch stores an err
   const failing = fakeFetch({ 'https://shop.example.com/robots.txt': () => text('down', 503) });
   assert.equal(await handleCrawlerMessage({ DB: db }, { kind: 'crawler', brandId: brand }, { now: NOW + 7 * DAY, fetch: failing }), 'stored');
   const row = await db.prepare('SELECT status, rules_json FROM crawler_checks ORDER BY id DESC').first();
-  assert.deepEqual([row.status, JSON.parse(row.rules_json)], ['error', { error: 'http_503' }]);
+  assert.deepEqual([row.status, JSON.parse(row.rules_json)], ['error', { error: 'http_503', domain: 'shop.example.com' }]);
 
   assert.equal(await handleCrawlerMessage({ DB: db }, { kind: 'crawler', brandId: 999 }, { now: NOW, fetch: blocksGpt() }), 'gone');
   for (const brandId of [undefined, 0, '1', 1.5]) assert.equal(await handleCrawlerMessage({ DB: db }, { kind: 'crawler', brandId }, { now: NOW }), 'invalid');
@@ -376,9 +403,10 @@ test('read: the brand’s latest result with each token’s company and purpose,
   assert.equal(r.body.latest.checkedAt, new Date(NOW).toISOString());
   assert.equal(r.body.latest.status, 'ok');
   assert.deepEqual(r.body.latest.bots.map(b => b.token), TOKENS);
-  assert.deepEqual(r.body.latest.bots[0], { token: 'GPTBot', company: 'OpenAI', purpose: CRAWLERS[0].purpose, setting: false, access: 'blocked', from: 'own' });
+  assert.deepEqual(r.body.latest.bots[0], { token: 'GPTBot', company: 'OpenAI', purpose: CRAWLERS[0].purpose, setting: false, advisory: false, access: 'blocked', from: 'own' });
   assert.ok(r.body.latest.bots.slice(1).every(b => b.access === 'allowed' && b.from === 'none'));
   assert.equal(r.body.latest.bots.find(b => b.token === 'Google-Extended').setting, true);
+  assert.deepEqual(r.body.latest.bots.filter(b => b.advisory).map(b => b.token), ['ChatGPT-User', 'Perplexity-User']);
 
   // The latest is an error: no result is claimed for any token.
   await handleCrawlerMessage({ DB: db }, { kind: 'crawler', brandId: brand }, { now: NOW + 7 * DAY, fetch: fakeFetch({ 'https://shop.example.com/robots.txt': () => text('', 502) }) });
@@ -386,6 +414,10 @@ test('read: the brand’s latest result with each token’s company and purpose,
   assert.equal(r.body.latest.status, 'error');
   assert.equal(r.body.latest.error, 'http_502');
   assert.ok(r.body.latest.bots.every(b => b.access === null && b.from === null));
+
+  // The website changed since the check: the old site's result is not shown for the new one.
+  await db.prepare("UPDATE brands SET domain = 'new.example.com' WHERE id = ?").bind(brand).run();
+  assert.deepEqual((await get(env, '/api/dashboard/crawlers', cookie)).body, { brand, domain: 'new.example.com', robotsUrl: 'https://new.example.com/robots.txt', latest: null });
 
   // Another account's brand, a malformed brand, signed out, and a POST.
   const otherBrand = (await db.prepare("INSERT INTO accounts (email, normalised_email, tier, status, setup_at, created_at, updated_at) VALUES ('b@brand.test', 'b@brand.test', 'growth', 'active', 1, 1, 1) RETURNING id").first()).id;
@@ -396,15 +428,68 @@ test('read: the brand’s latest result with each token’s company and purpose,
   assert.equal((await get(env, '/api/dashboard/crawlers', null)).status, 401);
 });
 
-test('read: a no-robots result says every token is allowed and why; an account with no active brand reads null', async () => {
+test('read: a no-robots result says every token is allowed; a site that refuses the request (403) claims nothing for any token; an account with no active brand reads null', async () => {
   const { db, account, brand } = await world();
   const env = { ...AUTH_ENV, DB: db };
   const cookie = await signIn(env, account);
   await handleCrawlerMessage({ DB: db }, { kind: 'crawler', brandId: brand }, { now: NOW, fetch: fakeFetch({ 'https://shop.example.com/robots.txt': () => text('', 404) }) });
   const r = await get(env, '/api/dashboard/crawlers', cookie);
   assert.equal(r.body.latest.status, 'no_robots');
-  assert.equal(r.body.latest.reason, 'http_4xx');
   assert.ok(r.body.latest.bots.every(b => b.access === 'allowed'));
+  await handleCrawlerMessage({ DB: db }, { kind: 'crawler', brandId: brand }, { now: NOW + 7 * DAY, fetch: fakeFetch({ 'https://shop.example.com/robots.txt': () => text('', 403) }) });
+  const refused = (await get(env, '/api/dashboard/crawlers', cookie)).body.latest;
+  assert.deepEqual([refused.status, refused.error], ['error', 'http_403']);
+  assert.ok(refused.bots.every(b => b.access === null));
   await db.prepare('UPDATE brands SET active = 0').run();
   assert.deepEqual((await get(env, '/api/dashboard/crawlers', cookie)).body, { brand: null, domain: '', robotsUrl: '', latest: null });
+});
+
+test('untrusted files: many wildcards and thousands of rules are read quickly, with the right result', () => {
+  assert.equal(isAllowed([{ allow: false, path: '/a*b*c$' }], '/a-b-b-c'), false);
+  assert.equal(isAllowed([{ allow: false, path: '/a*bc*c$' }], '/abc'), true, 'the last part may not overlap the one before');
+  const stars = `User-agent: *\nDisallow: /${'a*'.repeat(900)}b$\nAllow: /${'a*'.repeat(900)}\n`;
+  const many = 'User-agent: *\n' + Array.from({ length: 150 }, (_, i) => `Disallow: /p${i}\nAllow: /p${i}\n`).join('');
+  const start = Date.now();
+  assert.ok(evaluateRobots(stars).every(b => b.from === 'any'));
+  assert.ok(evaluateRobots(many).every(b => b.access === 'allowed'));
+  assert.ok(Date.now() - start < 2000, 'no backtracking and no quadratic work');
+});
+
+test('hostile files: a comment or a value followed by U+2028, long lines, and files past the line, group, rule and work limits end quickly; nothing is claimed from part of a file', async () => {
+  const size = 200 * 1024;
+  const limit = (name, f) => {
+    const start = Date.now();
+    const out = f();
+    assert.ok(Date.now() - start < 1000, `${name}: ${Date.now() - start} ms`);
+    return out;
+  };
+  const ok = 'User-agent: GPTBot\nDisallow: /\n';
+  for (const [name, hostile] of [
+    ['hashes then U+2028', `${'#'.repeat(size)}\u2028a`],
+    ['spaces after allow:', `allow:${' '.repeat(size)}x\u2028x`],
+    ['spaces before a colon', `allow${' '.repeat(size)}x`],
+    ['letters with no colon', 'a'.repeat(size)],
+    ['a long user-agent', `User-agent: ${'x'.repeat(size)}\nDisallow: /`],
+    ['colons', ':'.repeat(size)],
+  ]) {
+    const r = byToken(limit(name, () => evaluateRobots(`${ok}\n${hostile}`)));
+    assert.equal(r.GPTBot, 'blocked/own', name);
+  }
+  const tooComplex = (name, file) => limit(name, () => assert.throws(() => evaluateRobots(file), /^Error: too_complex$/, name));
+  tooComplex('a long rule', `User-agent: *\nDisallow: /${'x'.repeat(size)}`);
+  tooComplex('lines', '\n'.repeat(MAX_LINES + 1));
+  tooComplex('groups', 'User-agent: a\nAllow: /\n'.repeat(MAX_GROUPS + 1));
+  tooComplex('rules', `User-agent: *\n${'Allow: /\n'.repeat(MAX_RULES + 1)}`);
+  // Every disallow overridden by an equal allow, so every one is tried against every rule; alone and per token.
+  const pairs = n => Array.from({ length: n }, (_, i) => `Disallow: /p${i}\nAllow: /p${i}\n`).join('');
+  tooComplex('overridden rules', `User-agent: *\n${pairs(2400)}`);
+  tooComplex('a group per token', TOKENS.map(t => `User-agent: ${t}\n${pairs(180)}`).join(''));
+  // Long near-miss wildcard parts against long paths.
+  const a = 'a'.repeat(1000);
+  tooComplex('wildcards', `User-agent: *\n${`Disallow: /${a}${a}\nAllow: /${a}${a}\nDisallow: /*${a}b*\n`.repeat(40)}`);
+  const stored = await checkRobots('shop.example.com', fakeFetch({ 'https://shop.example.com/robots.txt': () => text(`User-agent: *\n${'Allow: /\n'.repeat(MAX_RULES + 1)}`) }));
+  assert.deepEqual(stored, { status: 'error', rules: { error: 'too_complex' } });
+  // An ordinary large file (3,000 rules, wildcards among them) is within the limits.
+  const shop = `User-agent: *\n${Array.from({ length: 1500 }, (_, i) => `Disallow: /cart/${i}\nAllow: /*?page=${i}$\n`).join('')}`;
+  assert.ok(limit('a large ordinary file', () => evaluateRobots(shop)).every(b => b.access === 'partial'));
 });

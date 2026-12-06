@@ -65,8 +65,9 @@
 		// The small model that suggests questions during the customer's setup (worker/lib/suggest.js), about $0.0003 to
 		// $0.0005 a call, at most 10 calls an account a day. Empty switches it off: the setup then offers the templates only.
 		"SUGGEST_MODEL": "claude-haiku-5-5",
-		// Daily checks. TRACKING_ENABLED is the switch: anything but "true" enqueues nothing (production: off until go-live).
-		"TRACKING_ENABLED": "false",
+		// Daily checks. TRACKING_ENABLED is the switch: anything but "true" enqueues nothing (production: on from go-live,
+		// 2026-12-06).
+		"TRACKING_ENABLED": "true",
 		// Every check asks its engine with live web search and keeps the citations, on every plan
 		// (Phase 12A-2): there is no check without web search.
 		// Starter accounts are checked on these UTC weekdays only (Phase 12A-3, O-Q12: Monday, Wednesday and Friday; 0 is

@@ -184,7 +184,7 @@ class Guardrails(unittest.TestCase):
         self.check_queues(staging, 'legible-runs-staging', 'legible-runs-dlq-staging', 'legible-audits-staging', 'legible-audits-dlq-staging')
         self.assertEqual(cfg['triggers']['crons'], ['0 3 * * *', '0 6 * * *'])
         self.assertEqual(staging['triggers']['crons'], cfg['triggers']['crons'])
-        self.assertEqual(cfg['vars']['TRACKING_ENABLED'], 'false')
+        self.assertEqual(cfg['vars']['TRACKING_ENABLED'], 'true')
         self.assertEqual(staging['vars']['TRACKING_ENABLED'], 'true')
         for env_vars in (cfg['vars'], staging['vars']):
             for k in ('DAILY_CHECK_CAP', 'COST_CAP_USD_STARTER', 'COST_CAP_USD_GROWTH', 'COST_CAP_USD_PRO', 'DAILY_SPEND_CAP_USD',

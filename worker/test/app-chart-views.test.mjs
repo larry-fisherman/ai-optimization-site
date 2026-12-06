@@ -836,7 +836,7 @@ test('12R: the cited rule note shows only when the period starts before the rule
   assert.equal(CITED_RULE_FROM, WORKER_CITED_RULE_FROM);
   assert.equal(citedRuleNote({ from: CITED_RULE_FROM }), '');
   assert.equal(citedRuleNote(undefined), '');
-  assert.equal(citedRuleNote({ from: '2026-11-01' }), 'From 2 Dec 2026, this counts only sources the answer cited. Before that it counted every source returned with the answer.');
+  assert.equal(citedRuleNote({ from: '2026-11-01' }), 'From 6 Dec 2026, this counts only sources the answer cited. Before that it counted every source returned with the answer.');
 });
 
 // --- "Can AI crawlers read your site?" (Phase 12G) ---

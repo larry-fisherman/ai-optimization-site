@@ -99,7 +99,7 @@ export const recognisedRuleNote = day => `From ${formatDay(day)}, an answer coun
 // The day "Your site cited as a source" began to count only the sources an answer cited (worker/lib/runs.js
 // CITED_RULE_FROM). OWNER: set this to the day the change reached production in all three places: here, worker/lib/runs.js
 // and the date in methodology.html's Sources item (tests keep the three equal).
-export const CITED_RULE_FROM = '2026-12-02';
+export const CITED_RULE_FROM = '2026-12-06';
 // The note under the cited figures when the period starts before that day ('' otherwise; wording item 12R-01).
 export const citedRuleNote = window => (window && typeof window.from === 'string' && window.from < CITED_RULE_FROM
   ? `From ${formatDay(CITED_RULE_FROM)}, this counts only sources the answer cited. Before that it counted every source returned with the answer.` : '');

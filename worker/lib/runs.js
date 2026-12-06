@@ -28,7 +28,7 @@ export const POSITION_N = "COALESCE(position_n, CASE WHEN status = 'ok' AND posi
 // returned with the answer and keep their stored value; pages and reports whose period starts earlier say so.
 // OWNER: set this to the day the change reached production in all three places: here, CITED_RULE_FROM in js/app/views.js
 // and the date in methodology.html's Sources item (tests keep the three equal).
-export const CITED_RULE_FROM = '2026-12-02';
+export const CITED_RULE_FROM = '2026-12-06';
 
 // A rate as a whole percent (46 for 41 of 90), or null when there is nothing to divide by.
 export function rate(n, d) {

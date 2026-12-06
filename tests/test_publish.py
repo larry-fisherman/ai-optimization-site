@@ -286,11 +286,11 @@ class Guardrails(unittest.TestCase):
             for secret in ('SERPAPI_API_KEY', 'DATAFORSEO_LOGIN', 'DATAFORSEO_PASSWORD'):
                 self.assertNotIn(secret, env_vars)
             # Spend caps per account per month by plan (Phase 12A-3: Starter 15 questions with web search on three days
-            # a week; about 1.3 times the estimated spend).
-            self.assertEqual([env_vars[k] for k in ('COST_CAP_USD_STARTER', 'COST_CAP_USD_GROWTH', 'COST_CAP_USD_PRO')], ['30', '105', '240'])
+            # a week; about 1.3 times the estimated spend; raised 2026-12-03 for Gemini on gemini-3.6-flash).
+            self.assertEqual([env_vars[k] for k in ('COST_CAP_USD_STARTER', 'COST_CAP_USD_GROWTH', 'COST_CAP_USD_PRO')], ['49', '162', '364'])
         # The daily spend cap across all accounts: each environment its own.
         self.assertEqual(prod['DAILY_SPEND_CAP_USD'], '100')
-        self.assertEqual(staging['DAILY_SPEND_CAP_USD'], '3')
+        self.assertEqual(staging['DAILY_SPEND_CAP_USD'], '8')
 
     def test_no_coupon_vars(self):
         cfg = json.loads(strip_jsonc(read(os.path.join(ROOT, 'wrangler.jsonc'))))

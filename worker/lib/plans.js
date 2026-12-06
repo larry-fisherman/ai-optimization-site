@@ -201,10 +201,29 @@ export function runsPerCheck(env) {
   }
   return 1;
 }
+// A paced engine (Perplexity, engines/ask.js) asks one answer after another, so its worst case grows with the runs:
+// each answer at most 4 requests of up to 45 s plus 3 waits of up to 5 s, 195 s. At most PACED_MAX_RUNS (3) keeps a
+// check at about 585 s, plus the names call's 15 s, about 10 minutes, inside the queue consumer's 15 (review
+// 2026-12-03: at 5 it was about 16.5). A larger RUNS_PER_CHECK is cut to 3 for such an engine and logged once per
+// isolate for each setting as runs_clamped_paced (the engine id, never the value).
+export const PACED_MAX_RUNS = 3;
+const loggedPaced = new Set();
+export function maxRunsOf(engine) {
+  if (engine && Number.isInteger(engine.maxRuns) && engine.maxRuns >= 1) return Math.min(engine.maxRuns, MAX_RUNS);
+  return engine && engine.pace ? PACED_MAX_RUNS : MAX_RUNS;
+}
 export function runsFor(env, engineId) {
   const engine = engineById(engineId);
-  const max = engine && Number.isInteger(engine.maxRuns) && engine.maxRuns >= 1 ? Math.min(engine.maxRuns, MAX_RUNS) : MAX_RUNS;
-  return Math.min(runsPerCheck(env), max);
+  const max = maxRunsOf(engine);
+  const runs = runsPerCheck(env);
+  if (engine && engine.pace && runs > max) {
+    const key = `${engine.id}:${runs}`;
+    if (!loggedPaced.has(key)) {
+      loggedPaced.add(key);
+      console.error('runs_clamped_paced', engine.id);
+    }
+  }
+  return Math.min(runs, max);
 }
 
 // Prompts are counted across every brand on the account.

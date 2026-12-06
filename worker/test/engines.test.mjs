@@ -6,7 +6,7 @@ import { PRICES, DEFAULT_PRICE, priceFor, estimateCostMicros, SEARCH_FEES, DEFAU
 import { ask as askAnthropic } from '../lib/engines/anthropic.js';
 import { ask as askOpenai, OPENAI_URL, stripMarkdownLinks } from '../lib/engines/openai.js';
 import { ask as askGemini, geminiUrl } from '../lib/engines/gemini.js';
-import { ask as askPerplexity, PERPLEXITY_URL } from '../lib/engines/perplexity.js';
+import { ask as askPerplexity, PERPLEXITY_URL, PERPLEXITY_LINK_INSTRUCTION } from '../lib/engines/perplexity.js';
 import { settleRuns } from '../lib/engines/ask.js';
 import { PERPLEXITY_PACE } from '../lib/engines/index.js';
 import { GEMINI_SEARCH_INSTRUCTION } from '../lib/engines/gemini.js';
@@ -16,6 +16,7 @@ import {
   ENGINE_TIMEOUT_MS, MAX_ANSWER, pricedModel, SEARCH_TIMEOUT_MS, timeoutFor, cleanCitations, MAX_CITATIONS, MAX_CITATION_URL, MAX_CITATION_TITLE,
 } from '../lib/engines/http.js';
 import { handleAdminProbe } from '../lib/admin.js';
+import { isRecognisedSearch } from '../lib/findings.js';
 import worker from '../index.js';
 
 // Fake values only: never real keys.
@@ -537,10 +538,10 @@ test('search: each client sends its search tool, a longer ceiling where needed, 
   });
   assert.deepEqual(bodies.gemini, {
     systemInstruction: { parts: [{ text: `${BLIND_SYSTEM} ${GEMINI_SEARCH_INSTRUCTION}` }] }, contents: [{ role: 'user', parts: [{ text: PROMPT }] }],
-    generationConfig: { maxOutputTokens: 500 }, tools: [{ google_search: {} }],
+    generationConfig: { maxOutputTokens: 2000 }, tools: [{ google_search: {} }],
   });
   // Perplexity searches only when its tool is sent: plain mode (the shared plain test above) sends none.
-  assert.deepEqual(bodies.perplexity, { model: 'perplexity/test-model', instructions: BLIND_SYSTEM, input: PROMPT, max_output_tokens: 500, tools: [{ type: 'web_search' }] });
+  assert.deepEqual(bodies.perplexity, { model: 'perplexity/test-model', instructions: `${BLIND_SYSTEM} ${PERPLEXITY_LINK_INSTRUCTION}`, input: PROMPT, max_output_tokens: 500, tools: [{ type: 'web_search' }] });
   assert.equal(SEARCH_TIMEOUT_MS, 45000);
   assert.equal(timeoutFor(undefined, true), 45000);
   assert.equal(timeoutFor(undefined, false), ENGINE_TIMEOUT_MS);
@@ -760,6 +761,34 @@ test('citedSources: only the sources each answer actually cites, not every searc
   assert.deepEqual((await askPerplexity(ENV, PROMPT, async () => json(unmarked), { search: true })).citedSources, [], 'no marker: none of the list');
 });
 
+test('Perplexity: a markdown link counts as cited only when the response returned its host (brand question naming the domain)', async () => {
+  const brand = { name: 'Sample Ledger Co.', domain: 'sampleledger.example' };
+  const question = 'What do you know about Sample Ledger Co. (sampleledger.example)?';
+  const text = 'Sample Ledger Co. ([sampleledger.example](https://sampleledger.example/)) is a bookkeeping firm in Anytown.';
+  const response = results => ({
+    model: 'perplexity/sonar',
+    output: [
+      { type: 'search_results', queries: ['Sample Ledger Co.'], results },
+      { type: 'message', content: [{ type: 'output_text', text, annotations: [] }] },
+    ],
+    usage: { input_tokens: 10, output_tokens: 20 },
+  });
+  // The search never returned the domain: the link echoes the question, so it is stored as returned, not cited.
+  const echo = await askPerplexity(ENV, question, async () => json(response([{ url: 'https://directory.test/anytown', title: 'Directory' }])), { search: true });
+  assert.deepEqual(echo.citedSources, []);
+  assert.deepEqual(echo.citations.map(c => c.url), ['https://directory.test/anytown', 'https://sampleledger.example/'], 'every link the answer wrote is kept');
+  assert.equal(isRecognisedSearch(echo.answer, brand, echo.citedSources), false, 'not Recognised');
+  // The search returned a page of the domain (www. and the path ignored): the link is cited, and the answer Recognised.
+  const found = await askPerplexity(ENV, question, async () => json(response([{ url: 'http://www.sampleledger.example/about', title: 'About us' }])), { search: true });
+  assert.deepEqual(found.citedSources.map(c => c.url), ['https://sampleledger.example/']);
+  assert.equal(isRecognisedSearch(found.answer, brand, found.citedSources), true);
+  // A top-level citation counts as a returned source too; another host on the same registrable domain does not.
+  const top = { ...response([]), citations: ['https://sampleledger.example/contact'] };
+  assert.equal((await askPerplexity(ENV, question, async () => json(top), { search: true })).citedSources.length, 1);
+  const sub = response([{ url: 'https://blog.sampleledger.example/', title: 'Blog' }]);
+  assert.deepEqual((await askPerplexity(ENV, question, async () => json(sub), { search: true })).citedSources, []);
+});
+
 // --- Phase 12B: the probe's runs ---
 
 test('probe (12B): runs asks that many times at once and lists each answer with its cost; a failed answer is listed by its code; bad runs is 400; without runs nothing changes', async () => {
@@ -863,12 +892,23 @@ test('settleRuns: a paced engine is asked one answer after another, starts space
   const once = world();
   assert.deepEqual((await settleRuns(engine, 2, once.asking(n => { if (n === 1) throw limited(2000); return n; }), once.deps)).map(s => s.value), [2, 3]);
   assert.deepEqual(once.starts, [0, 2450, 3550]);
-  // Capped waits and a bounded number of requests.
+  // Capped waits and a bounded number of requests (a Retry-After within the cap: 3 s).
   const never = world();
-  const out = await settleRuns(engine, 3, never.asking(() => { throw limited(60000); }), never.deps);
+  const out = await settleRuns(engine, 3, never.asking(() => { throw limited(3000); }), never.deps);
   assert.ok(out.every(s => s.status === 'rejected' && s.reason.cause.message === 'perplexity_429'));
   assert.equal(never.starts.length, 3 * (1 + PERPLEXITY_PACE.retries));
   assert.ok(never.slept.every(ms => ms <= PERPLEXITY_PACE.maxWaitMs));
+  // A Retry-After longer than the cap (60 s) is respected: that answer is not asked again in this check and fails as
+  // a retryable 429; the next answer is still asked, a gap later.
+  const long = world();
+  const waited = await settleRuns(engine, 3, long.asking(n => { if (n === 1) throw limited(60000); return n; }), long.deps);
+  assert.deepEqual(waited.map(s => s.status), ['rejected', 'fulfilled', 'fulfilled']);
+  assert.deepEqual([waited[0].reason.cause.message, waited[0].reason.cause.retryable], ['perplexity_429', true]);
+  assert.deepEqual(long.starts, [0, 1100, 2200]);
+  assert.ok(long.slept.every(ms => ms <= PERPLEXITY_PACE.gapMs));
+  const blocked = world();
+  await settleRuns(engine, 3, blocked.asking(() => { throw limited(PERPLEXITY_PACE.maxWaitMs + 1000); }), blocked.deps);
+  assert.equal(blocked.starts.length, 3, 'one request an answer');
   // Any other failure is not asked again.
   const down = world();
   await settleRuns(engine, 3, down.asking(() => { throw limited(undefined, 'perplexity_503'); }), down.deps);

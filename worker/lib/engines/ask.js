@@ -5,9 +5,12 @@
 // request a second) is asked one answer after another, starts at least pace.gapMs apart, and a 429 is asked again inside
 // the check, at most pace.retries times an answer: after the response's Retry-After or pace.gapMs, whichever is longer,
 // plus up to pace.jitterMs at random so two checks running at once (the queue's max_concurrency 2) do not stay in step,
-// never more than pace.maxWaitMs. Anything else, or a 429 after the last retry, is that answer's failure, handled by the
-// caller as before. Worst case for 3 answers: 12 requests and about 3 x (45 s + 3 x 5 s) = 3 minutes of waiting on the
-// network, inside a queue consumer's 15; no D1 call is added.
+// never more than pace.maxWaitMs. A Retry-After longer than pace.maxWaitMs is respected, not shortened: that answer is
+// not asked again in this check and fails as the 429 it got (retryable, so the queue asks the check again later).
+// Anything else, or a 429 after the last retry, is that answer's failure, handled by the caller as before. Worst case
+// per answer: 4 requests of up to 45 s (the search timeout) and 3 waits of up to 5 s, 195 s; for 3 answers (a paced
+// engine is held to PACED_MAX_RUNS, plans.js) 585 s, about 10 minutes with the names call, inside a queue consumer's
+// 15. No D1 call is added.
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 export async function settleRuns(engine, n, ask, { sleep = wait, clock = Date.now, random = Math.random } = {}) {
@@ -28,7 +31,8 @@ export async function settleRuns(engine, n, ask, { sleep = wait, clock = Date.no
         break;
       } catch (reason) {
         const e = (reason && reason.cause) || reason;
-        if (retry >= pace.retries || !e || e.message !== `${engine.id}_429`) {
+        const tooLong = e && Number(e.retryAfterMs) > pace.maxWaitMs;
+        if (retry >= pace.retries || !e || e.message !== `${engine.id}_429` || tooLong) {
           out.push({ status: 'rejected', reason });
           break;
         }

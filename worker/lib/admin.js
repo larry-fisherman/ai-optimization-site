@@ -8,7 +8,7 @@ import { ENGINE_IDS, engineById, configured } from './engines/index.js';
 import { settleRuns } from './engines/ask.js';
 import { estimateCostMicros } from './engines/pricing.js';
 import {
-  ACCOUNT_TIERS, ACCOUNT_STATUSES, RUN_STATUSES, limitsFor, enginesFor, parseLimits, overLimit, canRun, MAX_RUNS,
+  ACCOUNT_TIERS, ACCOUNT_STATUSES, RUN_STATUSES, limitsFor, enginesFor, parseLimits, overLimit, canRun, MAX_RUNS, maxRunsOf,
 } from './plans.js';
 import { enqueueDaily, sendDigest, dayOf, isDay } from './pipeline.js';
 import { cleanupTracking } from './retention.js';
@@ -392,7 +392,7 @@ export async function handleAdminAccount(request, env, ctx, deps = {}) {
 // is asked without search: an owner diagnostic only (tools/admin.mjs sends search: true unless --plain).
 // 200 { ok: false, error: 'unconfigured' } when the engine's key or model var is empty;
 // 502 { ok: false, error: '<engine>_<code>' } when the engine fails.
-// Phase 12B: an optional `runs` (a whole number 1 to MAX_RUNS, cut to the engine's maxRuns when it has one) asks that
+// Phase 12B: an optional `runs` (a whole number 1 to MAX_RUNS, cut to the engine's maxRunsOf: its maxRuns, or 3 for a paced engine) asks that
 // many times at once, as a daily check does with RUNS_PER_CHECK, and answers { ok, engine, label, runs, answers,
 // costMicros, latencyMs }: answers in the order asked, each { ok: true, model, answer, usage, costMicros, latencyMs }
 // (with mode, citations and searches when searching) or { ok: false, error }; costMicros is their sum. 502 with
@@ -414,7 +414,7 @@ export async function handleAdminProbe(request, env, ctx, deps = {}) {
   const runs = read.body.runs;
   if (runs !== undefined && !(Number.isInteger(runs) && runs >= 1 && runs <= MAX_RUNS)) return invalid('invalid_runs', { max: MAX_RUNS });
   if (!configured(env, engine.id)) return jsonResponse({ ok: false, error: 'unconfigured' }, 200);
-  if (runs !== undefined) return probeRuns(env, engine, prompt, search, Math.min(runs, Number.isInteger(engine.maxRuns) ? engine.maxRuns : MAX_RUNS), fetchFn, deps.sleep);
+  if (runs !== undefined) return probeRuns(env, engine, prompt, search, Math.min(runs, maxRunsOf(engine)), fetchFn, deps.sleep);
   const started = Date.now();
   let result;
   try {
@@ -443,7 +443,8 @@ export async function handleAdminProbe(request, env, ctx, deps = {}) {
 
 const probeCode = (engine, e) => (e && typeof e.retryable === 'boolean' && /^[a-z]+_[a-z0-9_]+$/.test(e.message) ? e.message : `${engine.id}_error`);
 
-// The probe with `runs` (Phase 12B): `n` answers at once. Stores nothing; logs error codes only.
+// The probe with `runs` (Phase 12B): `n` answers, asked as a daily check asks them (settleRuns): at once, or one after
+// another for a paced engine (Perplexity), whose `n` is at most PACED_MAX_RUNS. Stores nothing; logs error codes only.
 async function probeRuns(env, engine, prompt, search, n, fetchFn, sleep) {
   const started = Date.now();
   const failed = reason => {

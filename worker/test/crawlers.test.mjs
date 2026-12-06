@@ -12,7 +12,7 @@ import worker, { runScheduled } from '../index.js';
 import { createLoginToken, handleAuthVerify } from '../lib/auth.js';
 import { CRON_CLEANUP, CRON_DAILY } from '../lib/pipeline.js';
 import {
-  CRAWLERS, TOKENS, ROBOTS_USER_AGENT, DUPLICATE_MS, parseRobots, rulesFor, isAllowed, accessFor, evaluateRobots,
+  CRAWLERS, TOKENS, ROBOTS_USER_AGENT, DUPLICATE_MS, parseRobots, rulesFor, isAllowed, accessFor, evaluateRobots, INNER_PROBE,
   checkRobots, handleCrawlerMessage, enqueueCrawlers, MAX_LINES, MAX_GROUPS, MAX_RULES,
 } from '../lib/crawlers.js';
 
@@ -136,6 +136,19 @@ Allow: /$
   const only = byToken(evaluateRobots('User-agent: GPTBot\nDisallow: /\n'));
   assert.equal(only.GPTBot, 'blocked/own');
   for (const t of TOKENS.filter(x => x !== 'GPTBot')) assert.equal(only[t], 'allowed/none', t);
+});
+
+test('access: a rule that blocks only some paths, the home page included, is partial, never blocked', () => {
+  const access = text => accessFor(parseRobots(text), 'GPTBot').access;
+  assert.equal(access('User-agent: GPTBot\nDisallow: /$\n'), 'partial', 'the home URL only');
+  assert.equal(access('User-agent: GPTBot\nDisallow: /\nAllow: /x\n'), 'partial', 'the home page blocked, pages below it allowed');
+  assert.equal(access('User-agent: GPTBot\nDisallow: /*?\n'), 'partial', 'addresses with a query only');
+  assert.equal(access('User-agent: GPTBot\nDisallow: /\nAllow: /$\n'), 'partial', 'the home page alone allowed');
+  // The whole site, however it is written, stays blocked.
+  for (const text of ['User-agent: GPTBot\nDisallow: /\n', 'User-agent: GPTBot\nDisallow: /*\n', 'User-agent: GPTBot\nDisallow: *\n']) {
+    assert.equal(access(text), 'blocked', text);
+  }
+  assert.equal(INNER_PROBE, '/x');
 });
 
 test('a Cloudflare managed AI-block section: the named AI tokens blocked; the others under the merged * groups (partly blocked by the site’s /cart)', () => {

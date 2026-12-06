@@ -11,6 +11,11 @@ import {
 
 const ENGINE = 'perplexity';
 export const PERPLEXITY_URL = 'https://api.perplexity.ai/v1/responses';
+// Search mode adds this to the instructions. It asks about form only (how to show the pages it used), never what to
+// answer or which businesses to name. Live (2026-12-03, 10 requests each way on four generic or fictional questions):
+// without it 1 of 10 answers cited any source, with it 9 of 10 (3.1 cited sources an answer against 0.5); about 117
+// words an answer against 121, and the same kind of answer. The links are reduced to their text in the stored answer.
+export const PERPLEXITY_LINK_INSTRUCTION = 'Link the web pages you used as markdown links.';
 
 // A source as { url, title }: a URL string, or an object with url (or link, defensively) and title.
 const asSource = s => (typeof s === 'string' ? { url: s }
@@ -34,25 +39,43 @@ function sources(data) {
   return [...cited, ...found].filter(Boolean);
 }
 
-// The sources the answer actually cites: the text's url annotations, the markdown links written inline in the
-// answer (the stored answer keeps only their text), and those top-level `citations` entries that a [n] marker in
-// the answer points at (1-based). With no marker, no entry of the top-level list counts. Never the search_results,
-// which are everything the search returned.
-function citedOnly(data) {
+// A URL's host, lowercased and without a leading "www.", or '' when it is not an http(s) URL.
+function hostOf(url) {
+  try {
+    const u = new URL(String(url));
+    return u.protocol === 'http:' || u.protocol === 'https:' ? u.hostname.toLowerCase().replace(/^www\./, '') : '';
+  } catch {
+    return '';
+  }
+}
+
+// The sources the answer actually cites: the text's url annotations, those top-level `citations` entries that a [n]
+// marker in the answer points at (1-based), and the markdown links written inline in the answer (the stored answer
+// keeps only their text) whose host is the host of one of the response's own sources (sources(): annotations,
+// citations, search results; "www." and the scheme ignored, so a matching URL always passes). A link whose host the
+// response never returned is not cited: a brand question names the business's domain, and an answer can write that
+// domain as a link without the search having found it (review 2026-12-03). With no marker, no entry of the top-level
+// list counts. Never the search_results themselves, which are everything the search returned.
+// Returns { cited, unmatched }: unmatched are the links left out, which ask() keeps among the returned sources.
+function citedOnly(data, known) {
   const out = [];
+  const unmatched = [];
   const markers = new Set();
   for (const item of Array.isArray(data.output) ? data.output : []) {
     for (const part of Array.isArray(item && item.content) ? item.content : []) {
       for (const a of Array.isArray(part && part.annotations) ? part.annotations : []) out.push(asSource(a));
       if (part && part.type === 'output_text' && typeof part.text === 'string') {
-        for (const m of part.text.matchAll(/\[([^\]\n]*)\]\((https?:\/\/[^)\s]*)\)/g)) out.push({ url: m[2], title: m[1] });
+        for (const m of part.text.matchAll(/\[([^\]\n]*)\]\((https?:\/\/[^)\s]*)\)/g)) {
+          const link = { url: m[2], title: m[1] };
+          (known.has(hostOf(link.url)) ? out : unmatched).push(link);
+        }
         for (const m of part.text.matchAll(/\[(\d{1,3})\](?!\()/g)) markers.add(Number(m[1]));
       }
     }
   }
   const list = Array.isArray(data.citations) ? data.citations : [];
   list.forEach((c, i) => { if (markers.has(i + 1)) out.push(asSource(c)); });
-  return out.filter(Boolean);
+  return { cited: out.filter(Boolean), unmatched };
 }
 
 // The queries the search_results items list; 1 when none are listed (a search request searches at least once).
@@ -74,7 +97,7 @@ export async function ask(env, prompt, fetchFn = fetch, { timeoutMs, search = fa
   if (!key || !model) return null;
   const body = {
     model,
-    instructions: BLIND_SYSTEM,
+    instructions: search ? `${BLIND_SYSTEM} ${PERPLEXITY_LINK_INSTRUCTION}` : BLIND_SYSTEM,
     input: prompt,
     max_output_tokens: MAX_OUTPUT_TOKENS,
   };
@@ -95,5 +118,9 @@ export async function ask(env, prompt, fetchFn = fetch, { timeoutMs, search = fa
   };
   if (!search) return out;
   // searched: Perplexity does not report a search count it can be held to (queryCount assumes 1), so null.
-  return { ...out, citations: cleanCitations(sources(data)), citedSources: cleanCitations(citedOnly(data)), searches: queryCount(data), searched: null };
+  // Every link the answer wrote is stored: a matched one among the cited sources, an unmatched one among the returned.
+  const returned = sources(data);
+  const known = new Set(returned.map(r => hostOf(r.url)).filter(Boolean));
+  const { cited, unmatched } = citedOnly(data, known);
+  return { ...out, citations: cleanCitations([...returned, ...unmatched]), citedSources: cleanCitations(cited), searches: queryCount(data), searched: null };
 }

@@ -2,7 +2,10 @@
 //
 // Figures as of 2026-11-15, Anthropic's as of 2026-11-03:
 //   OpenAI      from the model's page on platform.openai.com
-//   Gemini      from third-party price trackers (not Google's own page): check https://ai.google.dev/pricing
+//   Gemini      gemini-3.5-flash-lite from third-party price trackers (rows stored before 2026-12-03 used it);
+//               gemini-3.6-flash from Google's own page (https://ai.google.dev/gemini-api/docs/pricing, read
+//               2026-12-03): $0.75 input and $3.75 output (thinking included) through 2026-12-31, then $1.50 and
+//               $7.50 from 2027-01-01. The table holds the 2027 price, so this month's spend reads about double.
 //   Anthropic   list price from Anthropic's model pricing table (2026-11-03), for prompts up to 100K tokens:
 //               claude-haiku-5-5 $0.10 input, $0.50 output per million tokens
 //   Perplexity  its responses report each call's real cost, which is used when present (about 400 micro-dollars
@@ -18,6 +21,7 @@ export const PRICES = {
   },
   gemini: {
     'gemini-3.5-flash-lite': { input: 0.30, output: 2.50, request: 0 },
+    'gemini-3.6-flash': { input: 1.50, output: 7.50, request: 0 },
   },
   perplexity: {
     'perplexity/sonar': { input: 1.00, output: 1.00, request: 0.005 },
@@ -40,7 +44,9 @@ export const DEFAULT_PRICE = { input: 5.00, output: 25.00, request: 0.01 };
 // each provider's billing page before go-live:
 //   anthropic   web search tool, $10 per 1,000 searches (usage.server_tool_use.web_search_requests)
 //   openai      web search tool calls, $10 per 1,000 calls (each web_search_call output item)
-//   gemini      grounding with Google Search, $14 per 1,000 search queries (groundingMetadata.webSearchQueries)
+//   gemini      grounding with Google Search, $14 per 1,000 search queries (groundingMetadata.webSearchQueries;
+//               Google's page, 2026-12-03: each query is charged, after 5,000 free a month shared across Gemini 3
+//               models, which the table ignores; at most 1,500 grounded requests a day)
 //   perplexity  0 here: its API reports each call's real cost (usage.cost.total_cost), which wins. Live on
 //               2026-11-19: about $0.005 a search check (tool_calls_cost $0.0025 of a $0.00489 total) and about
 //               $0.0004 a plain one. Its table fallback above ($0.005 a request) covers either.

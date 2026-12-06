@@ -968,15 +968,20 @@ test('0012: applies on 0011-era data; the answer counters equal the search count
 });
 
 test('runsFor (12B): RUNS_PER_CHECK is a whole number 1 to 5; anything else means 1, logged once per setting by name; an engine\'s maxRuns caps it', async (t) => {
-  const { runsFor, runsPerCheck, MAX_RUNS } = await import('../lib/plans.js');
+  const { runsFor, runsPerCheck, MAX_RUNS, PACED_MAX_RUNS } = await import('../lib/plans.js');
   const logged = [];
   t.mock.method(console, 'error', (...args) => logged.push(args));
   assert.equal(MAX_RUNS, 5);
   for (const [value, n] of [['1', 1], ['3', 3], [' 3 ', 3], ['5', 5]]) {
     assert.equal(runsPerCheck({ RUNS_PER_CHECK: value }), n, value);
-    for (const id of ['anthropic', 'openai', 'perplexity', 'gemini']) assert.equal(runsFor({ RUNS_PER_CHECK: value }, id), n, `${value} ${id}`);
+    for (const id of ['anthropic', 'openai', 'gemini']) assert.equal(runsFor({ RUNS_PER_CHECK: value }, id), n, `${value} ${id}`);
+    assert.equal(runsFor({ RUNS_PER_CHECK: value }, 'perplexity'), Math.min(n, PACED_MAX_RUNS), `${value} perplexity`);
   }
-  assert.deepEqual(logged, []);
+  // Perplexity is paced (one answer after another), so it is held to 3, logged once per setting by engine id only.
+  assert.equal(PACED_MAX_RUNS, 3);
+  for (let i = 0; i < 3; i++) assert.equal(runsFor({ RUNS_PER_CHECK: '4' }, 'perplexity'), 3);
+  assert.deepEqual(logged, [['runs_clamped_paced', 'perplexity'], ['runs_clamped_paced', 'perplexity']], 'once for 5, once for 4');
+  logged.length = 0;
   const bad = ['0', '6', '33', '3.0', '1e0', '-1', 'three', '', ' ', '3,3', '+3'];
   for (const value of bad) {
     for (let i = 0; i < 3; i++) assert.equal(runsFor({ RUNS_PER_CHECK: value }, 'anthropic'), 1, value);

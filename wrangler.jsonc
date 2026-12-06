@@ -40,11 +40,12 @@
 		"DAILY_AUDIT_CAP": "50",
 		"PER_EMAIL_LIMIT": "2",
 		"PER_IP_LIMIT": "5",
-		// Stripe (not secrets). Price IDs come from tools/stripe-setup.mjs; empty until it runs,
-		// and /api/checkout answers 503 while any is empty. Production gets live IDs only at go-live.
-		"STRIPE_PRICE_STARTER": "",
-		"STRIPE_PRICE_GROWTH": "",
-		"STRIPE_PRICE_PRO": "",
+		// Stripe (not secrets). /api/checkout answers 503 while any is empty. Production: the live Prices the owner
+		// created in the Stripe dashboard (2026-12-05: $79 / $199 / $449 a month, tax-exclusive, SaaS business-use
+		// tax code); they take effect when this config is deployed to production.
+		"STRIPE_PRICE_STARTER": "price_1Ui1IcCwu6cEH5UNs113F6Rs",
+		"STRIPE_PRICE_GROWTH": "price_1Ui1J8Cwu6cEH5UN89EQKFKK",
+		"STRIPE_PRICE_PRO": "price_1Ui1KcCwu6cEH5UN13IjJC6y",
 		// Customer portal login link (live mode); the static pages link to the same URL.
 		"STRIPE_PORTAL_URL": "https://billing.stripe.com/p/login/8x2aEW9sYaf0cYd6Q3gQE00",
 		// Daily checks: the engines each plan asks, in display order (Claude first). See worker/lib/plans.js.
@@ -55,7 +56,7 @@
 		// models until go-live). An empty value switches that engine off. ANTHROPIC_MODEL above is the free preview's.
 		"ANTHROPIC_RUN_MODEL": "claude-haiku-5-5",
 		"OPENAI_MODEL": "gpt-5.4-nano",
-		"GEMINI_MODEL": "gemini-3.5-flash-lite",
+		"GEMINI_MODEL": "gemini-3.6-flash",
 		// The bare id "sonar" is refused by Perplexity's /v1/responses.
 		"PERPLEXITY_MODEL": "perplexity/sonar",
 		// The small model that picks the real business names out of a category answer (worker/lib/names.js), about
@@ -93,11 +94,14 @@
 		// OWNER: confirm. API spend caps in US dollars: per account per month by plan, and per day across all accounts.
 		// A check over a cap is recorded as skipped (cost_cap). An empty or invalid value counts as 0. About 1.3 times
 		// the estimated spend with live web search on every check (Phase 12A-3, O-Q12: Starter 15 questions on Mondays,
-		// Wednesdays and Fridays, about $23 a month; Growth 20 every day, about $81; Pro 45 every day, about $183;
-		// estimates, see README). A search check costs about $0.012 to $0.015.
-		"COST_CAP_USD_STARTER": "30",
-		"COST_CAP_USD_GROWTH": "105",
-		"COST_CAP_USD_PRO": "240",
+		// Wednesdays and Fridays, about $38 a month; Growth 20 every day, about $124; Pro 45 every day, about $280;
+		// estimates with Google AI Overviews at $0.004 a call, see README). A search answer costs about $0.012
+		// (Claude, ChatGPT), $0.0045 (Perplexity) and $0.039 (Gemini on gemini-3.6-flash since 2026-12-03, category
+		// questions at its 2027 price). Raised 2026-12-03 to about 1.3 times those estimates (49/162/364, from 40/130/300
+		// sized on $0.027 brand answers); recheck after a week of staging digests.
+		"COST_CAP_USD_STARTER": "49",
+		"COST_CAP_USD_GROWTH": "162",
+		"COST_CAP_USD_PRO": "364",
 		"DAILY_SPEND_CAP_USD": "100",
 		// Retention in days: raw answers, daily counts, and everything once an account has been inactive this long.
 		"RAW_RETENTION_DAYS": "90",
@@ -172,7 +176,7 @@
 				// models until go-live). An empty value switches that engine off. ANTHROPIC_MODEL above is the free preview's.
 				"ANTHROPIC_RUN_MODEL": "claude-haiku-5-5",
 				"OPENAI_MODEL": "gpt-5.4-nano",
-				"GEMINI_MODEL": "gemini-3.5-flash-lite",
+				"GEMINI_MODEL": "gemini-3.6-flash",
 				// The bare id "sonar" is refused by Perplexity's /v1/responses.
 				"PERPLEXITY_MODEL": "perplexity/sonar",
 				// The small model that picks the real business names out of a category answer (worker/lib/names.js), about
@@ -198,11 +202,12 @@
 				"DAILY_CHECK_CAP": "60",
 				// OWNER: confirm. API spend caps in US dollars: per account per month by plan, and per day across all accounts.
 				// A check over a cap is recorded as skipped (cost_cap). An empty or invalid value counts as 0. The plan caps
-				// match production (Phase 12A); the daily cap is staging's own.
-				"COST_CAP_USD_STARTER": "30",
-				"COST_CAP_USD_GROWTH": "105",
-				"COST_CAP_USD_PRO": "240",
-				"DAILY_SPEND_CAP_USD": "3",
+				// match production (Phase 12A); the daily cap is staging's own: 8 (3 until 2026-12-03) fits one Starter check
+				// day of 15 questions (about $2.80) and one Growth day of 20 (about $4.10).
+				"COST_CAP_USD_STARTER": "49",
+				"COST_CAP_USD_GROWTH": "162",
+				"COST_CAP_USD_PRO": "364",
+				"DAILY_SPEND_CAP_USD": "8",
 				// Retention in days: raw answers, daily counts, and everything once an account has been inactive this long.
 				"RAW_RETENTION_DAYS": "90",
 				"ROLLUP_RETENTION_DAYS": "730",

@@ -173,12 +173,17 @@ export function isAllowed(rules, path, work = null) {
   return !best || best.allow;
 }
 
-// What the file asks of one token: 'blocked' (the home page, so in practice the site, may not be read), 'partial'
-// (the home page may be read but some disallow rule still blocks the path it names or a page below it) or 'allowed'.
-// { access, from }.
+// A path below the root that no ordinary rule names: with '/', it tells "the whole site" from "the home page only".
+export const INNER_PROBE = '/x';
+
+// What the file asks of one token: 'blocked' (neither the home page nor a page below it, INNER_PROBE, may be read: in
+// practice the site), 'partial' (some disallow rule blocks the path it names or a page below it, or only the home page,
+// as `Disallow: /$` does) or 'allowed'. { access, from }.
 export function accessFor(groups, token, work = null) {
   const { from, rules } = rulesFor(groups, token);
-  if (!isAllowed(rules, '/', work)) return { access: 'blocked', from };
+  const root = isAllowed(rules, '/', work);
+  if (!root && !isAllowed(rules, INNER_PROBE, work)) return { access: 'blocked', from };
+  if (!root) return { access: 'partial', from };
   const probes = r => {
     const p = (r.path.endsWith('$') ? r.path.slice(0, -1) : r.path).split('*').join('') || '/';
     return [p, p.endsWith('/') ? `${p}x` : `${p}/x`];

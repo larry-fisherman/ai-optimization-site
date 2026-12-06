@@ -8,9 +8,16 @@ import {
 const ENGINE = 'gemini';
 export const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta/models/';
 // Gemini has no way to force its Google Search tool, so search mode adds this to the system text. It says to search,
-// never what to answer. Live (2026-12-02) it made the questions about a field search; a question about a name Gemini
-// did not know still came back without a search, which stays skipped (no_search_used).
+// never what to answer. Live (2026-12-02) it made the questions about a field search; on gemini-3.5-flash-lite a
+// question about a name Gemini did not know still came back without a search (0 of 4), and so did 3 of 4 with the
+// instruction also in the question (2026-12-03). GEMINI_MODEL is therefore gemini-3.6-flash (2026-12-03): with this
+// instruction it searched for 8 of 8 made-up names. An answer without a search stays skipped (no_search_used).
 export const GEMINI_SEARCH_INSTRUCTION = 'Always use Google Search before you answer, even when you think you already know the answer or that there is nothing to find.';
+// Search mode: gemini-3.6-flash thinks before it answers and its thinking counts against maxOutputTokens. At 500 a
+// third of the live answers stopped at the limit, one after 5 words and without a search; at 2,000 none did (6 of 6
+// finished, 430 to 1,040 tokens with thinking). A lower thinking level searched less (1 of 4 made-up names), so it is
+// left at the model's default.
+export const GEMINI_SEARCH_MAX_OUTPUT_TOKENS = 2000;
 export const geminiUrl = model => `${GEMINI_BASE}${encodeURIComponent(model)}:generateContent`;
 
 // Returns { answer, usage, model, pricedAs } (model: the id the provider answered with; pricedAs: the id to cost it by), or null when the key or GEMINI_MODEL is empty.
@@ -25,7 +32,7 @@ export async function ask(env, prompt, fetchFn = fetch, { timeoutMs, search = fa
   const body = {
     systemInstruction: { parts: [{ text: search ? `${BLIND_SYSTEM} ${GEMINI_SEARCH_INSTRUCTION}` : BLIND_SYSTEM }] },
     contents: [{ role: 'user', parts: [{ text: prompt }] }],
-    generationConfig: { maxOutputTokens: MAX_OUTPUT_TOKENS },
+    generationConfig: { maxOutputTokens: search ? GEMINI_SEARCH_MAX_OUTPUT_TOKENS : MAX_OUTPUT_TOKENS },
   };
   if (search) body.tools = [{ google_search: {} }];
   const data = await postJson(ENGINE, geminiUrl(model), { 'x-goog-api-key': key }, body, fetchFn, timeoutFor(timeoutMs, search));

@@ -46,6 +46,9 @@
 		"STRIPE_PRICE_STARTER": "price_1Ui1IcCwu6cEH5UNs113F6Rs",
 		"STRIPE_PRICE_GROWTH": "price_1Ui1J8Cwu6cEH5UN89EQKFKK",
 		"STRIPE_PRICE_PRO": "price_1Ui1KcCwu6cEH5UN13IjJC6y",
+		// Checkout requires ticking the terms of service (consent_collection). Needs the terms URL in that Stripe
+		// account's Public details, or Stripe rejects the session. Live account set 2026-12-07; checked in test mode.
+		"STRIPE_TOS_CONSENT": "true",
 		// Customer portal login link (live mode); the static pages link to the same URL.
 		"STRIPE_PORTAL_URL": "https://billing.stripe.com/p/login/8x2aEW9sYaf0cYd6Q3gQE00",
 		// Daily checks: the engines each plan asks, in display order (Claude first). See worker/lib/plans.js.
@@ -167,6 +170,8 @@
 				"STRIPE_PRICE_STARTER": "price_1Ui3Q0Ces4mcSZ9DKszZMm3o",
 				"STRIPE_PRICE_GROWTH": "price_1Ui3Q1Ces4mcSZ9DpeFzhOeM",
 				"STRIPE_PRICE_PRO": "price_1Ui3Q2Ces4mcSZ9DuNxBOzaB",
+				// As production: the staging test account (acct_1Ua4ZZ…) has its terms URL set; accepted in test mode 2026-12-07.
+				"STRIPE_TOS_CONSENT": "true",
 				// Test-mode customer portal login link (the static pages carry the live one).
 				"STRIPE_PORTAL_URL": "https://billing.stripe.com/p/login/test_8x2fZg4528jzbNi8stabK00",
 				// Daily checks: the engines each plan asks, in display order (Claude first). Same as production.

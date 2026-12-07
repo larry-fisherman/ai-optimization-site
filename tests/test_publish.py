@@ -186,6 +186,9 @@ class Guardrails(unittest.TestCase):
         self.assertEqual(staging['triggers']['crons'], cfg['triggers']['crons'])
         self.assertEqual(cfg['vars']['TRACKING_ENABLED'], 'true')
         self.assertEqual(staging['vars']['TRACKING_ENABLED'], 'true')
+        # Stripe Checkout requires ticking the terms in both environments (needs each Stripe account's terms URL).
+        self.assertEqual(cfg['vars']['STRIPE_TOS_CONSENT'], 'true')
+        self.assertEqual(staging['vars']['STRIPE_TOS_CONSENT'], 'true')
         for env_vars in (cfg['vars'], staging['vars']):
             for k in ('DAILY_CHECK_CAP', 'COST_CAP_USD_STARTER', 'COST_CAP_USD_GROWTH', 'COST_CAP_USD_PRO', 'DAILY_SPEND_CAP_USD',
                       'RAW_RETENTION_DAYS', 'ROLLUP_RETENTION_DAYS', 'CANCELLED_RETENTION_DAYS', 'SUBSCRIPTION_RETENTION_DAYS'):

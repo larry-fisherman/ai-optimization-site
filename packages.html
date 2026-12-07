@@ -51,7 +51,7 @@
     },
     {
       "@type": "WebPage",
-      "dateModified": "2026-12-03",
+      "dateModified": "2026-12-06",
       "@id": "https://legibletechnologies.com/packages#webpage",
       "url": "https://legibletechnologies.com/packages",
       "name": "Pricing — Legible",
@@ -191,6 +191,14 @@
     },
     {
       "@type": "Question",
+      "name": "What happens if a check fails or is skipped?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "A check that fails for a temporary reason, such as an assistant being busy or unavailable, is tried again a few minutes later, up to three attempts in all. If it still fails, or if it is skipped because a spending limit or a monthly usage limit was reached or the assistant answered without searching, your dashboard shows it as “Check failed” or “Not checked”, and it is not counted in your rates. Missed checks are not credited automatically. If checks fail to run on more than 3 of your account’s check days in a billing month because of a problem on our side, you can ask for a prorated refund for that month under our terms and refunds."
+      }
+    },
+    {
+      "@type": "Question",
       "name": "How do cancellation and refunds work?",
       "acceptedAnswer": {
         "@type": "Answer",
@@ -314,6 +322,18 @@
             <p class="tier__note">Enterprise terms, limits and price are agreed with you before you start.</p>
           </li>
         </ol>
+        <!-- BEGIN shared:billing -->
+        <div class="billing">
+          <h2 class="billing__title" id="how-billing-works">How billing works</h2>
+          <ul class="billing__list">
+            <li>You are billed monthly at your plan’s price, plus applicable tax.</li>
+            <li>Your plan renews automatically every month until you cancel.</li>
+            <li>You can cancel at any time online, in the Stripe customer portal: <a href="https://billing.stripe.com/p/login/8x2aEW9sYaf0cYd6Q3gQE00" rel="noopener">Manage or cancel your subscription</a>.</li>
+            <li>Cancelling stops the next renewal, and your plan stays active until the end of the month you have already paid for.</li>
+            <li>Refunds are prorated and given on request, as our <a href="/terms#refunds">terms and refunds</a> explain.</li>
+          </ul>
+        </div>
+        <!-- END shared:billing -->
         <p class="pricing__aside">A plan’s question limit is a total shared across all its brands, not a limit per brand: Growth, for example, checks up to 20 questions (also called prompts) in total across its 3 brands. After you subscribe, you set up your brands, your questions and up to 10 competitors per brand in your dashboard, starting from suggested questions, and you can change your questions and competitors at any time; Legible can help at any step. Every check asks with live web search, and an answer that an assistant reports it gave without searching is not counted. ChatGPT results come from OpenAI’s API, which can answer differently from the ChatGPT app; the <a href="/methodology#plans">methodology page</a> explains why.</p>
         <p class="pricing__status" role="status" aria-live="polite" data-checkout-status></p>
         <p class="pricing__fallback">Checkout needs JavaScript. Without it, the Subscribe buttons take you to the <a href="/contact">contact page</a> and we set up your plan with you.</p>
@@ -359,6 +379,10 @@
           <details class="faq__item">
             <summary>Do I need a new website?</summary>
             <p>No. We work with the site you have, and rebuild key pages rather than the whole site.</p>
+          </details>
+          <details class="faq__item">
+            <summary>What happens if a check fails or is skipped?</summary>
+            <p>A check that fails for a temporary reason, such as an assistant being busy or unavailable, is tried again a few minutes later, up to three attempts in all. If it still fails, or if it is skipped because a spending limit or a monthly usage limit was reached or the assistant answered without searching, your dashboard shows it as “Check failed” or “Not checked”, and it is not counted in your rates. Missed checks are not credited automatically. If checks fail to run on more than 3 of your account’s check days in a billing month because of a problem on our side, you can ask for a prorated refund for that month under our <a href="/terms#missed-checks">terms and refunds</a>.</p>
           </details>
           <details class="faq__item">
             <summary>How do cancellation and refunds work?</summary>

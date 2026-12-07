@@ -704,10 +704,19 @@ export function exampleText(e) {
 
 export const CRAWLERS_LOADING = 'Loading the crawler check…';
 export const CRAWLERS_FAILED = 'Sorry, the crawler check didn’t load. Refresh the page to try again.';
-export const CRAWLER_ACCESS = Object.freeze({ allowed: 'Allowed', partial: 'Some pages blocked', blocked: 'Blocked' });
+// Lawyer's review (2026-12-06, wording items 29-12 to 29-16): robots.txt is a request, not access control, so no cell says
+// "Blocked"; and a crawler reads "Allowed" only when a file was found and read. Five statuses per crawler and file: "Not
+// checked yet", "Could not read the file", "No robots.txt found", "Allowed", "Asked to stay away" (and "Asked to stay
+// away from some pages" for a partial rule). The stored access values ('allowed', 'partial', 'blocked') are unchanged.
+export const CRAWLER_ACCESS = Object.freeze({ allowed: 'Allowed', partial: 'Asked to stay away from some pages', blocked: 'Asked to stay away' });
 // For a fetcher whose maker says robots.txt may not apply to it (`advisory`: ChatGPT-User, Perplexity-User): what the file
-// asks, never that it blocks.
-export const CRAWLER_ACCESS_ADVISORY = Object.freeze({ allowed: 'Not asked to stay away', partial: 'Asked to skip some pages', blocked: 'Asked to stay away' });
+// asks, never that it lets the fetcher in.
+export const CRAWLER_ACCESS_ADVISORY = Object.freeze({ allowed: 'Not asked to stay away', partial: 'Asked to stay away from some pages', blocked: 'Asked to stay away' });
+// The cell for every crawler when there is no rule to read: not checked yet (no result for this crawler), the file could
+// not be read, or the site has no robots.txt.
+export const CRAWLER_NOT_CHECKED = 'Not checked yet';
+export const CRAWLER_UNREADABLE = 'Could not read the file';
+export const CRAWLER_NO_FILE = 'No robots.txt found';
 export const CRAWLER_FROM = Object.freeze({
   own: 'A rule for this crawler',
   any: 'Your rule for all crawlers',
@@ -733,16 +742,20 @@ export function crawlersStatusLine(d) {
     if (why) return `On ${when}, ${file} could not be read: ${why}. So we can’t say what it allows. We’ll try again next week.`;
   }
   if (d.latest.status === 'error') return `On ${when} we couldn’t read ${file}, so we can’t say what it allows. We’ll try again next week.`;
-  if (d.latest.status === 'no_robots') return `Checked ${when}: we found no robots.txt at ${file}, so nothing there asks a crawler to stay away. By the robots.txt standard, every crawler below may read your site.`;
+  if (d.latest.status === 'no_robots') return `Checked ${when}: we found no robots.txt at ${file}, so no crawler is asked to stay away. That doesn’t mean crawlers can reach your site: firewalls, logins and other security controls can still block them.`;
   return `Checked ${when}: what ${file} asks of each AI crawler.`;
 }
 
 // A table row's result cell: { text, detail, tone }, tone the results table's cell style ('positive' for allowed,
-// 'negative' for blocked or partly blocked: a word and an icon, never colour alone; blocking is the site's choice, not a
-// fault). No result (an error, or a token added since) reads "Not checked".
-export function crawlerAccessCell(bot) {
+// 'negative' for asked to stay away from all or some pages: a word and an icon, never colour alone; the request is the
+// site's choice, not a fault). `status` is the file's ('ok', 'no_robots', 'error'): with no file or an unreadable one,
+// every crawler reads so (neutral), never "Allowed". A crawler with no stored result (a token added since) reads "Not
+// checked yet".
+export function crawlerAccessCell(bot, status = 'ok') {
+  if (status === 'error') return { text: CRAWLER_UNREADABLE, detail: '', tone: 'none' };
+  if (status === 'no_robots') return { text: CRAWLER_NO_FILE, detail: '', tone: 'none' };
   const access = bot && CRAWLER_ACCESS[bot.access] ? bot.access : null;
-  if (!access) return { text: 'Not checked', detail: '', tone: 'none' };
+  if (!access) return { text: CRAWLER_NOT_CHECKED, detail: '', tone: 'none' };
   return { text: (bot.advisory ? CRAWLER_ACCESS_ADVISORY : CRAWLER_ACCESS)[access], detail: CRAWLER_FROM[bot.from] || '', tone: access === 'allowed' ? 'positive' : 'negative' };
 }
 
@@ -756,9 +769,9 @@ export function crawlersSummary(d) {
   const optedOut = settings.filter(b => b.access === 'blocked').length;
   const n = crawlers.length;
   let text;
-  if (blocked && partial) text = `Your robots.txt asks ${blocked} of the ${n} crawlers to stay away and ${partial} more to skip some pages.`;
+  if (blocked && partial) text = `Your robots.txt asks ${blocked} of the ${n} crawlers to stay away and ${partial} more to stay away from some pages.`;
   else if (blocked) text = `Your robots.txt asks ${blocked} of the ${n} crawlers to stay away.`;
-  else if (partial) text = `Your robots.txt asks ${partial} of the ${n} crawlers to skip some pages.`;
+  else if (partial) text = `Your robots.txt asks ${partial} of the ${n} crawlers to stay away from some pages.`;
   else text = `Your robots.txt asks none of the ${n} crawlers to stay away.`;
   if (settings.length === 2 && !optedOut) text += ' It opts out of neither AI-use setting.';
   else if (settings.length) text += ` It opts out of ${optedOut} of the ${settings.length} AI-use settings.`;
@@ -1623,7 +1636,7 @@ export function initDashboard(root) {
       th.appendChild(make('span', 'dash__cell-days', ` ${bot.company}`));
       tr.appendChild(th);
       tr.appendChild(make('td', 'dash__crawler-purpose', bot.purpose));
-      const c = crawlerAccessCell(bot);
+      const c = crawlerAccessCell(bot, data.latest.status);
       const td = make('td', `dash__crawler-access dash__cell--${c.tone}`);
       td.appendChild(make('span', 'dash__cell-result', c.text));
       if (c.detail) td.appendChild(make('span', 'dash__cell-days', ` ${c.detail}`));

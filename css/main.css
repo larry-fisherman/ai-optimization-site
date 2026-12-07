@@ -846,6 +846,12 @@ main:focus-visible, .lens:focus-visible { outline-offset: 6px; }
 html:not(.js) .pricing__fallback { display: block; }
 .pricing__aside { margin-top: var(--space-xl); max-width: var(--measure); color: var(--fg-soft); }
 .pricing__aside a, .pricing__status a, .pricing__fallback a, .tier__note a { color: var(--fg); text-underline-offset: .2em; }
+/* "How billing works" (worker/lib/billing.js): the same block on the pricing page, the thank-you page and the terms. */
+.billing { margin-top: var(--space-xl); max-width: var(--measure); padding: var(--space-m); border: 1px solid var(--line-strong); border-radius: var(--radius-s); }
+.billing__title { font-size: var(--fs-h3); margin: 0 0 var(--space-s); }
+.billing__list { padding-left: 1.25rem; list-style: disc; color: var(--fg-soft); }
+.billing__list li + li { margin-top: var(--space-2xs); }
+.billing a { color: var(--fg); text-underline-offset: .2em; }
 .addons__list { border-top: 1px solid var(--line); width: 100%; }
 .addons__list > div { display: grid; gap: .2rem; padding-block: .9rem; border-bottom: 1px solid var(--line); }
 .addons__list dt { font-size: 1.125rem; }

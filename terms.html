@@ -123,6 +123,18 @@
           <p>Legible Technologies is a business based in Minnesota, United States. It is not yet registered as a company; when it is, we will update these terms. Our postal address is 7920 Minnetonka Blvd, St. Louis Park, MN 55426, United States.</p>
           <p>Questions about these terms, billing, cancellation or refunds: <a href="mailto:contact@legibletechnologies.com">contact@legibletechnologies.com</a></p>
           <p>Last updated: 6 December 2026</p>
+        <!-- BEGIN shared:billing -->
+        <div class="billing">
+          <h2 class="billing__title" id="how-billing-works">How billing works</h2>
+          <ul class="billing__list">
+            <li>You are billed monthly at your plan’s price, plus applicable tax.</li>
+            <li>Your plan renews automatically every month until you cancel.</li>
+            <li>You can cancel at any time online, in the Stripe customer portal: <a href="https://billing.stripe.com/p/login/8x2aEW9sYaf0cYd6Q3gQE00" rel="noopener">Manage or cancel your subscription</a>.</li>
+            <li>Cancelling stops the next renewal, and your plan stays active until the end of the month you have already paid for.</li>
+            <li>Refunds are prorated and given on request, as our <a href="/terms#refunds">terms and refunds</a> explain.</li>
+          </ul>
+        </div>
+        <!-- END shared:billing -->
 
           <h2 class="page__h2">Business customers in the United States</h2>
           <p>Our plans are offered to businesses in the United States. By subscribing, you confirm that you are buying for a business, trade or profession based in the United States, not as a consumer, and that you are allowed to accept these terms for that business. If that is not the case, please don’t subscribe; <a href="/contact">contact us</a> instead.</p>
@@ -148,6 +160,8 @@
 
           <h2 class="page__h2">The checks</h2>
           <p>On each check day, each of your questions is sent three times to each AI assistant your plan includes, through that assistant’s API, with live web search; an answer that an assistant reports it gave without searching is not counted. Growth and Pro are checked every day (by UTC date); Starter is checked on Mondays, Wednesdays and Fridays (UTC). An assistant may be unavailable on a given day, and a spending limit may pause checks, so some checks may not run on some days. We do not promise that every check runs on every check day.</p>
+          <p id="missed-checks">If a check fails for a temporary reason, such as an assistant being busy or unavailable, we try it again a few minutes later, up to three attempts in all. If it still fails, or if it is skipped because a spending limit or a monthly usage limit was reached or the assistant answered without searching, your dashboard shows it as “Check failed” or “Not checked”, and it is not counted in your rates.</p>
+          <p>Missed checks are not credited automatically. If checks fail to run on more than 3 of your account’s check days in a billing month because of a problem on Legible’s side, you can ask for a prorated refund for that month, as set out under <a href="#refunds">Refunds</a>.</p>
           <p>A plan’s question limit is a total shared across all the brands on that plan, not a limit per brand: Starter checks up to 15 questions for 1 brand, Growth up to 20 across up to 3 brands, and Pro up to 45 across up to 10 brands.</p>
 
           <h2 class="page__h2">Results, and what we don’t promise</h2>

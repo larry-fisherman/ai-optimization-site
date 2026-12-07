@@ -863,7 +863,7 @@ test('crawlers (12G): the status lines, the cells and the summary; the Google-Ex
   assert.equal(crawlersStatusLine({ robotsUrl, latest: null }), `Not checked yet. We read ${robotsUrl} once a week, on Sundays, and the result shows here.`);
   assert.equal(crawlersStatusLine({ robotsUrl, latest: { checkedAt: at, status: 'ok', bots: [] } }), `Checked 6 Dec 2026: what ${robotsUrl} asks of each AI crawler.`);
   assert.equal(crawlersStatusLine({ robotsUrl, latest: { checkedAt: at, status: 'no_robots', bots: [] } }),
-    `Checked 6 Dec 2026: we found no robots.txt at ${robotsUrl}, so nothing there asks a crawler to stay away. By the robots.txt standard, every crawler below may read your site.`);
+    `Checked 6 Dec 2026: we found no robots.txt at ${robotsUrl}, so no crawler is asked to stay away. That doesn’t mean crawlers can reach your site: firewalls, logins and other security controls can still block them.`);
   assert.equal(crawlersSummary({ robotsUrl, latest: { checkedAt: at, status: 'no_robots', bots: [bot('GPTBot', 'allowed', 'none')] } }), '', 'no file, so no line about what it does');
   assert.equal(crawlersStatusLine({ robotsUrl, latest: { checkedAt: at, status: 'error', bots: [] } }),
     `On 6 Dec 2026 we couldn’t read ${robotsUrl}, so we can’t say what it allows. We’ll try again next week.`);
@@ -873,15 +873,27 @@ test('crawlers (12G): the status lines, the cells and the summary; the Google-Ex
   assert.match(failed('http_401'), /could not be read: the site refused our request \(error 401\)/);
   assert.match(failed('html'), /could not be read: the site answered with a web page instead of the file\./);
   assert.match(failed('too_complex'), /could not be read: the file is too long or complex for our check\./);
-  // The two fetchers whose makers say robots.txt may not apply: what the file asks, never "Blocked".
+  // The two fetchers whose makers say robots.txt may not apply: what the file asks, never "Allowed".
   assert.deepEqual(['blocked', 'partial', 'allowed'].map(a => crawlerAccessCell({ ...bot('ChatGPT-User', a, 'own'), advisory: true }).text),
-    ['Asked to stay away', 'Asked to skip some pages', 'Not asked to stay away']);
+    ['Asked to stay away', 'Asked to stay away from some pages', 'Not asked to stay away']);
   assert.ok(html.includes('An “Allowed” Googlebot does not mean your site appears in Google’s AI Overviews or AI Mode.'));
 
-  assert.deepEqual(crawlerAccessCell(bot('GPTBot', 'blocked', 'own')), { text: 'Blocked', detail: 'A rule for this crawler', tone: 'negative' });
-  assert.deepEqual(crawlerAccessCell(bot('Bingbot', 'partial', 'any')), { text: 'Some pages blocked', detail: 'Your rule for all crawlers', tone: 'negative' });
+  // Lawyer's review (2026-12-06): robots.txt is a request, so no cell says "Blocked" (wording items 29-12 to 29-16).
+  assert.deepEqual(crawlerAccessCell(bot('GPTBot', 'blocked', 'own')), { text: 'Asked to stay away', detail: 'A rule for this crawler', tone: 'negative' });
+  assert.deepEqual(crawlerAccessCell(bot('Bingbot', 'partial', 'any')), { text: 'Asked to stay away from some pages', detail: 'Your rule for all crawlers', tone: 'negative' });
   assert.deepEqual(crawlerAccessCell(bot('CCBot', 'allowed', 'none')), { text: 'Allowed', detail: 'No rule applies', tone: 'positive' });
-  assert.deepEqual(crawlerAccessCell(bot('CCBot', null, null)), { text: 'Not checked', detail: '', tone: 'none' });
+  assert.deepEqual(crawlerAccessCell(bot('CCBot', null, null)), { text: 'Not checked yet', detail: '', tone: 'none' });
+  // Five separate statuses: with no file, or a file that could not be read, no crawler reads "Allowed", whatever is stored.
+  assert.deepEqual(crawlerAccessCell(bot('CCBot', 'allowed', 'none'), 'no_robots'), { text: 'No robots.txt found', detail: '', tone: 'none' });
+  assert.deepEqual(crawlerAccessCell({ ...bot('ChatGPT-User', 'allowed', 'none'), advisory: true }, 'no_robots'), { text: 'No robots.txt found', detail: '', tone: 'none' });
+  assert.deepEqual(crawlerAccessCell(bot('GPTBot', null, null), 'error'), { text: 'Could not read the file', detail: '', tone: 'none' });
+  assert.deepEqual(crawlerAccessCell(bot('GPTBot', 'allowed', 'own'), 'error'), { text: 'Could not read the file', detail: '', tone: 'none' });
+  assert.deepEqual(crawlerAccessCell(bot('GPTBot', 'allowed', 'own'), 'ok'), { text: 'Allowed', detail: 'A rule for this crawler', tone: 'positive' });
+  const shown = ['ok', 'no_robots', 'error'].flatMap(status => ['allowed', 'partial', 'blocked', null]
+    .flatMap(a => [false, true].map(advisory => crawlerAccessCell({ ...bot('X', a, 'own'), advisory }, status).text)));
+  assert.ok(!shown.some(t => /blocked/i.test(t)), 'no "Blocked" anywhere');
+  assert.deepEqual([...new Set(shown)].sort(), ['Allowed', 'Asked to stay away', 'Asked to stay away from some pages', 'Could not read the file',
+    'No robots.txt found', 'Not asked to stay away', 'Not checked yet']);
   assert.deepEqual(Object.keys(CRAWLER_ACCESS), ['allowed', 'partial', 'blocked']);
   assert.deepEqual(Object.keys(CRAWLER_FROM), ['own', 'any', 'none']);
 
@@ -889,8 +901,8 @@ test('crawlers (12G): the status lines, the cells and the summary; the Google-Ex
   const d = bots => ({ robotsUrl, latest: { checkedAt: at, status: 'ok', bots } });
   assert.equal(crawlersSummary(d(all)), 'Your robots.txt asks none of the 11 crawlers to stay away. It opts out of neither AI-use setting.');
   const some = all.map(b => (b.token === 'GPTBot' || b.token === 'Google-Extended' ? { ...b, access: 'blocked' } : b.token === 'Bingbot' ? { ...b, access: 'partial' } : b));
-  assert.equal(crawlersSummary(d(some)), 'Your robots.txt asks 1 of the 11 crawlers to stay away and 1 more to skip some pages. It opts out of 1 of the 2 AI-use settings.');
-  assert.equal(crawlersSummary(d(all.map(b => (b.token === 'Bingbot' ? { ...b, access: 'partial' } : b)))), 'Your robots.txt asks 1 of the 11 crawlers to skip some pages. It opts out of neither AI-use setting.');
+  assert.equal(crawlersSummary(d(some)), 'Your robots.txt asks 1 of the 11 crawlers to stay away and 1 more to stay away from some pages. It opts out of 1 of the 2 AI-use settings.');
+  assert.equal(crawlersSummary(d(all.map(b => (b.token === 'Bingbot' ? { ...b, access: 'partial' } : b)))), 'Your robots.txt asks 1 of the 11 crawlers to stay away from some pages. It opts out of neither AI-use setting.');
   assert.equal(crawlersSummary({ robotsUrl, latest: null }), '');
   assert.equal(crawlersSummary({ robotsUrl, latest: { checkedAt: at, status: 'error', bots: all.map(b => ({ ...b, access: null })) } }), '');
   // No line claims a visit.

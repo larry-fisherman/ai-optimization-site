@@ -183,7 +183,8 @@ class JsonLd(unittest.TestCase):
         src = read('packages.html')
         docs = [json.loads(b) for b in ld_blocks(src)]
         faq = next(d for d in docs if d.get('@type') == 'FAQPage')
-        self.assertEqual(len(faq['mainEntity']), 5)
+        # 6 since the lawyer's review (2026-12-06): "What happens if a check fails or is skipped?" (wording item 29-10).
+        self.assertEqual(len(faq['mainEntity']), 6)
         section = re.search(r'<section[^>]*id="faq".*?</section>', src, re.S).group(0)
         visible = [html.unescape(s) for s in re.findall(r'<summary>(.*?)</summary>', section, re.S)]
         self.assertEqual(len(visible), len(faq['mainEntity']))

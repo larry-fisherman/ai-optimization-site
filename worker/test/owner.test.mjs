@@ -336,7 +336,7 @@ const OWNER_ROUTES = Object.keys(routes).filter(p => routes[p].owner);
 
 test('every owner endpoint: owner session required (401), Origin on every write (403), no-store, no CORS', async () => {
   assert.deepEqual(OWNER_ROUTES.sort(), [
-    '/api/owner/account', '/api/owner/account/engines', '/api/owner/account/setup', '/api/owner/accounts', '/api/owner/brand/domain', '/api/owner/brand/name', '/api/owner/help', '/api/owner/help/resolve',
+    '/api/owner/account', '/api/owner/account/checks', '/api/owner/account/engines', '/api/owner/account/setup', '/api/owner/accounts', '/api/owner/brand/domain', '/api/owner/brand/name', '/api/owner/help', '/api/owner/help/resolve',
     '/api/owner/me', '/api/owner/notes', '/api/owner/report', '/api/owner/report/send', '/api/owner/reports', '/api/owner/today', '/api/owner/view-as',
   ]);
   for (const path of OWNER_ROUTES) assert.ok(!routes[path].auth && !routes[path].skipOrigin, path);
@@ -392,7 +392,7 @@ test('accounts: every account with plan, status, setup, brands, prompts used and
     id: 1, email: 'customer@brand.test', customerId: null, tier: 'starter', status: 'active', setup: true, setupAt: new Date(NOW).toISOString(),
     setupBy: 'token', brands: 1, promptsUsed: 2, promptsAllowed: 15, lastCheckAt: `${today}T06:00:00.000Z`,
     spendUsd: 0.25, projectedUsd: projectedUsd(250004, NOW), planPriceUsd: 79,
-    latestReport: { month: LAST_MONTH, status: 'draft' }, helpOpen: 0,
+    latestReport: { month: LAST_MONTH, status: 'draft' }, helpOpen: 0, paused: false,
   });
   // Projected to the whole month: the spend so far over the UTC days elapsed, times the days in the month; none
   // on the 1st and 2nd.
@@ -403,7 +403,7 @@ test('accounts: every account with plan, status, setup, brands, prompts used and
   assert.deepEqual(second, {
     id: 2, email: 'second@brand.test', customerId: null, tier: 'pro', status: 'canceled', setup: false, setupAt: null,
     setupBy: 'token', brands: 0, promptsUsed: 0, promptsAllowed: 45, lastCheckAt: null, spendUsd: 0, projectedUsd: projectedUsd(0, NOW), planPriceUsd: 449,
-    latestReport: null, helpOpen: 0,
+    latestReport: null, helpOpen: 0, paused: false,
   });
 });
 
@@ -1131,4 +1131,92 @@ test('account engines (12D): the owner sets extraEngines in limits_json only; th
   assert.equal(viaToken.status, 200);
   assert.deepEqual(viaToken.body.account.engines, ['anthropic', 'openai', 'gemini', 'aioverview']);
   assert.equal((await adminSetup(env, { accountId: 2, brands: [{ ...SEED.brands[0], domain: 'plain.example' }], limits: { extraEngines: ['nope'] } })).body.error, 'invalid_limits');
+});
+
+// --- Plan and checks (owner decision, 2026-12-07) ---
+
+test('account checks: pause sets limits_json.paused only, resume removes it; the list, the account page and the dashboard show it; 400, 404; 2 D1 calls; logged', async () => {
+  const env = makeEnv();
+  await adminSetup(env, { ...SEED, limits: { prompts: 30, extraEngines: ['aioverview'] } }); // account 1
+  await adminSetup(env, { ...SEED, email: 'plain@brand.test', brands: [{ ...SEED.brands[0], domain: 'plain.example' }] }); // account 2, no limits_json
+  await run(env, "UPDATE accounts SET customer_id = 'cus_billed' WHERE id = 2"); // pausing works on a Stripe-billed account too
+  const owner = await signInOwner(env);
+  const set = (body, e = env) => call(e, '/api/owner/account/checks', { method: 'POST', body, cookie: owner });
+  const setupAt = (await rows(env, 'SELECT setup_at FROM accounts WHERE id = 1'))[0].setup_at;
+  const lines = [];
+  const realLog = console.log;
+  console.log = (...args) => { lines.push(args.join(' ')); };
+  try {
+    const counted = { ...env, DB: countD1(env.DB) };
+    const res = await set({ accountId: 1, paused: true }, counted);
+    assert.equal(counted.DB.counter.calls, 2, 'the session and one UPDATE');
+    assert.deepEqual([res.status, await res.json()], [200, { ok: true, accountId: 1, paused: true }]);
+    const [row] = await rows(env, 'SELECT limits_json, setup_at, tier, status FROM accounts WHERE id = 1');
+    assert.deepEqual(JSON.parse(row.limits_json), { prompts: 30, extraEngines: ['aioverview'], paused: true }, 'the other keys stay');
+    assert.deepEqual([row.setup_at, row.tier, row.status], [setupAt, 'starter', 'active'], 'setup, plan and status untouched');
+    // Pausing again is the same state.
+    assert.equal((await set({ accountId: 1, paused: true })).status, 200);
+    assert.deepEqual(JSON.parse((await rows(env, 'SELECT limits_json FROM accounts WHERE id = 1'))[0].limits_json), { prompts: 30, extraEngines: ['aioverview'], paused: true });
+
+    // The accounts list flags it, the account page says so, and the limits still read (paused is a valid key).
+    const list = (await (await call(env, '/api/owner/accounts', { cookie: owner })).json()).accounts;
+    assert.deepEqual(list.map(a => [a.id, a.paused, a.promptsAllowed]), [[2, false, 15], [1, true, 30]]);
+    const page = await (await call(env, '/api/owner/account?id=1', { cookie: owner })).json();
+    assert.equal(page.account.paused, true);
+    assert.deepEqual(page.account.limitsOverride, { prompts: 30, extraEngines: ['aioverview'], paused: true });
+    assert.deepEqual(page.account.engines, ['anthropic', 'openai', 'gemini', 'aioverview']);
+
+    // The customer still signs in and reads; the overview says checks are paused (the banner), at no extra D1 call.
+    const customer = await signInCustomer(env, 1);
+    const countedC = { ...env, DB: countD1(env.DB) };
+    const over = await call(countedC, '/api/dashboard/overview', { cookie: customer });
+    assert.equal(over.status, 200);
+    const body = await over.json();
+    assert.deepEqual([body.checksPaused, body.readOnly], [true, false]);
+    assert.equal(countedC.DB.counter.calls, 3);
+
+    // A Stripe-billed account can be paused (Stripe keeps billing; the page says so); from a NULL limits_json.
+    assert.equal((await set({ accountId: 2, paused: true })).status, 200);
+    assert.deepEqual(JSON.parse((await rows(env, 'SELECT limits_json FROM accounts WHERE id = 2'))[0].limits_json), { paused: true });
+
+    // Resume removes the key; with nothing else left limits_json is NULL again.
+    assert.deepEqual(await (await set({ accountId: 1, paused: false })).json(), { ok: true, accountId: 1, paused: false });
+    assert.deepEqual(JSON.parse((await rows(env, 'SELECT limits_json FROM accounts WHERE id = 1'))[0].limits_json), { prompts: 30, extraEngines: ['aioverview'] });
+    assert.equal((await set({ accountId: 2, paused: false })).status, 200);
+    assert.equal((await rows(env, 'SELECT limits_json FROM accounts WHERE id = 2'))[0].limits_json, null);
+    assert.equal((await (await call(env, '/api/dashboard/overview', { cookie: customer })).json()).checksPaused, false);
+
+    // A limits_json that is not a JSON object is started over.
+    await run(env, "UPDATE accounts SET limits_json = 'not json' WHERE id = 2");
+    assert.equal((await set({ accountId: 2, paused: true })).status, 200);
+    assert.deepEqual(JSON.parse((await rows(env, 'SELECT limits_json FROM accounts WHERE id = 2'))[0].limits_json), { paused: true });
+
+    for (const [body, status, error] of [
+      [{ accountId: 1, paused: 'yes' }, 400, 'invalid_paused'],
+      [{ accountId: 1, paused: 1 }, 400, 'invalid_paused'],
+      [{ accountId: 1 }, 400, 'invalid_paused'],
+      [{ accountId: 0, paused: true }, 400, 'invalid_account_id'],
+      [{ accountId: '1', paused: true }, 400, 'invalid_account_id'],
+      [{ accountId: 1, paused: true, tier: 'pro' }, 400, 'invalid_field'],
+      [{ accountId: 99, paused: true }, 404, 'account_not_found'],
+    ]) {
+      const r = await set(body);
+      assert.deepEqual([r.status, (await r.json()).error], [status, error], JSON.stringify(body));
+    }
+    // A customer session is not the owner.
+    assert.equal((await call(env, '/api/owner/account/checks', { method: 'POST', body: { accountId: 1, paused: true }, cookie: customer })).status, 401);
+  } finally {
+    console.log = realLog;
+  }
+  const actions = lines.filter(l => l.startsWith('owner_action account_checks'));
+  assert.deepEqual(actions.slice(0, 3), ['owner_action account_checks account=1 owner=1 status=200', 'owner_action account_checks account=1 owner=1 status=200', 'owner_action account_checks account=2 owner=1 status=200']);
+  assert.ok(actions.includes('owner_action account_checks account=99 owner=1 status=404'));
+  assert.ok(actions.includes('owner_action account_checks account=- owner=1 status=400'));
+  assert.ok(lines.every(l => !l.includes('@')), 'no address in any log line');
+
+  // The token API's limits accept paused: true only.
+  assert.equal((await adminSetup(env, { accountId: 1, brands: SEED.brands, limits: { paused: true } })).status, 200);
+  for (const paused of [false, 'true', 1, null]) {
+    assert.equal((await adminSetup(env, { accountId: 1, brands: SEED.brands, limits: { paused } })).body.error, 'invalid_limits', String(paused));
+  }
 });

@@ -10,6 +10,7 @@ import {
   sortAccounts, nextSort, filterAccounts, SORT_KEYS,
   setupModel, setupBody, setupProblems, promptCount, domainOf, splitAliases, emptyBrand, saveErrorText,
   checkTable, checkCountText, answerCountText, earlierPlainText, notesBody, linesOf, recentMonths, sendStep, canSend, digestRows, digestDays,
+  billedByStripe, planSourceText, pausedFlag, checksStateText, checksButtonText, checksConfirmText, checksDoneText, STRIPE_PAUSE_NOTE,
 } from '../../js/app/owner-data.js';
 
 const ACCOUNTS = [
@@ -242,4 +243,19 @@ test('owner (Phase 12A): the projected spend and its share of the plan price; no
   assert.equal(projectedText(400, 349), 'Projected $400.00, 115% of the $349 price');
   assert.equal(projectedText(81.1, null), 'Projected $81.10');
   for (const none of [null, undefined]) assert.equal(projectedText(none, 149), 'Projection from day 3');
+});
+
+test('plan and checks (2026-12-07): the plan’s source, the paused flag, the button, confirm and answer texts, the Stripe note', () => {
+  const billed = { id: 2, tier: 'growth', customerId: 'cus_x', paused: false };
+  const byHand = { id: 1, tier: 'starter', customerId: null, paused: true };
+  assert.deepEqual([billedByStripe(billed), billedByStripe(byHand), billedByStripe(null)], [true, false, false]);
+  assert.deepEqual([planSourceText(billed), planSourceText(byHand)], ['Billed by Stripe', 'Set by Legible']);
+  assert.deepEqual([pausedFlag(byHand), pausedFlag(billed), pausedFlag({ paused: 'true' }), pausedFlag(null)], ['Checks paused', '', '', '']);
+  assert.deepEqual([checksButtonText(false), checksButtonText(true)], ['Pause checks', 'Resume checks']);
+  assert.equal(checksStateText(false), 'Checks are running.');
+  assert.equal(checksStateText(true), 'Checks are paused: none run and nothing is spent until you resume them.');
+  assert.ok(checksConfirmText(false).startsWith('Pause this account’s checks?') && checksConfirmText(false).endsWith('Press Confirm to pause them.'));
+  assert.ok(checksConfirmText(true).startsWith('Resume this account’s checks?') && checksConfirmText(true).endsWith('Press Confirm to resume them.'));
+  assert.deepEqual([checksDoneText(true), checksDoneText(false)], ['Checks paused.', 'Checks resumed: they start again from the next check day.']);
+  assert.equal(STRIPE_PAUSE_NOTE, 'Pausing stops checks here; Stripe keeps billing. To stop billing, cancel or pause the subscription in Stripe.');
 });

@@ -24,6 +24,10 @@ export const COST_CAP_KEY = 'costCapUsd';
 // And (Phase 12D) engines the account is asked on top of its tier's ENGINES_* list: an array of registry ids, each at
 // most once (the Google AI Overviews pilot: ["aioverview"]). Set by the owner (owner area or the token API's limits).
 export const EXTRA_ENGINES_KEY = 'extraEngines';
+// And (owner decision, 2026-12-07) `paused: true`: the owner has paused the account's checks (owner area, "Plan and
+// checks"). planDaily leaves the account out, so it gets no checks and no spend and takes none of DAILY_CHECK_CAP; the
+// customer still signs in and reads. Only `true` is allowed; resuming removes the key.
+export const PAUSED_KEY = 'paused';
 
 // Enterprise is agreed by hand: it must carry prompts, brands and competitors in limits_json. Its engine count is
 // always ENTERPRISE_ENGINES (5 since Phase 12D: every engine of ENGINES_PRO plus one extra), whatever limits_json says.
@@ -41,7 +45,8 @@ export const canRead = status => READ_STATUSES.includes(status);
 
 // A limits override: an object whose LIMIT_KEYS entries, where present, are whole numbers of at least 1
 // (competitors may be 0); costCapUsd a number; extraEngines (Phase 12D) an array of registry engine ids without
-// repeats (empty is allowed and means none). Returns the clean object, or null if anything else is in it.
+// repeats (empty is allowed and means none); paused (2026-12-07) exactly true. Returns the clean object, or null if
+// anything else is in it.
 export function parseLimits(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
   const out = {};
@@ -50,6 +55,11 @@ export function parseLimits(input) {
       if (!Array.isArray(v) || v.length > ENGINE_IDS.length) return null;
       if (!v.every(id => typeof id === 'string' && ENGINE_IDS.includes(id)) || new Set(v).size !== v.length) return null;
       out[k] = [...v];
+      continue;
+    }
+    if (k === PAUSED_KEY) {
+      if (v !== true) return null;
+      out[k] = true;
       continue;
     }
     if (k === COST_CAP_KEY) {
@@ -120,6 +130,16 @@ export function extraEnginesOf(account) {
     const parsed = parseLimits(JSON.parse(account.limits_json));
     return parsed && Array.isArray(parsed[EXTRA_ENGINES_KEY]) ? parsed[EXTRA_ENGINES_KEY] : [];
   } catch { return []; }
+}
+
+// Whether the owner has paused the account's checks (limits_json.paused). false when it has no such key or its
+// limits_json does not parse.
+export function checksPaused(account) {
+  if (!account || !account.limits_json) return false;
+  try {
+    const parsed = parseLimits(JSON.parse(account.limits_json));
+    return !!parsed && parsed[PAUSED_KEY] === true;
+  } catch { return false; }
 }
 
 // Engine ids for the account, in the order of its tier's ENGINES_<TIER> var (the display order), then (Phase 12D) the

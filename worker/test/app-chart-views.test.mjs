@@ -20,7 +20,7 @@ import {
   isOwnDomain, sourceItems, cardSummary, tabIndexFor, pageTitle,
   SECTIONS, DEFAULT_SECTION, SECTION_LABELS, controlsFor, documentTitle, kpiCards, citedFigure, citedCell,
   isPaused, questionGroups, RECOGNISED_RULE_FROM, recognisedRuleNote,
-  scheduleLine, questionsTitle, checkedLabel, howChecksText, firstResultsLine, emptyPeriodLine, NOT_A_CHECK_DAY, readOnlyBannerText,
+  scheduleLine, questionsTitle, checkedLabel, howChecksText, firstResultsLine, emptyPeriodLine, NOT_A_CHECK_DAY, readOnlyBannerText, checksPausedBannerShown,
   hasAnswers, positionText, ofAnswers, positionLine, runResult, runsSummary, POSITION_NOTE,
   ATTRIBUTION_NOTE, GAPS_EMPTY, WHY_NAMES_EMPTY, isSources, sourcesWindowNote, citedFromLine, gapLine, gapsSummary, whySummary, whyLine, whyEmpty,
   whyOptionText, ownSiteLine, exampleText, answerSources,
@@ -907,4 +907,12 @@ test('crawlers (12G): the status lines, the cells and the summary; the Google-Ex
   assert.equal(crawlersSummary({ robotsUrl, latest: { checkedAt: at, status: 'error', bots: all.map(b => ({ ...b, access: null })) } }), '');
   // No line claims a visit.
   for (const line of [crawlersStatusLine(d(all)), crawlersSummary(d(some))]) assert.ok(!/visited/.test(line), line);
+});
+
+test('checks paused banner (2026-12-07): shown when the owner has paused the account, not when it is read-only (its own banner says so)', () => {
+  assert.equal(checksPausedBannerShown({ checksPaused: true, readOnly: false }), true);
+  assert.equal(checksPausedBannerShown({ checksPaused: true, readOnly: true }), false);
+  assert.equal(checksPausedBannerShown({ checksPaused: false, readOnly: false }), false);
+  assert.equal(checksPausedBannerShown({ readOnly: false }), false);
+  assert.equal(checksPausedBannerShown(null), false);
 });

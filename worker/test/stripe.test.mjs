@@ -378,6 +378,25 @@ test('subscription events mirror status and tier by customer id, set and clear i
   assert.ok(!(await w.accounts()).some(a => a.customer_id === 'cus_unknown'));
 });
 
+test('subscription events never touch limits_json: an owner pause (paused), extraEngines and the other limits survive customer.subscription.updated and .deleted (2026-12-07)', async () => {
+  const w = stripeWorld();
+  await w.send('checkout.session.completed', checkout('cus_P', 'paused@legible.test', 'growth'));
+  const id = (await w.accounts())[0].id;
+  const limits = JSON.stringify({ prompts: 30, extraEngines: ['aioverview'], paused: true });
+  await w.env.DB.prepare('UPDATE accounts SET limits_json = ? WHERE id = ?').bind(limits, id).run();
+  const row = () => w.env.DB.prepare('SELECT tier, status, limits_json FROM accounts WHERE id = ?').bind(id).first();
+  await w.send('customer.subscription.updated', { customer: 'cus_P', status: 'active', metadata: { tier: 'pro' } });
+  assert.deepEqual(await row(), { tier: 'pro', status: 'active', limits_json: limits }, 'the plan follows Stripe; limits_json is kept as it was');
+  await w.send('customer.subscription.updated', { customer: 'cus_P', status: 'past_due', metadata: {} });
+  assert.deepEqual(await row(), { tier: 'pro', status: 'past_due', limits_json: limits });
+  await w.send('customer.subscription.deleted', { customer: 'cus_P', status: 'canceled' });
+  assert.deepEqual(await row(), { tier: 'pro', status: 'canceled', limits_json: limits });
+  // A checkout replayed for the same customer does not recreate or reset the account.
+  await w.send('checkout.session.completed', checkout('cus_P', 'paused@legible.test', 'starter'));
+  assert.equal((await w.accounts()).length, 1);
+  assert.equal((await row()).limits_json, limits);
+});
+
 test('a failure in the account step or the welcome never fails the webhook, the subscription row or the owner notice', async () => {
   const logged = [];
   const realError = console.error;

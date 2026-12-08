@@ -3,7 +3,7 @@
 //  - text: screenshot with all text made transparent (backgrounds stay), take the brightest pixel
 //    under each text box and composite the
 //    text colour over it. Small text needs 4.5:1, large text (≥ 24px, or ≥ 18.66px bold) 3:1.
-//  - hover: "Free AI check" and Menu hovered, the same measure on their hover backing.
+//  - hover: "Sign in" and Menu hovered, the same measure on their hover backing.
 //  - focus rings (375, 768, 1440 only): focus each header control, then take the brightest pixel
 //    in the offset gap inside the ring and in the 2px just outside it, 1px clear of the ring, all
 //    the way round (rounded corners and pill ends included). Needs 3:1 against the ring colour.

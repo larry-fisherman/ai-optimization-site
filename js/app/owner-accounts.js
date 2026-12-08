@@ -11,6 +11,9 @@
 // moved to their own section (owner-help.js), and "Back to accounts" returns from one account to the table.
 // Phase 12D: "Google AI Overviews (pilot)" switches the engine on for one account (POST /api/owner/account/engines,
 // limits_json.extraEngines), while it is on no plan.
+// 2026-12-07 (owner decision): "Plan and checks" shows the plan and where it comes from (Stripe or Legible), as text,
+// and pauses or resumes the account's checks (POST /api/owner/account/checks, limits_json.paused), asking first; a
+// Stripe-billed account carries the note that Stripe keeps billing. The table flags a paused account.
 import { api } from './api.js';
 import { isPlainClick } from './shell.js';
 import {
@@ -20,6 +23,7 @@ import {
   PROMPT_KINDS, KIND_LABELS, NOTE_STATUSES, MAX_NAME, MAX_PROMPT, MAX_NOTE,
   checkTable, checkCountText, answerCountText, earlierPlainText, notesBody, recentMonths,
   withOpenHelp, helpFlag, setupByText, helpLine, helpState, sendStep, domainOf, brandNameOf,
+  billedByStripe, planSourceText, pausedFlag, checksStateText, checksButtonText, checksConfirmText, checksDoneText, STRIPE_PAUSE_NOTE,
 } from './owner-data.js';
 
 let uidCount = 0;
@@ -126,6 +130,8 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged, on
     if (flag) th.append(' ', el('span', 'owner__flag', flag));
     const status = el('td');
     status.append(el('span', `owner__status ${isRunning(a.status) ? 'owner__status--on' : 'owner__status--off'}`, statusLabel(a.status)));
+    const paused = pausedFlag(a);
+    if (paused) status.append(' ', el('span', 'owner__flag', paused));
     const setup = el('td', null, a.setup ? 'Yes' : 'Not yet');
     if (!a.setup) setup.classList.add('owner__flag');
     tr.append(
@@ -205,6 +211,7 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged, on
       fact('Last check', formatWhen(a.lastCheckAt)),
       fact('Stripe customer', a.customerId || 'None (set up by hand)'),
     );
+    renderPlan();
     renderChecks();
     renderGoogle();
     renderAccountHelp();
@@ -280,6 +287,68 @@ export function initAccounts(root, { signedOut, openReport, onReportsChanged, on
       return tr;
     }));
   }
+
+  // --- Plan and checks (2026-12-07) ---
+
+  const planLine = $('[data-oa-plan-line]');
+  const checksLine = $('[data-oa-checks-line]');
+  const checksStripe = $('[data-oa-checks-stripe]');
+  const checksToggle = $('[data-oa-checks-toggle]');
+  const checksCancel = $('[data-oa-checks-cancel]');
+  const checksConfirm = $('[data-oa-checks-confirm]');
+  const checksState = $('[data-oa-checks-state]');
+  let checksStep = 'idle';
+  const isPaused = () => !!current && current.account.paused === true;
+  function resetChecksStep() {
+    checksStep = 'idle';
+    checksConfirm.hidden = true;
+    checksCancel.hidden = true;
+    checksToggle.textContent = checksButtonText(isPaused());
+  }
+  function renderPlan() {
+    const a = current.account;
+    planLine.textContent = `${planName(a.tier)} · ${planSourceText(a)}`;
+    say(checksState, '');
+    checksLine.textContent = checksStateText(isPaused());
+    checksStripe.textContent = STRIPE_PAUSE_NOTE;
+    checksStripe.hidden = !billedByStripe(a);
+    checksToggle.disabled = false;
+    resetChecksStep();
+  }
+  checksCancel.addEventListener('click', () => { resetChecksStep(); say(checksState, ''); checksToggle.focus(); });
+  checksToggle.addEventListener('click', async () => {
+    if (!current) return;
+    const paused = isPaused();
+    checksStep = sendStep(checksStep, 'press');
+    if (checksStep === 'confirm') {
+      checksConfirm.textContent = checksConfirmText(paused);
+      checksConfirm.hidden = false;
+      checksCancel.hidden = false;
+      checksToggle.textContent = 'Confirm';
+      say(checksState, '');
+      return;
+    }
+    checksToggle.disabled = true;
+    say(checksState, 'Saving…');
+    try {
+      const res = await api('/api/owner/account/checks', { method: 'POST', body: { accountId: current.account.id, paused: !paused }, stayOn401: true });
+      if (res.status === 401) { signedOut(); return; }
+      if (!res.ok || !res.data.ok) {
+        fail(checksState, saveErrorText(res.data).replace('Not saved', 'Not changed'));
+        resetChecksStep();
+        checksToggle.disabled = false;
+        return;
+      }
+      const done = checksDoneText(res.data.paused);
+      await reloadAccount();
+      say(checksState, done);
+    } catch (err) {
+      console.error(err);
+      fail(checksState, 'Not changed: the request failed. Please try again.');
+      resetChecksStep();
+      checksToggle.disabled = false;
+    }
+  });
 
   // --- Google AI Overviews pilot (Phase 12D) ---
 

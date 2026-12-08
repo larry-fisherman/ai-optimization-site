@@ -18,6 +18,7 @@ import {
   handleOwnerMe, handleOwnerAccounts, handleOwnerAccount, handleOwnerSetup, handleOwnerViewAs, handleOwnerNotesRead,
   handleOwnerNotesSave, handleOwnerReports, handleOwnerReport, handleOwnerReportSend, handleOwnerToday,
   handleOwnerHelp, handleOwnerHelpResolve, handleOwnerBrandDomain, handleOwnerBrandName, handleOwnerAccountEngines,
+  handleOwnerAccountChecks,
 } from './lib/owner.js';
 
 export { jsonResponse };
@@ -84,6 +85,7 @@ export const routes = {
   '/api/owner/account': { methods: ['GET'], owner: true, handler: (request, env, ctx, owner) => handleOwnerAccount(request, env, ctx, owner) },
   '/api/owner/account/setup': { methods: ['POST'], owner: true, handler: (request, env, ctx, owner) => handleOwnerSetup(request, env, ctx, owner) },
   '/api/owner/account/engines': { methods: ['POST'], owner: true, handler: (request, env, ctx, owner) => handleOwnerAccountEngines(request, env, ctx, owner) },
+  '/api/owner/account/checks': { methods: ['POST'], owner: true, handler: (request, env, ctx, owner) => handleOwnerAccountChecks(request, env, ctx, owner) },
   '/api/owner/view-as': { methods: ['POST'], owner: true, handler: (request, env, ctx, owner) => handleOwnerViewAs(request, env, ctx, owner) },
   '/api/owner/notes': {
     methods: ['GET', 'POST'],

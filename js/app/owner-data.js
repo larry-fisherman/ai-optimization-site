@@ -301,3 +301,22 @@ export function digestDays(now) {
   const day = ms => new Date(ms).toISOString().slice(0, 10);
   return [day(now), day(now - 24 * 60 * 60 * 1000)];
 }
+
+// --- Plan and checks (owner decision, 2026-12-07; wording section 30, pending) ---
+
+// An account with a Stripe customer is billed by Stripe: pausing its checks does not stop its billing.
+export const billedByStripe = account => !!(account && account.customerId);
+export const planSourceText = account => (billedByStripe(account) ? 'Billed by Stripe' : 'Set by Legible');
+// The accounts table's flag for an account whose checks the owner has paused; '' otherwise.
+export const pausedFlag = account => (account && account.paused === true ? 'Checks paused' : '');
+export const checksStateText = paused => (paused
+  ? 'Checks are paused: none run and nothing is spent until you resume them.'
+  : 'Checks are running.');
+export const checksButtonText = paused => (paused ? 'Resume checks' : 'Pause checks');
+// The confirm step's question; `paused` is the state now, so the action is the other one.
+export const checksConfirmText = paused => (paused
+  ? 'Resume this account’s checks? They start again from its next check day. Press Confirm to resume them.'
+  : 'Pause this account’s checks? No checks run and nothing is spent until you resume them; the customer can still sign in and read the results. Press Confirm to pause them.');
+// `paused` is the state after the change.
+export const checksDoneText = paused => (paused ? 'Checks paused.' : 'Checks resumed: they start again from the next check day.');
+export const STRIPE_PAUSE_NOTE = 'Pausing stops checks here; Stripe keeps billing. To stop billing, cancel or pause the subscription in Stripe.';

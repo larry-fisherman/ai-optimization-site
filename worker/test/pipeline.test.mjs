@@ -354,6 +354,32 @@ test('planDaily (Phase 12A-3): on a Tuesday a Starter brand plans nothing and ta
   assert.equal((await planDaily(env, undefined, { checkDay: '2026-11-17' })).planned, 80);
 });
 
+test('planDaily (2026-12-07): an account the owner has paused (limits_json.paused) plans nothing and takes none of DAILY_CHECK_CAP; enqueueDaily and a retry run send nothing for it; one D1 call', async () => {
+  // A cap of 100: the paused Starter account (15 x 3 = 45) comes first; unpaused, the Growth one (80) would be left out.
+  const env = makeEnv({ DAILY_CHECK_CAP: '100' });
+  await setup(env, { email: 's@brand.test', tier: 'starter', brands: [brand('starter.example', 15)], limits: { paused: true, costCapUsd: 9 } }, NOW - 2000);
+  await setup(env, { email: 'g@brand.test', tier: 'growth', brands: [brand('growth.example', 20)] }, NOW - 1000);
+  const counted = { ...env, DB: countD1(env.DB) };
+  const plan = await planDaily(counted, DAY);
+  assert.equal(counted.DB.counter.calls, 1);
+  assert.deepEqual([plan.included, plan.leftOut, plan.planned, plan.allowance], [[{ brandId: 2, checks: 80 }], [], 80, 100]);
+  // The digest's plan (no day) leaves it out too, so it is not reported as left out by the cap.
+  assert.deepEqual((await planDaily(env)).leftOut, []);
+  const out = await enqueueDaily(env, NOW);
+  assert.deepEqual(out, { enabled: true, day: DAY, brands: 1, leftOut: 0, checksPlanned: 80 });
+  assert.deepEqual(env.RUN_QUEUE.sent, [{ kind: 'fanout', brandId: 2, day: DAY, after: 0 }]);
+  env.RUN_QUEUE.sent.length = 0;
+  assert.equal((await enqueueDaily(env, NOW, DAY, { retry: true })).brands, 1);
+  assert.deepEqual(env.RUN_QUEUE.sent.map(m => m.brandId), [2]);
+  // Its other limits still apply (paused is a valid key, so the override is not thrown away).
+  const [account] = await rows(env, 'SELECT tier, limits_json FROM accounts WHERE id = 1');
+  assert.deepEqual(JSON.parse(account.limits_json), { paused: true, costCapUsd: 9 });
+  // Resumed (the key removed), it is planned first again and the Growth brand no longer fits.
+  await env.DB.prepare('UPDATE accounts SET limits_json = ? WHERE id = 1').bind(JSON.stringify({ costCapUsd: 9 })).run();
+  const resumed = await planDaily(env, DAY);
+  assert.deepEqual([resumed.included, resumed.leftOut], [[{ brandId: 1, checks: 45 }], [2]]);
+});
+
 test('check days (Phase 12A-3): the digest on a Tuesday, a --retry run on a Tuesday and an owner trigger across a check-day boundary', async () => {
   const env = makeEnv({ CHECK_DAYS_STARTER: '1,3,5', DAILY_CHECK_CAP: '200' });
   await setup(env, { email: 's@brand.test', tier: 'starter', brands: [brand('starter.example', 15)] }, NOW - 2000); // 45 checks

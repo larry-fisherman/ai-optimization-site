@@ -89,6 +89,10 @@ export const emptyPeriodLine = checkDays => {
 // paused" (wording item 12A3-18), the rest unchanged.
 export const readOnlyBannerText = (text, checkDays) => (cleanCheckDays(checkDays) && text.startsWith('Daily checks are paused')
   ? `Checks are paused${text.slice('Daily checks are paused'.length)}` : text);
+// The "Checks are paused for this account." banner (dashboard.html, wording item 30-08): shown when the owner has paused
+// the account's checks (overview checksPaused), and not when the account is read-only, whose banner already says checks
+// are paused.
+export const checksPausedBannerShown = data => !!data && data.checksPaused === true && data.readOnly !== true;
 // The chart table's cell for a day that is not one of the plan's check days (wording item 12A3-02).
 export const NOT_A_CHECK_DAY = 'Not a check day';
 // The day the Recognised rule changed (Phase 12A-2, 2026-11-24): from then an answer about the brand counts only when
@@ -1246,6 +1250,7 @@ export function initDashboard(root) {
 
   function renderBanners(data) {
     $('[data-app-readonly]').hidden = data.readOnly !== true;
+    $('[data-app-checks-paused]').hidden = !checksPausedBannerShown(data);
     $('[data-app-capped]').hidden = !(data.setup === true && data.costCapped === true);
   }
 

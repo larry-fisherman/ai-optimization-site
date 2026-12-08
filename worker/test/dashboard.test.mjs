@@ -215,6 +215,7 @@ test('overview: the shape, engines in plan order, counts from daily_rollups, oth
     account: { email: 'a@brand.test', tier: 'starter', status: 'active' },
     setup: true,
     readOnly: false,
+    checksPaused: false,
     costCapped: true,
     lastCheckAt: '2026-11-12T06:07:08.000Z',
     window: { from: FROM, to: TO },

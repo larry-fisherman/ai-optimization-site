@@ -11,11 +11,11 @@
 //   monthly.js listReports, previewReport and sendReport, pipeline.js buildDigest), so the rules are the same.
 // - D1 calls per request, the router's session lookup included: accounts 2, account 4, setup 5, view-as 2, notes
 //   2 (read) or 3 (save), reports 2, report 2, send 4, today 3, me 1, help 2, help resolve 2, brand domain 2, brand
-//   name 2, account engines 2. D1
+//   name 2, account engines 2, account checks 2. D1
 //   Free allows 50.
 // The tables are those of the daily checks; dates are UTC days (YYYY-MM-DD) and months (YYYY-MM).
 import { jsonResponse } from './http.js';
-import { limitsFor, enginesFor, PLAN_PRICE_USD, EXTRA_ENGINES_KEY } from './plans.js';
+import { limitsFor, enginesFor, checksPaused, PLAN_PRICE_USD, EXTRA_ENGINES_KEY, PAUSED_KEY } from './plans.js';
 import { ENGINES } from './engines/index.js';
 import { dayOf, isDay, buildDigest } from './pipeline.js';
 import { isMonth, monthOf, listReports, previewReport, sendReport } from './monthly.js';
@@ -87,6 +87,7 @@ export function handleOwnerMe(request, env, ctx, owner) {
 // truncated }. promptsUsed counts the active prompts of active brands (as the plan limit does); spendUsd is the
 // month-to-date API spend (usage_daily, UTC month); projectedUsd is that spend projected to the whole month
 // (projectedUsd above; null on the 1st and 2nd) and planPriceUsd the plan's monthly price (PLAN_PRICE_USD; null for Enterprise); setupBy is who saved the setup last ('customer', 'owner', 'token', or null before migration 0011);
+// paused is true when the owner has paused the account's checks (limits_json.paused, plans.js checksPaused);
 // helpOpen counts the account's unresolved help requests. One query: each figure is a subquery on an index (brands,
 // prompts (account_id, active), checks (account_id, run_date), usage_daily's key, reports (account_id, status),
 // help_requests (account_id, resolved_at)). D1 calls: 2.
@@ -124,6 +125,7 @@ export async function handleOwnerAccounts(request, env, ctx, owner, deps = {}) {
         planPriceUsd: Object.hasOwn(PLAN_PRICE_USD, a.tier) ? PLAN_PRICE_USD[a.tier] : null,
         latestReport: a.report_month ? { month: a.report_month, status: a.report_status } : null,
         helpOpen: a.help_open,
+        paused: checksPaused(a),
       };
     });
     return jsonResponse({ ok: true, month, accounts, truncated: rows.length > ACCOUNTS_MAX }, 200);
@@ -141,7 +143,7 @@ const helpItem = h => ({
 
 // GET /api/owner/account?id=<accountId>: the account's setup exactly as the token API shows it (admin.js
 // loadSetup: account, limits, engines, prompts used, active brands with their prompts and competitors), plus
-// spendUsd, lastCheckAt and setupBy, the last RECENT_DAYS days' web search checks counted by engine and status (with
+// spendUsd, lastCheckAt, setupBy and paused (the owner has paused its checks), the last RECENT_DAYS days' web search checks counted by engine and status (with
 // `answers`, the answers they asked, Phase 12C)
 // (Phase 12A-2: rows with mode 'search' only; `earlierPlain` counts the window's older rows without web search,
 // mode 'plain' or NULL, which no reader shows), its reports (newest month first, at most ACCOUNT_REPORTS_MAX, without their text), its last
@@ -177,7 +179,7 @@ export async function handleOwnerAccount(request, env, ctx, owner, deps = {}) {
       ...setup,
       account: {
         ...setup.account, spendUsd: usd(spend.results[0] && spend.results[0].micros), lastCheckAt: iso(last.results[0] && last.results[0].at),
-        setupBy: account.setup_by ?? null,
+        setupBy: account.setup_by ?? null, paused: checksPaused(account),
       },
       checks: {
         from, to, rows: checks.results.map(r => ({ engine: r.engine, mode: r.mode, status: r.status, n: r.n, answers: r.answers ?? r.n })),
@@ -542,6 +544,46 @@ export async function handleOwnerAccountEngines(request, env, ctx, owner) {
     return jsonResponse({ ok: true, accountId: row.id, extraEngines: [...extraEngines], engines: enginesFor(env, row) }, 200);
   } catch (e) {
     console.error('owner_account_engines_failed', errorCode(e));
+    return refuse('server_error', 500);
+  }
+}
+
+// The account's limits_json as a JSON object for json_set/json_remove: a limits_json that is not a valid JSON object
+// (which limitsFor ignores anyway) is started over.
+const LIMITS_BASE = "CASE WHEN json_valid(limits_json) AND json_type(limits_json) = 'object' THEN limits_json ELSE '{}' END";
+
+// POST /api/owner/account/checks { accountId, paused } (owner decision, 2026-12-07): pauses or resumes the account's
+// checks, for any account (a Stripe-billed one too: Stripe keeps billing, and the page says so). paused true sets
+// limits_json.paused to true; false removes the key (limits_json back to NULL when nothing else is left). Only this key
+// is changed, in one UPDATE, as the engines route does, so the other limits and extraEngines stay, and the Stripe
+// webhook, which never writes limits_json, keeps it. A paused account plans nothing (pipeline.js planDaily): no checks,
+// no spend, none of DAILY_CHECK_CAP. The customer still signs in and reads, with a banner. The setup is not touched.
+// 400 invalid_field, invalid_account_id or invalid_paused (not a boolean); 404 account_not_found.
+// 200 { ok, accountId, paused }. Logs `owner_action account_checks account=<id>`. D1 calls: 2.
+export const ACCOUNT_CHECKS_FIELDS = Object.freeze(['accountId', 'paused']);
+export async function handleOwnerAccountChecks(request, env, ctx, owner, deps = {}) {
+  const now = deps.now || Date.now();
+  const read = await postBody(request);
+  if (read.response) return read.response;
+  const { accountId, paused } = read.body;
+  const target = [`account=${idOrDash(accountId)}`];
+  const refuse = (error, status, extra) => {
+    logAction(env, owner, 'account_checks', target, status);
+    return fail(error, status, extra);
+  };
+  if (Object.keys(read.body).some(k => !ACCOUNT_CHECKS_FIELDS.includes(k))) return refuse('invalid_field', 400, { allowed: ACCOUNT_CHECKS_FIELDS });
+  if (!Number.isInteger(accountId) || accountId < 1) return refuse('invalid_account_id', 400);
+  if (typeof paused !== 'boolean') return refuse('invalid_paused', 400);
+  const path = `$.${PAUSED_KEY}`;
+  try {
+    const row = await env.DB.prepare(`UPDATE accounts SET limits_json = CASE WHEN ? = 0
+        THEN NULLIF(json_remove(${LIMITS_BASE}, '${path}'), '{}') ELSE json_set(${LIMITS_BASE}, '${path}', json('true')) END, updated_at = ?
+      WHERE id = ? RETURNING id, limits_json`).bind(paused ? 1 : 0, now, accountId).first();
+    if (!row) return refuse('account_not_found', 404);
+    logAction(env, owner, 'account_checks', target, 200);
+    return jsonResponse({ ok: true, accountId: row.id, paused: checksPaused(row) }, 200);
+  } catch (e) {
+    console.error('owner_account_checks_failed', errorCode(e));
     return refuse('server_error', 500);
   }
 }

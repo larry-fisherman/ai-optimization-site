@@ -33,7 +33,7 @@
 // million); on D1 Free (5 million rows read a day, shared with the checks) a few Pro loads could use the day's
 // allowance, so Paid is required before Pro customers. Dates are UTC days, YYYY-MM-DD. Nothing is written.
 import { jsonResponse } from './http.js';
-import { canRun, limitsFor, enginesFor, promptWithinLimit, checkedPromptIds, checkDaysFor } from './plans.js';
+import { canRun, limitsFor, enginesFor, promptWithinLimit, checkedPromptIds, checkDaysFor, checksPaused } from './plans.js';
 import { engineById } from './engines/index.js';
 import { ENGINE as GOOGLE_ENGINE } from './engines/google.js';
 import { dayOf, isDay } from './pipeline.js';
@@ -251,6 +251,9 @@ export async function handleOverview(request, env, ctx, account, deps = {}) {
       account: { email: account.email, tier: account.tier, status: account.status },
       setup: account.setup_at != null,
       readOnly: !canRun(account.status),
+      // The owner has paused this account's checks (limits_json.paused, 2026-12-07): the dashboard shows a banner. From
+      // the session's account row, so no D1 call.
+      checksPaused: checksPaused(account),
       costCapped,
       lastCheckAt,
       window: { from: s.from, to: s.to },

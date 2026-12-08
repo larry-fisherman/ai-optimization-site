@@ -30,7 +30,7 @@
 // When Google shows no AI Overview the check is stored skipped (not_shown) with the call's cost and
 // counted in daily_rollups.not_shown (migrations/0013_google.sql). Neither is ever a result or "Not named".
 // Nothing here logs a prompt, an answer or a key.
-import { RUN_STATUSES, canRun, limitsFor, enginesFor, capOf, costCapUsd, promptWithinLimit, isCheckDay, runsFor, DAY_SPEND_SQL, daySpendArgs } from './plans.js';
+import { RUN_STATUSES, canRun, limitsFor, enginesFor, checksPaused, capOf, costCapUsd, promptWithinLimit, isCheckDay, runsFor, DAY_SPEND_SQL, daySpendArgs } from './plans.js';
 import { ENGINES, ENGINE_IDS, engineById, configured } from './engines/index.js';
 import { settleRuns } from './engines/ask.js';
 import { estimateCostMicros } from './engines/pricing.js';
@@ -110,6 +110,9 @@ const PLAN_SQL = `SELECT a.id AS account_id, a.tier, a.limits_json, b.id AS bran
 // `checkDay` (Phase 12A-3, defaults to `day`): the run date whose weekday decides which brands are checked. A brand
 // whose plan is not checked that day (Starter outside CHECK_DAYS_STARTER) plans nothing and takes none of the
 // allowance, as handleFanout sends nothing for it. Without a checkDay every brand is planned.
+// An account whose checks the owner has paused (limits_json.paused, plans.js checksPaused) plans nothing, on any day
+// and in the digest's plan too: no fan-out, no checks, no spend, and none of the allowance. Its rows are still read
+// by the same query (no extra D1 call).
 export async function planDaily(env, day, { checkDay = day } = {}) {
   const db = env.DB;
   const cap = Math.floor(capOf(env.DAILY_CHECK_CAP));
@@ -132,6 +135,7 @@ export async function planDaily(env, day, { checkDay = day } = {}) {
   let seen = 0; // the account's active prompts in earlier brands
   for (const r of rows) {
     if (r.account_id !== accountId) { accountId = r.account_id; seen = 0; }
+    if (checksPaused(r)) continue;
     const limits = limitsFor(r);
     const allowed = limits ? Math.max(0, Math.min(r.prompts, limits.prompts - seen)) : 0;
     seen += r.prompts;
